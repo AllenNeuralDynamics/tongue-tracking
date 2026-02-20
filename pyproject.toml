@@ -1,0 +1,36 @@
+[build-system]
+requires      = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tongue-tracking"
+version = "0.1.0"
+description = "Tongue segmentation with U-Net"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "albumentations>=2.0.8",
+    "numpy>=2.4.2",
+    "opencv-python>=4.13.0.92",
+    "pillow>=12.1.1",
+    "torch>=2.10.0",
+    "torchvision>=0.25.0",
+    "tqdm>=4.67.3",
+]
+
+[project.scripts]
+tt-extract = "tongue_tracking.extract:main"
+tt-roi     = "tongue_tracking.roi:main"
+tt-train   = "tongue_tracking.train:main"
+tt-infer   = "tongue_tracking.infer:main"
+
+# Route torch + torchvision through the CUDA 12.6 index so we get GPU wheels.
+# Works with any driver that supports CUDA >= 12.6 (driver >= 525).
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url  = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+torch       = { index = "pytorch-cu126" }
+torchvision = { index = "pytorch-cu126" }

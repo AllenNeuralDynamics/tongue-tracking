@@ -1,0 +1,26 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# ── Data ──────────────────────────────────────────────────────────────────────
+
+# Raw video and tabular data
+*.mp4
+*.avi
+*.csv
+
+# Extracted frames (reproducible with: uv run tt-extract)
+labeled-data/*
+
+# Model checkpoints
+checkpoints/
+
+# Inference outputs
+predictions/
