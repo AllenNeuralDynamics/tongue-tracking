@@ -63,6 +63,12 @@ class LabelConfig(BaseSettings):
     default_categories: list[str] = Field(
         ["tongue"], description="Default category names (IDs assigned 1, 2, …)"
     )
+    video_root: Path | None = Field(
+        None, description="Root directory to scan for video files"
+    )
+    label_root: Path | None = Field(
+        None, description="Root directory for annotation outputs (mirrors video_root structure)"
+    )
 
     # Config file (used only during source construction — see below)
     config_file: Path | None = Field(
@@ -105,3 +111,22 @@ class LabelConfig(BaseSettings):
             sources.append(toml_source)
         sources.append(file_secret_settings)
         return tuple(sources)
+
+    def save_to_toml(self, path: Path) -> None:
+        """Persist mutable settings to a TOML file (atomic write)."""
+        import os
+        import tomli_w
+
+        data: dict = {}
+        if self.video_root is not None:
+            data["video_root"] = str(self.video_root)
+        if self.label_root is not None:
+            data["label_root"] = str(self.label_root)
+        data["port"] = self.port
+        data["host"] = self.host
+        data["every_n_frames"] = self.every_n_frames
+        data["default_categories"] = self.default_categories
+
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(tomli_w.dumps(data).encode())
+        os.replace(tmp, path)

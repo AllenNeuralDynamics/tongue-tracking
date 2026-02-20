@@ -102,8 +102,10 @@ class AppState(BaseModel):
     open_videos: list[VideoSettings] = []
     active_video_index: int | None = None
     subsampled_indices: list[int] = []
-    current_frame_pos: int = 0          # index into subsampled_indices
+    current_frame_pos: int = 0          # index into subsampled_indices or label_stack
     annotations: dict[str, dict[int, FrameAnnotations]] = {}  # video_path → frame_idx → anns
+    label_stack: dict[str, list[int]] = {}  # video_path → list of frame indices marked for labeling
+    browse_mode: bool = True  # True = browse all frames, False = navigate labeled frames only
     tool: Literal["polygon", "rect", "point"] = "polygon"
     active_category_id: int = 1
     selected_annotation_id: int | None = None
