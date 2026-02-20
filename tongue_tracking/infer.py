@@ -64,12 +64,13 @@ def predict(
     device: torch.device,
     threshold: float = 0.5,
     roi: Optional[dict] = None,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Run model on one frame.
 
     Returns:
-        crop_rgb: The (possibly ROI-cropped) image region that was fed to the model.
-        mask:     Binary mask (uint8, 0/1) at the size of crop_rgb.
+        crop_rgb:    The (possibly ROI-cropped) image region that was fed to the model.
+        mask:        Binary mask (uint8, 0/1) at the size of crop_rgb.
+        confidence:  Float32 confidence map (0.0-1.0) at the size of crop_rgb.
     """
     crop = crop_to_roi(image_rgb, roi) if roi is not None else image_rgb
     crop_h, crop_w = crop.shape[:2]
@@ -77,7 +78,9 @@ def predict(
     logit = model(tensor)
     prob = torch.sigmoid(logit).squeeze().cpu().numpy()
     prob = cv2.resize(prob, (crop_w, crop_h), interpolation=cv2.INTER_LINEAR)
-    return crop, (prob > threshold).astype(np.uint8)
+    confidence = prob.astype(np.float32)
+    mask = (prob > threshold).astype(np.uint8)
+    return crop, mask, confidence
 
 
 def overlay(image_bgr: np.ndarray, mask: np.ndarray, alpha: float = 0.45) -> np.ndarray:
@@ -105,7 +108,7 @@ def _embed_roi(full_frame: np.ndarray, roi_overlay: np.ndarray, roi: dict) -> np
 # ── Inference modes ────────────────────────────────────────────────────────────
 
 def infer_video(
-    model: UNet,
+    model: nn.Module,
     video_path: Path,
     output_path: Path,
     transform: A.Compose,
@@ -128,7 +131,7 @@ def infer_video(
         if not ret:
             break
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        crop_rgb, mask = predict(model, rgb, transform, device, threshold, roi)
+        crop_rgb, mask, _ = predict(model, rgb, transform, device, threshold, roi)
 
         if roi is not None:
             # Overlay only inside the ROI, show the rest of the frame unchanged
@@ -144,7 +147,7 @@ def infer_video(
 
 
 def infer_frames(
-    model: UNet,
+    model: nn.Module,
     dataset_dir: Path,
     output_dir: Path,
     transform: A.Compose,
@@ -152,9 +155,13 @@ def infer_frames(
     threshold: float,
     roi: Optional[dict],
 ) -> None:
-    """Run inference on every image in JPEGImages/ and save binary mask PNGs.
+    """Run inference on every image in JPEGImages/ and save masks + confidence maps.
 
-    If a ROI is active the saved mask covers only the ROI region.
+    Saves compressed NPZ files containing:
+      - 'mask': binary segmentation (uint8, 0/1)
+      - 'confidence': model confidence (float32, 0.0-1.0)
+
+    If a ROI is active, both arrays cover only the ROI region.
     """
     image_paths = sorted((dataset_dir / "JPEGImages").glob("*.jpg"))
     if not image_paths:
@@ -164,11 +171,16 @@ def infer_frames(
 
     for img_path in tqdm(image_paths, desc="Frame inference"):
         rgb = np.array(Image.open(img_path).convert("RGB"))
-        _, mask = predict(model, rgb, transform, device, threshold, roi)
-        # 0 = background, 255 = tongue
-        Image.fromarray(mask * 255).save(output_dir / f"{img_path.stem}.png")
+        _, mask, confidence = predict(model, rgb, transform, device, threshold, roi)
+        # Save both mask and confidence in compressed format
+        np.savez_compressed(
+            output_dir / f"{img_path.stem}.npz",
+            mask=mask,
+            confidence=confidence,
+        )
 
-    print(f"Saved {len(image_paths)} masks → {output_dir}/")
+    print(f"Saved {len(image_paths)} masks + confidence maps → {output_dir}/")
+    print("Load with: data = np.load('file.npz'); mask = data['mask']; conf = data['confidence']")
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────

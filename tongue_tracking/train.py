@@ -129,7 +129,7 @@ def parse_args():
     p.add_argument("--img-w", type=int, default=None,
                    help="Input width — must be divisible by 32 (default: ROI width if roi.json exists, else 512)")
     p.add_argument("--val-fraction", type=float, default=0.2)
-    p.add_argument("--workers", type=int, default=0)
+    p.add_argument("--workers", type=int, default=4, help="Number of parallel data loading workers (0 = synchronous)")
     p.add_argument("--seed", type=int, default=42, help="Seed for train/val split — keep stable across runs")
     return p.parse_args()
 
