@@ -208,3 +208,15 @@ uv run tt-train --resume checkpoints/best.pth --new-labels --epochs 200
 2. Add the corresponding frame names to `labeled-data/ImageSets/Segmentation/default.txt`.
 3. Extract the new frames: `uv run tt-extract` (skips existing ones).
 4. Fine-tune: `uv run tt-train --resume checkpoints/best.pth --new-labels`.
+
+## Running inference with different architectures
+
+ infer.py:
+  - Reads cfg["model"] from the checkpoint and calls build_model — works transparently for both architectures
+
+  To compare the two:
+  uv run tt-train --model unet   --epochs 300   # → checkpoints/unet/
+  uv run tt-train --model unetpp --epochs 300   # → checkpoints/unetpp/
+
+  uv run tt-infer --checkpoint checkpoints/unet/best.pth   --video cropped.mp4 --output-video predictions/unet.mp4
+  uv run tt-infer --checkpoint checkpoints/unetpp/best.pth --video cropped.mp4 --output-video predictions/unetpp.mp4

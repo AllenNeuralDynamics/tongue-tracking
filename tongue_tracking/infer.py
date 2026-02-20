@@ -21,6 +21,7 @@ import albumentations as A
 import cv2
 import numpy as np
 import torch
+from torch import nn
 from albumentations.pytorch import ToTensorV2
 from PIL import Image
 from tqdm import tqdm
@@ -57,7 +58,7 @@ def get_transform(img_h: int, img_w: int) -> A.Compose:
 
 @torch.no_grad()
 def predict(
-    model: UNet,
+    model: nn.Module,
     image_rgb: np.ndarray,
     transform: A.Compose,
     device: torch.device,
