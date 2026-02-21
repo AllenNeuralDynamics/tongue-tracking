@@ -18,6 +18,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -131,6 +132,30 @@ class AnnotationView(QGraphicsView):
         self._user_zoomed = False
 
 
+class HorizontalSlider(QSlider):
+    """Custom QSlider that uses Left/Right arrow keys for navigation instead of Up/Down."""
+
+    def __init__(self, orientation, parent=None):
+        super().__init__(orientation, parent)
+
+    def keyPressEvent(self, event):
+        """Override to use Left/Right keys instead of Up/Down."""
+        if event.key() == Qt.Key.Key_Left:
+            # Move left (decrease value)
+            self.setValue(self.value() - self.singleStep())
+            event.accept()
+        elif event.key() == Qt.Key.Key_Right:
+            # Move right (increase value)
+            self.setValue(self.value() + self.singleStep())
+            event.accept()
+        elif event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            # Ignore Up/Down keys
+            event.ignore()
+        else:
+            # Pass other keys to parent
+            super().keyPressEvent(event)
+
+
 class MainWindow(QMainWindow):
     """Simplified SAM2-only annotation tool."""
 
@@ -148,6 +173,8 @@ class MainWindow(QMainWindow):
         self._img_h = 0
         self._crop_mode = False  # Whether we're in crop ROI selection mode
         self._crop_start: Optional[tuple[float, float]] = None
+        self._roi_hidden = False  # Whether to hide ROI visualization (but keep the record)
+        self._crop_rect_item = None  # Visual feedback rectangle during crop selection
         
         # Load ROIs from roi.json
         self.state.crop_rois = load_roi_json()
@@ -203,12 +230,44 @@ class MainWindow(QMainWindow):
 
     def _build_toolbar(self) -> None:
         """Simplified toolbar."""
+        # ROI Size Configuration
+        self.toolbar.addWidget(QLabel("ROI Size:"))
+        
+        self.roi_width_spin = QSpinBox()
+        self.roi_width_spin.setRange(16, 2048)
+        self.roi_width_spin.setValue(64)
+        self.roi_width_spin.setPrefix("W: ")
+        self.roi_width_spin.setToolTip("ROI width in pixels")
+        self.toolbar.addWidget(self.roi_width_spin)
+        
+        self.roi_height_spin = QSpinBox()
+        self.roi_height_spin.setRange(16, 2048)
+        self.roi_height_spin.setValue(64)
+        self.roi_height_spin.setPrefix("H: ")
+        self.roi_height_spin.setToolTip("ROI height in pixels")
+        self.toolbar.addWidget(self.roi_height_spin)
+        
+        self.toolbar.addSeparator()
+        
+        # ROI Controls
         crop_btn = QPushButton("Set Crop ROI")
         crop_btn.setCheckable(True)
-        crop_btn.setToolTip("Click and drag to define crop region (visualization only)")
+        crop_btn.setToolTip("Click to place ROI at cursor position")
         crop_btn.clicked.connect(self._toggle_crop_mode)
         self.toolbar.addWidget(crop_btn)
         self._crop_btn = crop_btn
+        
+        hide_roi_btn = QPushButton("Hide ROI")
+        hide_roi_btn.setCheckable(True)
+        hide_roi_btn.setToolTip("Toggle ROI visualization (keeps ROI record)")
+        hide_roi_btn.clicked.connect(self._toggle_hide_roi)
+        self.toolbar.addWidget(hide_roi_btn)
+        self._hide_roi_btn = hide_roi_btn
+        
+        clear_roi_btn = QPushButton("Clear ROI")
+        clear_roi_btn.setToolTip("Remove ROI for current video")
+        clear_roi_btn.clicked.connect(self._clear_roi)
+        self.toolbar.addWidget(clear_roi_btn)
 
         self.toolbar.addSeparator()
 
@@ -279,6 +338,40 @@ class MainWindow(QMainWindow):
         add_btn.clicked.connect(self._add_frame_to_stack)
         btn_row.addWidget(add_btn)
         layout.addLayout(btn_row)
+        
+        # Toggle between all frames and label frames
+        self.only_label_frames_cb = QCheckBox("Seek Only Label Frames")
+        self.only_label_frames_cb.setToolTip("Toggle between all frames and only label stack frames")
+        self.only_label_frames_cb.stateChanged.connect(self._on_label_frames_toggle)
+        layout.addWidget(self.only_label_frames_cb)
+
+        # Automatic frame addition
+        auto_group = QGroupBox("Auto-add Frames")
+        auto_layout = QVBoxLayout(auto_group)
+        auto_layout.setContentsMargins(4, 4, 4, 4)
+        
+        method_row = QHBoxLayout()
+        method_row.addWidget(QLabel("Method:"))
+        self.auto_method_combo = QComboBox()
+        self.auto_method_combo.addItems(["Random", "Slice"])
+        self.auto_method_combo.currentIndexChanged.connect(self._on_auto_method_changed)
+        method_row.addWidget(self.auto_method_combo)
+        auto_layout.addLayout(method_row)
+        
+        param_row = QHBoxLayout()
+        self.auto_param_label = QLabel("Count:")
+        param_row.addWidget(self.auto_param_label)
+        self.auto_param_spin = QSpinBox()
+        self.auto_param_spin.setRange(1, 10000)
+        self.auto_param_spin.setValue(10)
+        param_row.addWidget(self.auto_param_spin)
+        auto_layout.addLayout(param_row)
+        
+        auto_btn = QPushButton("Add Frames")
+        auto_btn.clicked.connect(self._auto_add_frames)
+        auto_layout.addWidget(auto_btn)
+        
+        layout.addWidget(auto_group)
 
         self.stack_list = QListWidget()
         self.stack_list.itemClicked.connect(self._on_stack_item_clicked)
@@ -368,7 +461,7 @@ class MainWindow(QMainWindow):
         prev_btn.clicked.connect(self._prev_frame)
         layout.addWidget(prev_btn)
 
-        self.frame_slider = QSlider(Qt.Orientation.Horizontal)
+        self.frame_slider = HorizontalSlider(Qt.Orientation.Horizontal)
         self.frame_slider.setMinimum(0)
         self.frame_slider.setMaximum(0)
         self.frame_slider.valueChanged.connect(self._on_slider_changed)
@@ -486,11 +579,13 @@ class MainWindow(QMainWindow):
         if self.state.current_frame_pos > 0:
             self.state.current_frame_pos -= 1
             self.frame_slider.setValue(self.state.current_frame_pos)
+            self._decode_current_frame()
 
     def _next_frame(self) -> None:
         if self.state.current_frame_pos < len(self.state.subsampled_indices) - 1:
             self.state.current_frame_pos += 1
             self.frame_slider.setValue(self.state.current_frame_pos)
+            self._decode_current_frame()
 
     def _on_slider_changed(self, value: int) -> None:
         if self.state.current_frame_pos != value:
@@ -499,9 +594,21 @@ class MainWindow(QMainWindow):
 
     def _on_spinbox_changed(self) -> None:
         value = self.frame_spinbox.value()
+        
+        # Validate the value is within bounds
+        if value < 0 or value >= len(self.state.subsampled_indices):
+            # Invalid value, revert to current position
+            self.frame_spinbox.blockSignals(True)
+            self.frame_spinbox.setValue(self.state.current_frame_pos)
+            self.frame_spinbox.blockSignals(False)
+            self.statusBar().showMessage(f"Invalid frame position. Valid range: 0-{len(self.state.subsampled_indices) - 1}", 2000)
+            return
+        
+        # Valid value, navigate to it
         if self.state.current_frame_pos != value:
             self.state.current_frame_pos = value
             self.frame_slider.setValue(value)
+            self._decode_current_frame()
 
     def _decode_current_frame(self) -> None:
         if self._vm is None:
@@ -515,9 +622,9 @@ class MainWindow(QMainWindow):
         if frame is None:
             return
         
-        # Apply crop ROI for visualization if configured
+        # Apply crop ROI for visualization if configured (unless hidden)
         vs = self._active_video()
-        if vs and vs.video_path in self.state.crop_rois:
+        if vs and vs.video_path in self.state.crop_rois and not self._roi_hidden:
             roi = self.state.crop_rois[vs.video_path]
             frame = frame[roi.y:roi.y+roi.h, roi.x:roi.x+roi.w].copy()
         
@@ -546,6 +653,14 @@ class MainWindow(QMainWindow):
         if fi not in stack:
             stack.append(fi)
             self._refresh_stack_list()
+            
+            # If in "only label frames" mode, update subsampled indices
+            if self.only_label_frames_cb.isChecked():
+                self.state.subsampled_indices = sorted(stack)
+                self.frame_slider.setMaximum(len(self.state.subsampled_indices) - 1)
+                self.frame_spinbox.setMaximum(len(self.state.subsampled_indices) - 1)
+                self.total_label.setText(f"/ {len(self.state.subsampled_indices)}")
+            
             self.statusBar().showMessage(f"Added frame {fi} to label stack", 2000)
 
     def _refresh_stack_list(self) -> None:
@@ -567,8 +682,104 @@ class MainWindow(QMainWindow):
             pos = self.state.subsampled_indices.index(fi)
             self.state.current_frame_pos = pos
             self.frame_slider.setValue(pos)
+            self._decode_current_frame()
         except ValueError:
-            pass
+            # Frame not in current subsampled indices
+            self.statusBar().showMessage(f"Frame {fi} not in current view mode", 2000)
+
+    def _on_label_frames_toggle(self, state: int) -> None:
+        """Toggle between all frames and only label stack frames."""
+        vs = self._active_video()
+        if vs is None or self._vm is None:
+            return
+        
+        if state == Qt.CheckState.Checked.value:
+            # Show only label stack frames
+            label_frames = sorted(self.state.label_stack.get(vs.video_path, []))
+            if not label_frames:
+                self.statusBar().showMessage("No frames in label stack", 2000)
+                self.only_label_frames_cb.setChecked(False)
+                return
+            
+            self.state.subsampled_indices = label_frames
+        else:
+            # Show all frames
+            self.state.subsampled_indices = list(range(self._vm.total_frames))
+        
+        # Reset position to start
+        self.state.current_frame_pos = 0
+        
+        # Update timeline
+        self.frame_slider.setMaximum(len(self.state.subsampled_indices) - 1)
+        self.frame_spinbox.setMaximum(len(self.state.subsampled_indices) - 1)
+        self.total_label.setText(f"/ {len(self.state.subsampled_indices)}")
+        
+        # Refresh display
+        self._decode_current_frame()
+        
+        mode = "label frames only" if state == Qt.CheckState.Checked.value else "all frames"
+        self.statusBar().showMessage(f"Seeker mode: {mode}", 2000)
+    
+    def _on_auto_method_changed(self) -> None:
+        """Update label when method changes."""
+        method = self.auto_method_combo.currentText()
+        if method == "Random":
+            self.auto_param_label.setText("Count:")
+            self.auto_param_spin.setToolTip("Number of random frames to add")
+        else:  # Slice
+            self.auto_param_label.setText("Interval:")
+            self.auto_param_spin.setToolTip("Add every Nth frame")
+
+    def _auto_add_frames(self) -> None:
+        """Add frames automatically using selected method."""
+        vs = self._active_video()
+        if vs is None:
+            self.statusBar().showMessage("No video selected", 2000)
+            return
+        
+        if self._vm is None:
+            return
+        
+        method = self.auto_method_combo.currentText()
+        param = self.auto_param_spin.value()
+        
+        # Get existing frames to avoid duplicates
+        existing = set(self.state.label_stack.get(vs.video_path, []))
+        total_frames = self._vm.total_frames
+        
+        if method == "Random":
+            # Random selection
+            import random
+            available = [i for i in range(total_frames) if i not in existing]
+            if len(available) == 0:
+                self.statusBar().showMessage("All frames already in stack", 2000)
+                return
+            
+            count = min(param, len(available))
+            new_frames = random.sample(available, count)
+            
+        else:  # Slice
+            # Every Nth frame
+            new_frames = [i for i in range(0, total_frames, param) if i not in existing]
+            if len(new_frames) == 0:
+                self.statusBar().showMessage("All frames already in stack", 2000)
+                return
+        
+        # Add frames
+        stack = self.state.label_stack.setdefault(vs.video_path, [])
+        stack.extend(new_frames)
+        self._refresh_stack_list()
+        
+        # If in "only label frames" mode, update subsampled indices
+        if self.only_label_frames_cb.isChecked():
+            self.state.subsampled_indices = sorted(stack)
+            self.frame_slider.setMaximum(len(self.state.subsampled_indices) - 1)
+            self.frame_spinbox.setMaximum(len(self.state.subsampled_indices) - 1)
+            self.total_label.setText(f"/ {len(self.state.subsampled_indices)}")
+        
+        self.statusBar().showMessage(
+            f"Added {len(new_frames)} frames using {method} method", 3000
+        )
 
     # ======================================================================
     # Crop ROI selection
@@ -577,9 +788,31 @@ class MainWindow(QMainWindow):
     def _toggle_crop_mode(self) -> None:
         self._crop_mode = self._crop_btn.isChecked()
         if self._crop_mode:
-            self.statusBar().showMessage("Crop ROI mode: Click and drag to select region", 0)
+            roi_w = self.roi_width_spin.value()
+            roi_h = self.roi_height_spin.value()
+            self.statusBar().showMessage(f"Crop ROI mode: Click to place {roi_w}×{roi_h} region", 0)
         else:
             self.statusBar().showMessage("Crop ROI mode disabled", 2000)
+            self._clear_crop_preview()
+
+    def _toggle_hide_roi(self) -> None:
+        self._roi_hidden = self._hide_roi_btn.isChecked()
+        self._decode_current_frame()
+        status = "hidden (full frame)" if self._roi_hidden else "visible (cropped)"
+        self.statusBar().showMessage(f"ROI visualization {status}", 2000)
+
+    def _clear_roi(self) -> None:
+        vs = self._active_video()
+        if vs is None:
+            return
+        
+        if vs.video_path in self.state.crop_rois:
+            del self.state.crop_rois[vs.video_path]
+            save_roi_json(self.state.crop_rois)
+            self._decode_current_frame()
+            self.statusBar().showMessage(f"Cleared ROI for {vs.video_path}", 3000)
+        else:
+            self.statusBar().showMessage("No ROI set for current video", 2000)
 
     # ======================================================================
     # Mouse handlers
@@ -587,7 +820,35 @@ class MainWindow(QMainWindow):
 
     def _on_mouse_press(self, x: float, y: float, button: Qt.MouseButton, modifiers: Qt.KeyboardModifiers) -> None:
         if self._crop_mode:
-            self._crop_start = (x, y)
+            # Place ROI with configured dimensions
+            roi_w = self.roi_width_spin.value()
+            roi_h = self.roi_height_spin.value()
+            
+            # Center ROI at click position
+            roi_x = int(x - roi_w / 2)
+            roi_y = int(y - roi_h / 2)
+            
+            # Clamp to frame boundaries
+            if self._vm:
+                frame = self._vm.get_frame(self._current_frame_index())
+                if frame is not None:
+                    frame_h, frame_w = frame.shape[:2]
+                    roi_x = max(0, min(roi_x, frame_w - roi_w))
+                    roi_y = max(0, min(roi_y, frame_h - roi_h))
+            
+            vs = self._active_video()
+            if vs:
+                roi = CropROI(x=roi_x, y=roi_y, w=roi_w, h=roi_h)
+                self.state.crop_rois[vs.video_path] = roi
+                save_roi_json(self.state.crop_rois)
+                self.statusBar().showMessage(f"Crop ROI set: {roi_w}×{roi_h} at ({roi_x}, {roi_y})", 5000)
+                
+                # Refresh display
+                self._decode_current_frame()
+            
+            self._crop_btn.setChecked(False)
+            self._crop_mode = False
+            self._clear_crop_preview()
             return
         
         # SAM2 point prompting
@@ -619,34 +880,43 @@ class MainWindow(QMainWindow):
                 self._sam2_predict()
 
     def _on_mouse_release(self, x: float, y: float, button: Qt.MouseButton) -> None:
-        if self._crop_mode and self._crop_start:
-            x0, y0 = self._crop_start
-            x1, y1 = x, y
-            
-            # Create ROI (ensure positive dimensions)
-            roi_x = int(min(x0, x1))
-            roi_y = int(min(y0, y1))
-            roi_w = int(abs(x1 - x0))
-            roi_h = int(abs(y1 - y0))
-            
-            if roi_w > 10 and roi_h > 10:
-                vs = self._active_video()
-                if vs:
-                    roi = CropROI(x=roi_x, y=roi_y, w=roi_w, h=roi_h)
-                    self.state.crop_rois[vs.video_path] = roi
-                    save_roi_json(self.state.crop_rois)
-                    self.statusBar().showMessage(f"Crop ROI set: {roi_w}×{roi_h} at ({roi_x}, {roi_y})", 5000)
-                    
-                    # Refresh display
-                    self._decode_current_frame()
-            
-            self._crop_start = None
-            self._crop_btn.setChecked(False)
-            self._crop_mode = False
+        pass  # ROI placement now happens on press
 
     def _on_mouse_move(self, x: float, y: float) -> None:
         # Show crop preview if in crop mode
-        pass
+        if self._crop_mode:
+            self._draw_crop_preview(x, y)
+    
+    def _draw_crop_preview(self, x: float, y: float) -> None:
+        """Draw ROI rectangle preview centered at cursor."""
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QPen, QColor
+        from PySide6.QtCore import Qt
+        
+        # Remove old preview
+        self._clear_crop_preview()
+        
+        roi_w = self.roi_width_spin.value()
+        roi_h = self.roi_height_spin.value()
+        
+        # Center ROI at cursor
+        rect_x = x - roi_w / 2
+        rect_y = y - roi_h / 2
+        
+        # Draw dashed yellow rectangle
+        pen = QPen(QColor("#FFFF00"), 2.0)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        self._crop_rect_item = self.canvas.addRect(
+            QRectF(rect_x, rect_y, roi_w, roi_h),
+            pen
+        )
+        self._crop_rect_item.setZValue(10.0)  # Draw on top
+    
+    def _clear_crop_preview(self) -> None:
+        """Remove crop preview rectangle."""
+        if self._crop_rect_item is not None:
+            self.canvas.removeItem(self._crop_rect_item)
+            self._crop_rect_item = None
 
     # ======================================================================
     # Canvas refresh
@@ -1000,9 +1270,10 @@ class MainWindow(QMainWindow):
             
             data = json.loads(workspace_path.read_text(encoding="utf-8"))
             
-            # Load videos
+            # Load videos (avoid duplicates)
+            existing_paths = {vs.video_path for vs in self.state.open_videos}
             for video_path in data.get("videos", []):
-                if Path(video_path).exists():
+                if Path(video_path).exists() and video_path not in existing_paths:
                     self._add_video(video_path)
             
             self._refresh_video_list()
