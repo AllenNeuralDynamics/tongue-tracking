@@ -90,7 +90,14 @@ class AnnotationCanvas(QGraphicsScene):
         self._frame_item = None
         self._overlay_items = []
 
-    def refresh_annotations(self, state: AppState, img_w: int, img_h: int) -> None:
+    def refresh_annotations(
+        self, 
+        state: AppState, 
+        img_w: int, 
+        img_h: int,
+        sam2_frame_state = None,  # Optional SAM2FrameState
+        sam3_frame_state = None,  # Optional SAM3FrameState
+    ) -> None:
         """Rebuild all overlay items from AppState (frame image unchanged)."""
         self._clear_overlays()
 
@@ -117,11 +124,11 @@ class AnnotationCanvas(QGraphicsScene):
         if state.rect_wip is not None:
             self._draw_rect_wip(state.rect_wip)
 
-        if state.sam2_mode:
-            self._draw_sam2_overlays(state)
+        if state.sam2_mode and sam2_frame_state is not None:
+            self._draw_sam2_overlays(state, sam2_frame_state)
 
-        if state.sam3_mode:
-            self._draw_sam3_overlays(state)
+        if state.sam3_mode and sam3_frame_state is not None:
+            self._draw_sam3_overlays(state, sam3_frame_state)
 
     # ── Internal helpers ───────────────────────────────────────────────────────
 
@@ -243,10 +250,10 @@ class AnnotationCanvas(QGraphicsScene):
         item.setZValue(_Z_WIP)
         self._overlay_items.append(item)
 
-    def _draw_sam2_overlays(self, state: AppState) -> None:
+    def _draw_sam2_overlays(self, state: AppState, fs) -> None:  # fs is SAM2FrameState
         # Confirmed box
-        if state.sam2_box is not None:
-            x0, y0, x1, y1 = state.sam2_box
+        if fs.box is not None:
+            x0, y0, x1, y1 = fs.box
             x, y = min(x0, x1), min(y0, y1)
             w, h = abs(x1 - x0), abs(y1 - y0)
             pen = _make_pen(QColor("#00FFFF"), 2.0, dashed=True)
@@ -258,32 +265,34 @@ class AnnotationCanvas(QGraphicsScene):
         # WIP box during drag
         if state.rect_wip is not None:
             self._draw_rect_wip(state.rect_wip)
-        # Positive points (green)
-        for px, py in state.sam2_pos_points:
-            dot = self.addEllipse(
-                px - 6, py - 6, 12, 12,
-                _make_pen(QColor("white"), 2),
-                QBrush(QColor("#00FF00")),
-            )
-            dot.setZValue(_Z_PROMPTS)
-            self._overlay_items.append(dot)
-        # Negative points (red)
-        for nx, ny in state.sam2_neg_points:
-            dot = self.addEllipse(
-                nx - 6, ny - 6, 12, 12,
-                _make_pen(QColor("white"), 2),
-                QBrush(QColor("#FF0000")),
-            )
-            dot.setZValue(_Z_PROMPTS)
-            self._overlay_items.append(dot)
-        # Mask overlay (magenta)
-        if state.sam2_current_mask is not None:
-            self._draw_mask_overlay(state.sam2_current_mask, QColor(255, 0, 255, 77))
+        # Positive points (green) - scale with zoom for visibility
+        if state.show_sam_points:
+            for px, py in fs.pos_points:
+                dot = self.addEllipse(
+                    px - 15, py - 15, 30, 30,
+                    _make_pen(QColor("white"), 2),
+                    QBrush(QColor("#00FF00")),
+                )
+                dot.setZValue(_Z_PROMPTS)
+                self._overlay_items.append(dot)
+            # Negative points (red)
+            for nx, ny in fs.neg_points:
+                dot = self.addEllipse(
+                    nx - 15, ny - 15, 30, 30,
+                    _make_pen(QColor("white"), 2),
+                    QBrush(QColor("#FF0000")),
+                )
+                dot.setZValue(_Z_PROMPTS)
+                self._overlay_items.append(dot)
+        # Mask overlay (red)
+        if state.show_sam_masks and fs.current_mask is not None:
+            alpha = int(state.sam_mask_alpha * 255)
+            self._draw_mask_overlay(fs.current_mask, QColor(255, 0, 0, alpha))
 
-    def _draw_sam3_overlays(self, state: AppState) -> None:
+    def _draw_sam3_overlays(self, state: AppState, fs) -> None:  # fs is SAM3FrameState
         # Confirmed box (orange)
-        if state.sam3_box is not None:
-            x0, y0, x1, y1 = state.sam3_box
+        if fs.box is not None:
+            x0, y0, x1, y1 = fs.box
             x, y = min(x0, x1), min(y0, y1)
             w, h = abs(x1 - x0), abs(y1 - y0)
             pen = _make_pen(QColor("#FFA500"), 2.0, dashed=True)
@@ -295,30 +304,32 @@ class AnnotationCanvas(QGraphicsScene):
         # WIP box
         if state.rect_wip is not None:
             self._draw_rect_wip(state.rect_wip)
-        # Positive points (green)
-        for px, py in state.sam3_pos_points:
-            dot = self.addEllipse(
-                px - 4, py - 4, 8, 8,
-                _make_pen(QColor("black"), 1.5),
-                QBrush(QColor("#00FF00")),
-            )
-            dot.setZValue(_Z_PROMPTS)
-            self._overlay_items.append(dot)
-        # Negative points (red)
-        for px, py in state.sam3_neg_points:
-            dot = self.addEllipse(
-                px - 4, py - 4, 8, 8,
-                _make_pen(QColor("black"), 1.5),
-                QBrush(QColor("#FF0000")),
-            )
-            dot.setZValue(_Z_PROMPTS)
-            self._overlay_items.append(dot)
-        # Mask overlay (dark turquoise)
-        if state.sam3_current_mask is not None:
-            self._draw_mask_overlay(state.sam3_current_mask, QColor(0, 206, 209, 102))
+        # Positive points (green) - scale with zoom for visibility
+        if state.show_sam_points:
+            for px, py in fs.pos_points:
+                dot = self.addEllipse(
+                    px - 15, py - 15, 30, 30,
+                    _make_pen(QColor("white"), 2),
+                    QBrush(QColor("#00FF00")),
+                )
+                dot.setZValue(_Z_PROMPTS)
+                self._overlay_items.append(dot)
+            # Negative points (red)
+            for px, py in fs.neg_points:
+                dot = self.addEllipse(
+                    px - 15, py - 15, 30, 30,
+                    _make_pen(QColor("white"), 2),
+                    QBrush(QColor("#FF0000")),
+                )
+                dot.setZValue(_Z_PROMPTS)
+                self._overlay_items.append(dot)
+        # Mask overlay (red)
+        if state.show_sam_masks and fs.current_mask is not None:
+            alpha = int(state.sam_mask_alpha * 255)
+            self._draw_mask_overlay(fs.current_mask, QColor(255, 0, 0, alpha))
 
     def _draw_mask_overlay(self, mask: np.ndarray, color: QColor) -> None:
-        """Render a boolean/uint8 numpy mask as coloured polygon contours."""
+        """Render a boolean/uint8 numpy mask as coloured polygon contours without outline."""
         m = mask
         if m.ndim > 2:
             m = m.squeeze()
@@ -335,11 +346,10 @@ class AnnotationCanvas(QGraphicsScene):
                 continue
             pts = [QPointF(float(p[0][0]), float(p[0][1])) for p in contour]
             poly = QPolygonF(pts)
-            pen = QPen(
-                QColor(color.red(), color.green(), color.blue(), 200), 2
-            )
+            # No outline (transparent pen), only fill
+            pen = QPen(Qt.PenStyle.NoPen)
             fill_color = QColor(
-                color.red(), color.green(), color.blue(), 77
+                color.red(), color.green(), color.blue(), color.alpha()
             )
             item = self.addPolygon(poly, pen, QBrush(fill_color))
             item.setZValue(_Z_MASK_OVERLAY)

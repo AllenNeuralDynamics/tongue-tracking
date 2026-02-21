@@ -96,6 +96,25 @@ class RectInProgress(BaseModel):
     category_id: int = 1
 
 
+class SAM2FrameState(BaseModel):
+    """SAM2 state for a specific frame."""
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    box: list[float] | None = None  # [x0, y0, x1, y1]
+    pos_points: list[tuple[float, float]] = []  # Positive points
+    neg_points: list[tuple[float, float]] = []  # Negative points
+    current_mask: object | None = None  # Current mask (numpy array)
+
+
+class SAM3FrameState(BaseModel):
+    """SAM3 state for a specific frame."""
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    text_prompt: str = "There is a tongue in the image I want you to identify"
+    box: list[float] | None = None  # [x0, y0, x1, y1]
+    pos_points: list[tuple[float, float]] = []  # Positive points
+    neg_points: list[tuple[float, float]] = []  # Negative points
+    current_mask: object | None = None  # Current mask (numpy array)
+
+
 class AppState(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -116,21 +135,17 @@ class AppState(BaseModel):
     next_ann_id: int = 1
     undo_stack: list[dict[int, FrameAnnotations]] = []  # per-frame snapshot stack (keyed by frame_idx)
     
-    # SAM2 state
+    # SAM2 state - PER FRAME
     sam2_mode: bool = False  # Toggle SAM2 workflow
-    sam2_box: list[float] | None = None  # [x0, y0, x1, y1]
-    sam2_pos_points: list[tuple[float, float]] = []  # Positive points
-    sam2_neg_points: list[tuple[float, float]] = []  # Negative points
-    sam2_current_mask: object | None = None  # Current mask (numpy array, but stored as object for pydantic)
-    sam2_propagated: list[tuple[int, object, float]] = []  # List of (frame_idx, mask, quality)
+    sam2_frame_states: dict[str, dict[int, SAM2FrameState]] = {}  # video_path → frame_idx → SAM2FrameState
     sam2_predictor: object | None = None  # SAM2Predictor instance
     
-    # SAM3 state
+    # SAM3 state - PER FRAME
     sam3_mode: bool = False  # Toggle SAM3 workflow
-    sam3_text_prompt: str = "There is a tongue in the image I want you to identify"  # Default text prompt
-    sam3_box: list[float] | None = None  # [x0, y0, x1, y1]
-    sam3_pos_points: list[tuple[float, float]] = []  # Positive points (future support)
-    sam3_neg_points: list[tuple[float, float]] = []  # Negative points (future support)
-    sam3_current_mask: object | None = None  # Current mask (numpy array)
-    sam3_propagated: list[tuple[int, object, float]] = []  # List of (frame_idx, mask, quality)
+    sam3_frame_states: dict[str, dict[int, SAM3FrameState]] = {}  # video_path → frame_idx → SAM3FrameState
     sam3_predictor: object | None = None  # SAM3Predictor instance
+    
+    # SAM visualization controls
+    show_sam_points: bool = True  # Show/hide SAM points
+    show_sam_masks: bool = True  # Show/hide SAM masks
+    sam_mask_alpha: float = 0.4  # Mask opacity (0.0-1.0)

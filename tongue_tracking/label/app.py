@@ -7,7 +7,10 @@ SAM2/SAM3 stubs are present but not implemented (Tasks 10–11).
 from __future__ import annotations
 
 import copy
+import json
 import math
+import os
+import shutil
 import sys
 import traceback
 from pathlib import Path
@@ -15,6 +18,7 @@ from typing import Optional
 
 import cv2
 import numpy as np
+from PIL import Image
 from PySide6.QtCore import (
     Qt,
     QThread,
@@ -29,6 +33,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -77,6 +82,8 @@ from .models import (
     FrameAnnotations,
     PolygonInProgress,
     RectInProgress,
+    SAM2FrameState,
+    SAM3FrameState,
     SubsamplingConfig,
     VideoSettings,
 )
@@ -258,6 +265,9 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._connect_signals()
         self._apply_shortcuts()
+
+        # Load previous workspace if it exists
+        self._load_workspace()
 
         # Populate video list if video_root is configured
         if config.video_root and config.video_root.is_dir():
@@ -479,6 +489,34 @@ class MainWindow(QMainWindow):
         self.btn_sam2_draw_box.setToolTip("Enable box drawing mode. Drag to create a bounding box.")
         layout.addWidget(self.btn_sam2_draw_box)
 
+        # Visualization controls
+        vis_group = QGroupBox("Visualization")
+        vis_layout = QVBoxLayout()
+        
+        self.sam2_show_points_cb = QCheckBox("Show Points")
+        self.sam2_show_points_cb.setChecked(True)
+        self.sam2_show_points_cb.toggled.connect(self._on_sam_show_points_toggled)
+        vis_layout.addWidget(self.sam2_show_points_cb)
+        
+        self.sam2_show_masks_cb = QCheckBox("Show Masks")
+        self.sam2_show_masks_cb.setChecked(True)
+        self.sam2_show_masks_cb.toggled.connect(self._on_sam_show_masks_toggled)
+        vis_layout.addWidget(self.sam2_show_masks_cb)
+        
+        alpha_layout = QHBoxLayout()
+        alpha_layout.addWidget(QLabel("Mask Alpha:"))
+        self.sam_alpha_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sam_alpha_slider.setRange(0, 100)
+        self.sam_alpha_slider.setValue(40)  # 0.4 * 100
+        self.sam_alpha_slider.valueChanged.connect(self._on_sam_alpha_changed)
+        alpha_layout.addWidget(self.sam_alpha_slider)
+        self.sam_alpha_label = QLabel("40%")
+        alpha_layout.addWidget(self.sam_alpha_label)
+        vis_layout.addLayout(alpha_layout)
+        
+        vis_group.setLayout(vis_layout)
+        layout.addWidget(vis_group)
+
         form = QFormLayout()
         self.sam2_max_frames_spin = QSpinBox()
         self.sam2_max_frames_spin.setRange(1, 10000)
@@ -496,7 +534,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(QPushButton("Accept Current Mask", clicked=self._sam2_accept_mask))
         layout.addWidget(QPushButton("Clear Prompts", clicked=self._sam2_clear))
         layout.addWidget(QPushButton("Clear Propagated", clicked=self._sam2_clear_propagated))
-        layout.addWidget(QPushButton("Export VOC", clicked=self._sam2_export_voc))
 
         layout.addWidget(QLabel("Propagated frames:"))
         self.sam2_prop_list = QListWidget()
@@ -530,6 +567,13 @@ class MainWindow(QMainWindow):
         self.btn_sam3_draw_box.setToolTip("Enable box drawing mode. Drag to create a bounding box.")
         layout.addWidget(self.btn_sam3_draw_box)
 
+        # Visualization controls (shared with SAM2)
+        vis_group = QGroupBox("Visualization")
+        vis_layout = QVBoxLayout()
+        vis_layout.addWidget(QLabel("(Shared with SAM2)"))
+        vis_group.setLayout(vis_layout)
+        layout.addWidget(vis_group)
+
         form = QFormLayout()
         self.sam3_max_frames_spin = QSpinBox()
         self.sam3_max_frames_spin.setRange(1, 10000)
@@ -547,7 +591,6 @@ class MainWindow(QMainWindow):
         layout.addWidget(QPushButton("Accept Current Mask", clicked=self._sam3_accept_mask))
         layout.addWidget(QPushButton("Clear Prompts", clicked=self._sam3_clear))
         layout.addWidget(QPushButton("Clear Propagated", clicked=self._sam3_clear_propagated))
-        layout.addWidget(QPushButton("Export VOC", clicked=self._sam3_export_voc))
 
         layout.addWidget(QLabel("Propagated frames:"))
         self.sam3_prop_list = QListWidget()
@@ -658,6 +701,28 @@ class MainWindow(QMainWindow):
                 return stack[pos]
             return None
 
+    def _get_sam2_frame_state(self) -> Optional[SAM2FrameState]:
+        """Get SAM2 state for the current frame, creating if needed."""
+        vs = self._active_video()
+        fi = self._current_frame_idx()
+        if vs is None or fi is None:
+            return None
+        video_states = self.state.sam2_frame_states.setdefault(vs.video_path, {})
+        if fi not in video_states:
+            video_states[fi] = SAM2FrameState()
+        return video_states[fi]
+
+    def _get_sam3_frame_state(self) -> Optional[SAM3FrameState]:
+        """Get SAM3 state for the current frame, creating if needed."""
+        vs = self._active_video()
+        fi = self._current_frame_idx()
+        if vs is None or fi is None:
+            return None
+        video_states = self.state.sam3_frame_states.setdefault(vs.video_path, {})
+        if fi not in video_states:
+            video_states[fi] = SAM3FrameState()
+        return video_states[fi]
+
     def _get_label_stack(self) -> list[int]:
         vs = self._active_video()
         if vs is None:
@@ -684,7 +749,11 @@ class MainWindow(QMainWindow):
             self.state.undo_stack.pop(0)
 
     def _refresh_canvas(self) -> None:
-        self.canvas.refresh_annotations(self.state, self._img_w, self._img_h)
+        sam2_fs = self._get_sam2_frame_state()
+        sam3_fs = self._get_sam3_frame_state()
+        self.canvas.refresh_annotations(
+            self.state, self._img_w, self._img_h, sam2_fs, sam3_fs
+        )
 
     def _refresh_video_list(self) -> None:
         self.video_list.clear()
@@ -872,6 +941,13 @@ class MainWindow(QMainWindow):
         self.canvas.set_frame(frame)
         # Reset zoom to fit the new frame
         self.view.reset_zoom()
+        # Update SAM3 text field to show current frame's text prompt
+        if self.state.sam3_mode and hasattr(self, 'sam3_text'):
+            fs = self._get_sam3_frame_state()
+            if fs is not None:
+                self.sam3_text.blockSignals(True)
+                self.sam3_text.setText(fs.text_prompt)
+                self.sam3_text.blockSignals(False)
         self._refresh_canvas()
         self._refresh_ann_list()
 
@@ -1292,7 +1368,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Save Error", str(e))
 
     def _export_dataset(self) -> None:
-        """Save only label-stack frames as a separate COCO export."""
+        """Export all label-stack frames to VOC format.
+        
+        Exports:
+        - JPEGImages/XXXXXX.jpg: Extracted video frames  
+        - SegmentationClass/XXXXXX.png: RGB masks (tongue colored, or black for unannotated)
+        - SegmentationObject/XXXXXX.png: Copy of masks (VOC compatibility)
+        - ImageSets/Segmentation/default.txt: List of frame IDs
+        """
         vs = self._active_video()
         if vs is None or self._vm is None:
             return
@@ -1300,26 +1383,167 @@ class MainWindow(QMainWindow):
         if not stack:
             QMessageBox.information(self, "Export", "No frames in label stack.")
             return
-        all_frame_anns = self.state.annotations.get(vs.video_path, {})
-        # Only include stack frames that have annotations
-        export_anns = {fi: all_frame_anns[fi] for fi in stack if fi in all_frame_anns}
-        if not export_anns:
-            QMessageBox.information(self, "Export", "No annotations found for stack frames.")
-            return
-        dataset = frame_anns_to_coco_dicts(
-            export_anns,
-            vs.video_path,
-            vs.categories,
-            self._img_w,
-            self._img_h,
+        
+        # Show progress dialog
+        progress = QProgressDialog(
+            f"Exporting {len(stack)} frames...", "Cancel", 0, len(stack), self
         )
-        out_dir = Path(vs.output_dir)
-        export_path = out_dir / "export_stack.json"
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.show()
+        QApplication.processEvents()
+        
         try:
-            save_coco(dataset, export_path)
-            self.statusBar().showMessage(f"Exported {len(export_anns)} frames to {export_path}", 4000)
+            # Setup VOC directory structure
+            dataset_root = Path("labeled-data")
+            jpeg_dir = dataset_root / "JPEGImages"
+            seg_class_dir = dataset_root / "SegmentationClass"
+            seg_obj_dir = dataset_root / "SegmentationObject"
+            imageset_dir = dataset_root / "ImageSets" / "Segmentation"
+            default_file = imageset_dir / "default.txt"
+            
+            for d in [jpeg_dir, seg_class_dir, seg_obj_dir, imageset_dir]:
+                d.mkdir(parents=True, exist_ok=True)
+            
+            # Load existing frame IDs
+            existing_ids = set()
+            if default_file.exists():
+                with open(default_file, "r") as f:
+                    existing_ids = {line.strip() for line in f if line.strip()}
+            
+            # Open video for frame extraction
+            cap = cv2.VideoCapture(vs.video_path)
+            if not cap.isOpened():
+                raise RuntimeError(f"Failed to open video: {vs.video_path}")
+            
+            crop_roi = vs.crop_roi
+            all_frame_anns = self.state.annotations.get(vs.video_path, {})
+            created_ids = []
+            
+            # Export each frame in label stack
+            for i, fi in enumerate(stack):
+                if progress.wasCanceled():
+                    cap.release()
+                    return
+                
+                progress.setValue(i)
+                progress.setLabelText(f"Exporting frame {fi}...")
+                QApplication.processEvents()
+                
+                frame_id = f"{fi:06d}"
+                
+                # Skip if already exported
+                if frame_id in existing_ids:
+                    print(f"  Skipping {frame_id} (already in dataset)")
+                    continue
+                
+                # Extract and save frame
+                cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+                ret, frame = cap.read()
+                if not ret:
+                    print(f"Warning: Failed to read frame {fi}, skipping")
+                    continue
+                
+                # Apply crop if configured
+                if crop_roi is not None:
+                    x, y, w, h = crop_roi.x, crop_roi.y, crop_roi.w, crop_roi.h
+                    frame = frame[y: y + h, x: x + w]
+                
+                # Save frame to JPEGImages
+                jpeg_path = jpeg_dir / f"{frame_id}.jpg"
+                cv2.imwrite(str(jpeg_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                
+                # Create mask (black if no annotations, or convert from polygon)
+                h, w = frame.shape[:2]
+                mask = np.zeros((h, w), dtype=np.uint8)
+                
+                # If frame has mask annotations, convert polygons to binary mask
+                fa = all_frame_anns.get(fi)
+                if fa and fa.masks:
+                    for ann in fa.masks:
+                        for seg in ann.segmentation:
+                            # Convert flat list to points array
+                            pts = np.array([
+                                [seg[j], seg[j + 1]]
+                                for j in range(0, len(seg) - 1, 2)
+                            ], dtype=np.int32)
+                            if len(pts) > 0:
+                                cv2.fillPoly(mask, [pts], 1)
+                
+                # Convert binary mask to RGB (tongue color or black)
+                TONGUE_COLOR = (250, 50, 83)  # RGB
+                mask_rgb = np.zeros((h, w, 3), dtype=np.uint8)
+                mask_rgb[mask == 1] = TONGUE_COLOR
+                mask_rgb[mask == 0] = (0, 0, 0)
+                
+                # Save to SegmentationClass
+                seg_class_path = seg_class_dir / f"{frame_id}.png"
+                Image.fromarray(mask_rgb).save(seg_class_path)
+                
+                # Copy to SegmentationObject
+                seg_obj_path = seg_obj_dir / f"{frame_id}.png"
+                shutil.copy(seg_class_path, seg_obj_path)
+                
+                created_ids.append(frame_id)
+                existing_ids.add(frame_id)
+            
+            cap.release()
+            
+            # Update default.txt with all frame IDs (sorted)
+            if created_ids:
+                with open(default_file, "w") as f:
+                    for frame_id in sorted(existing_ids):
+                        f.write(f"{frame_id}\n")
+            
+            progress.close()
+            
+            self.statusBar().showMessage(
+                f"Exported {len(created_ids)} frames to {dataset_root}/",
+                5000
+            )
+            QMessageBox.information(
+                self, "Export Complete",
+                f"Exported dataset to: {dataset_root}/\n\n"
+                f"- {len(created_ids)} new frames\n"
+                f"- Total frames in dataset: {len(existing_ids)}\n\n"
+                f"Structure:\n"
+                f"- JPEGImages/ (frames)\n"
+                f"- SegmentationClass/ (masks)\n"
+                f"- SegmentationObject/ (masks)\n"
+                f"- ImageSets/Segmentation/default.txt"
+            )
         except Exception as e:
+            progress.close()
             QMessageBox.warning(self, "Export Error", str(e))
+            traceback.print_exc()
+    
+    def _create_mask_visualization(self, frame: np.ndarray, fa: FrameAnnotations) -> np.ndarray:
+        """Create a visualization of all masks for a frame.
+        
+        Returns an image with colored masks overlaid on black background.
+        """
+        h, w = frame.shape[:2]
+        vis = np.zeros((h, w, 3), dtype=np.uint8)
+        
+        # Draw each mask with a different color
+        colors = [
+            (255, 0, 0),    # Red
+            (0, 255, 0),    # Green
+            (0, 0, 255),    # Blue
+            (255, 255, 0),  # Cyan
+            (255, 0, 255),  # Magenta
+            (0, 255, 255),  # Yellow
+        ]
+        
+        for idx, ann in enumerate(fa.masks):
+            color = colors[idx % len(colors)]
+            # Draw filled polygon
+            if ann.segmentation:
+                pts = np.array(ann.segmentation[0]).reshape(-1, 2).astype(np.int32)
+                cv2.fillPoly(vis, [pts], color)
+                # Draw outline
+                cv2.polylines(vis, [pts], True, (255, 255, 255), 2)
+        
+        return vis
 
     # =========================================================================
     # Label stack (Task 9)
@@ -1485,11 +1709,7 @@ class MainWindow(QMainWindow):
                 self._workers.append(worker)
                 worker.start()
         else:
-            # Turn off — clear SAM2 prompts/mask
-            self.state.sam2_box = None
-            self.state.sam2_pos_points = []
-            self.state.sam2_neg_points = []
-            self.state.sam2_current_mask = None
+            # Turn off SAM2 mode
             if hasattr(self, 'btn_sam2'):
                 self.btn_sam2.setChecked(False)
             self._refresh_canvas()
@@ -1502,10 +1722,31 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage("Point mode: click to add points", 2000)
 
+    def _on_sam_show_points_toggled(self, checked: bool) -> None:
+        """Toggle visibility of SAM points."""
+        self.state.show_sam_points = checked
+        self._refresh_canvas()
+
+    def _on_sam_show_masks_toggled(self, checked: bool) -> None:
+        """Toggle visibility of SAM masks."""
+        self.state.show_sam_masks = checked
+        self._refresh_canvas()
+
+    def _on_sam_alpha_changed(self, value: int) -> None:
+        """Update SAM mask alpha (0-100 slider value)."""
+        self.state.sam_mask_alpha = value / 100.0
+        if hasattr(self, 'sam_alpha_label'):
+            self.sam_alpha_label.setText(f"{value}%")
+        self._refresh_canvas()
+
     def _sam2_mouse_press(self, x: float, y: float, ctrl: bool) -> None:
+        fs = self._get_sam2_frame_state()
+        if fs is None:
+            return
+        
         click_r = 8.0
         # Check if clicking on an existing point to delete it
-        for pts_list in (self.state.sam2_pos_points, self.state.sam2_neg_points):
+        for pts_list in (fs.pos_points, fs.neg_points):
             for i, (px, py) in enumerate(pts_list):
                 if _dist(x, y, px, py) < click_r:
                     pts_list.pop(i)
@@ -1518,7 +1759,7 @@ class MainWindow(QMainWindow):
         
         if ctrl:
             # Ctrl+click: add negative point
-            self.state.sam2_neg_points.append((x, y))
+            fs.neg_points.append((x, y))
             self._refresh_canvas()
             self._sam2_auto_predict()
         elif draw_box_mode and self.state.rect_wip is None:
@@ -1527,18 +1768,19 @@ class MainWindow(QMainWindow):
             self._refresh_canvas()
         else:
             # Default: add positive point
-            self.state.sam2_pos_points.append((x, y))
+            fs.pos_points.append((x, y))
             self._refresh_canvas()
             self._sam2_auto_predict()
 
     def _sam2_mouse_release(self, x: float, y: float) -> None:
-        if self.state.rect_wip is not None:
+        fs = self._get_sam2_frame_state()
+        if self.state.rect_wip is not None and fs is not None:
             self.state.rect_wip.x1 = x
             self.state.rect_wip.y1 = y
             x0, y0 = self.state.rect_wip.x0, self.state.rect_wip.y0
             x1, y1 = self.state.rect_wip.x1, self.state.rect_wip.y1
             if abs(x1 - x0) > 5 and abs(y1 - y0) > 5:
-                self.state.sam2_box = [x0, y0, x1, y1]
+                fs.box = [x0, y0, x1, y1]
                 self._sam2_auto_predict()
                 # Turn off draw box mode after creating box
                 if hasattr(self, 'btn_sam2_draw_box'):
@@ -1550,16 +1792,19 @@ class MainWindow(QMainWindow):
         """Run SAM2 single-frame prediction in a worker thread."""
         if self.state.sam2_predictor is None:
             return
-        # Allow prediction with just points or just box or just text
-        if not self.state.sam2_box and not self.state.sam2_pos_points:
+        fs = self._get_sam2_frame_state()
+        if fs is None:
+            return
+        # Allow prediction with just points or just box
+        if not fs.box and not fs.pos_points:
             return
         fi = self._current_frame_idx()
         if fi is None:
             return
 
-        box = np.array(self.state.sam2_box) if self.state.sam2_box else None
-        pos = np.array(self.state.sam2_pos_points) if self.state.sam2_pos_points else None
-        neg = np.array(self.state.sam2_neg_points) if self.state.sam2_neg_points else None
+        box = np.array(fs.box) if fs.box else None
+        pos = np.array(fs.pos_points) if fs.pos_points else None
+        neg = np.array(fs.neg_points) if fs.neg_points else None
         predictor = self.state.sam2_predictor
 
         def _predict():
@@ -1572,17 +1817,20 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_sam2_mask(self, mask) -> None:
-        self.state.sam2_current_mask = mask
+        fs = self._get_sam2_frame_state()
+        if fs is not None:
+            fs.current_mask = mask
         self._refresh_canvas()
 
     def _sam2_accept_mask(self) -> None:
         v = self._active_video()
         fi = self._current_frame_idx()
-        if v is None or fi is None or self.state.sam2_current_mask is None:
+        fs = self._get_sam2_frame_state()
+        if v is None or fi is None or fs is None or fs.current_mask is None:
             QMessageBox.warning(self, "SAM2", "No mask to accept")
             return
 
-        mask = self.state.sam2_current_mask.astype(np.uint8) * 255
+        mask = fs.current_mask.astype(np.uint8) * 255
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             QMessageBox.warning(self, "SAM2", "No contours found in mask")
@@ -1611,21 +1859,27 @@ class MainWindow(QMainWindow):
             fi, FrameAnnotations(frame_index=fi)
         ).masks.append(ann)
 
-        self.state.sam2_current_mask = None
-        self.state.sam2_box = None
+        # Clear frame state after acceptance
+        fs.current_mask = None
+        fs.box = None
+        fs.pos_points = []
+        fs.neg_points = []
         self._refresh_canvas()
         self._refresh_ann_list()
         self.statusBar().showMessage("SAM2 mask accepted", 2000)
 
     def _sam2_clear(self) -> None:
-        self.state.sam2_box = None
-        self.state.sam2_pos_points = []
-        self.state.sam2_neg_points = []
-        self.state.sam2_current_mask = None
+        fs = self._get_sam2_frame_state()
+        if fs is not None:
+            fs.box = None
+            fs.pos_points = []
+            fs.neg_points = []
+            fs.current_mask = None
         self._refresh_canvas()
 
     def _sam2_propagate(self) -> None:
-        if self.state.sam2_predictor is None or self.state.sam2_current_mask is None:
+        fs = self._get_sam2_frame_state()
+        if self.state.sam2_predictor is None or fs is None or fs.current_mask is None:
             QMessageBox.warning(self, "SAM2", "Run SAM2 prediction first")
             return
         fi = self._current_frame_idx()
@@ -1652,9 +1906,15 @@ class MainWindow(QMainWindow):
 
         def _done(results):
             progress.close()
-            self.state.sam2_propagated = results
-            self._refresh_sam2_prop_list()
-            self.statusBar().showMessage(f"Propagated {len(results)} frames", 3000)
+            # Store propagated masks in per-frame states
+            v = self._active_video()
+            if v:
+                for frame_idx, mask, quality in results:
+                    video_states = self.state.sam2_frame_states.setdefault(v.video_path, {})
+                    if frame_idx not in video_states:
+                        video_states[frame_idx] = SAM2FrameState()
+                    video_states[frame_idx].current_mask = mask
+            self.statusBar().showMessage(f"Propagated {len(results)} masks to frames", 3000)
 
         def _err(msg):
             progress.close()
@@ -1666,29 +1926,46 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _refresh_sam2_prop_list(self) -> None:
+        """Show frames with SAM2 masks in the current video."""
         if not hasattr(self, 'sam2_prop_list'):
             return
         self.sam2_prop_list.clear()
-        for frame_idx, _mask, quality in self.state.sam2_propagated:
-            self.sam2_prop_list.addItem(f"Frame {frame_idx}  Q:{quality:.2f}")
-
-    def _sam2_clear_propagated(self) -> None:
-        self.state.sam2_propagated = []
-        self._refresh_sam2_prop_list()
-
-    def _sam2_export_voc(self) -> None:
-        if not self.state.sam2_propagated:
-            QMessageBox.warning(self, "SAM2 Export", "No propagated frames to export")
-            return
         v = self._active_video()
         if v is None:
             return
+        frame_states = self.state.sam2_frame_states.get(v.video_path, {})
+        for frame_idx in sorted(frame_states.keys()):
+            fs = frame_states[frame_idx]
+            if fs.current_mask is not None:
+                self.sam2_prop_list.addItem(f"Frame {frame_idx}")
 
-        fi = self._current_frame_idx()
+    def _sam2_clear_propagated(self) -> None:
+        """Clear all SAM2 masks in current video."""
+        v = self._active_video()
+        if v is None:
+            return
+        if v.video_path in self.state.sam2_frame_states:
+            self.state.sam2_frame_states[v.video_path] = {}
+        self._refresh_sam2_prop_list()
+        self._refresh_canvas()
+
+    def _sam2_export_voc(self) -> None:
+        """Export all SAM2 masks in current video to VOC format."""
+        v = self._active_video()
+        if v is None:
+            return
+        
+        # Collect all frames with masks from frame states
+        frame_states = self.state.sam2_frame_states.get(v.video_path, {})
         all_masks = []
-        if fi is not None and self.state.sam2_current_mask is not None:
-            all_masks.append((fi, self.state.sam2_current_mask))
-        all_masks.extend((fid, m) for fid, m, _ in self.state.sam2_propagated)
+        for frame_idx in sorted(frame_states.keys()):
+            fs = frame_states[frame_idx]
+            if fs.current_mask is not None:
+                all_masks.append((frame_idx, fs.current_mask))
+        
+        if not all_masks:
+            QMessageBox.warning(self, "SAM2 Export", "No frames with masks to export")
+            return
 
         progress = QProgressDialog(
             f"Exporting {len(all_masks)} masks…", None, 0, 0, self
@@ -1706,8 +1983,10 @@ class MainWindow(QMainWindow):
 
         def _done(created_ids):
             progress.close()
-            self.state.sam2_propagated = []
-            self.state.sam2_current_mask = None
+            # Clear exported frames from state
+            for frame_idx, _ in all_masks:
+                if frame_idx in frame_states:
+                    frame_states[frame_idx].current_mask = None
             self._refresh_sam2_prop_list()
             self._refresh_canvas()
             self.statusBar().showMessage(
@@ -1738,10 +2017,6 @@ class MainWindow(QMainWindow):
         # Disable SAM2 if active
         if self.state.sam2_mode:
             self.state.sam2_mode = False
-            self.state.sam2_box = None
-            self.state.sam2_pos_points = []
-            self.state.sam2_neg_points = []
-            self.state.sam2_current_mask = None
             if hasattr(self, 'btn_sam2'):
                 self.btn_sam2.setChecked(False)
 
@@ -1791,14 +2066,18 @@ class MainWindow(QMainWindow):
                 self._workers.append(worker)
                 worker.start()
         else:
-            self.state.sam3_box = None
-            self.state.sam3_current_mask = None
+            fs = self._get_sam3_frame_state()
+            if fs:
+                fs.box = None
+                fs.current_mask = None
             if hasattr(self, 'btn_sam3'):
                 self.btn_sam3.setChecked(False)
             self._refresh_canvas()
 
     def _on_sam3_text_changed(self, text: str) -> None:
-        self.state.sam3_text_prompt = text
+        fs = self._get_sam3_frame_state()
+        if fs is not None:
+            fs.text_prompt = text
         if self.state.sam3_mode and self.state.sam3_predictor is not None:
             QTimer.singleShot(300, self._sam3_run_prediction)  # debounce 300ms
 
@@ -1811,12 +2090,16 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Point mode: click to add points", 2000)
 
     def _sam3_mouse_press(self, x: float, y: float, ctrl: bool) -> None:
+        fs = self._get_sam3_frame_state()
+        if fs is None:
+            return
+        
         # Check if in draw box mode
         draw_box_mode = hasattr(self, 'btn_sam3_draw_box') and self.btn_sam3_draw_box.isChecked()
         
         if ctrl:
             # Ctrl+click: add negative point
-            self.state.sam3_neg_points.append((x, y))
+            fs.neg_points.append((x, y))
             self._refresh_canvas()
             QTimer.singleShot(50, self._sam3_run_prediction)
             return
@@ -1827,25 +2110,26 @@ class MainWindow(QMainWindow):
             self._refresh_canvas()
         else:
             # Default: add positive point
-            self.state.sam3_pos_points.append((x, y))
+            fs.pos_points.append((x, y))
             self._refresh_canvas()
             QTimer.singleShot(50, self._sam3_run_prediction)
 
     def _sam3_mouse_release(self, x: float, y: float) -> None:
-        if self.state.rect_wip is not None:
+        fs = self._get_sam3_frame_state()
+        if self.state.rect_wip is not None and fs is not None:
             self.state.rect_wip.x1 = x
             self.state.rect_wip.y1 = y
             x0, y0 = self.state.rect_wip.x0, self.state.rect_wip.y0
             x1, y1 = self.state.rect_wip.x1, self.state.rect_wip.y1
             if abs(x1 - x0) > 5 and abs(y1 - y0) > 5:
-                self.state.sam3_box = [x0, y0, x1, y1]
+                fs.box = [x0, y0, x1, y1]
                 QTimer.singleShot(50, self._sam3_run_prediction)
                 # Turn off draw box mode after creating box
                 if hasattr(self, 'btn_sam3_draw_box'):
                     self.btn_sam3_draw_box.setChecked(False)
             else:
                 # Too small — treat as positive point
-                self.state.sam3_pos_points.append((x0, y0))
+                fs.pos_points.append((x0, y0))
                 QTimer.singleShot(50, self._sam3_run_prediction)
             self.state.rect_wip = None
             self._refresh_canvas()
@@ -1853,13 +2137,16 @@ class MainWindow(QMainWindow):
     def _sam3_run_prediction(self) -> None:
         if self.state.sam3_predictor is None:
             return
+        fs = self._get_sam3_frame_state()
+        if fs is None:
+            return
         fi = self._current_frame_idx()
         if fi is None:
             return
-        text = self.state.sam3_text_prompt.strip()
-        box = np.array(self.state.sam3_box) if self.state.sam3_box else None
-        pos = np.array(self.state.sam3_pos_points) if self.state.sam3_pos_points else None
-        neg = np.array(self.state.sam3_neg_points) if self.state.sam3_neg_points else None
+        text = fs.text_prompt.strip()
+        box = np.array(fs.box) if fs.box else None
+        pos = np.array(fs.pos_points) if fs.pos_points else None
+        neg = np.array(fs.neg_points) if fs.neg_points else None
         # Allow prediction with just text or just points or just box
         if not text and box is None and pos is None:
             return
@@ -1882,17 +2169,20 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_sam3_mask(self, mask) -> None:
-        self.state.sam3_current_mask = mask
+        fs = self._get_sam3_frame_state()
+        if fs is not None:
+            fs.current_mask = mask
         self._refresh_canvas()
 
     def _sam3_accept_mask(self) -> None:
         v = self._active_video()
         fi = self._current_frame_idx()
-        if v is None or fi is None or self.state.sam3_current_mask is None:
+        fs = self._get_sam3_frame_state()
+        if v is None or fi is None or fs is None or fs.current_mask is None:
             QMessageBox.warning(self, "SAM3", "No mask to accept")
             return
 
-        mask = self.state.sam3_current_mask.astype(np.uint8) * 255
+        mask = fs.current_mask.astype(np.uint8) * 255
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             QMessageBox.warning(self, "SAM3", "No contours found in mask")
@@ -1921,26 +2211,32 @@ class MainWindow(QMainWindow):
             fi, FrameAnnotations(frame_index=fi)
         ).masks.append(ann)
 
-        self.state.sam3_current_mask = None
-        self.state.sam3_box = None
+        # Clear frame state after acceptance
+        fs.current_mask = None
+        fs.box = None
+        fs.pos_points = []
+        fs.neg_points = []
         self._refresh_canvas()
         self._refresh_ann_list()
         self.statusBar().showMessage("SAM3 mask accepted", 2000)
 
     def _sam3_clear(self) -> None:
-        self.state.sam3_text_prompt = "There is a tongue in the image I want you to identify"
-        self.state.sam3_box = None
-        self.state.sam3_pos_points = []
-        self.state.sam3_neg_points = []
-        self.state.sam3_current_mask = None
-        if hasattr(self, 'sam3_text') and self.sam3_text is not None:
-            self.sam3_text.blockSignals(True)
-            self.sam3_text.setText(self.state.sam3_text_prompt)
-            self.sam3_text.blockSignals(False)
+        fs = self._get_sam3_frame_state()
+        if fs is not None:
+            fs.text_prompt = "There is a tongue in the image I want you to identify"
+            fs.box = None
+            fs.pos_points = []
+            fs.neg_points = []
+            fs.current_mask = None
+            if hasattr(self, 'sam3_text') and self.sam3_text is not None:
+                self.sam3_text.blockSignals(True)
+                self.sam3_text.setText(fs.text_prompt)
+                self.sam3_text.blockSignals(False)
         self._refresh_canvas()
 
     def _sam3_propagate(self) -> None:
-        if self.state.sam3_predictor is None or self.state.sam3_current_mask is None:
+        fs = self._get_sam3_frame_state()
+        if self.state.sam3_predictor is None or fs is None or fs.current_mask is None:
             QMessageBox.warning(self, "SAM3", "Run SAM3 prediction first")
             return
         fi = self._current_frame_idx()
@@ -1950,8 +2246,8 @@ class MainWindow(QMainWindow):
         max_frames = self.sam3_max_frames_spin.value()
         threshold = self.sam3_quality_spin.value()
         predictor = self.state.sam3_predictor
-        text = self.state.sam3_text_prompt.strip()
-        box = np.array(self.state.sam3_box) if self.state.sam3_box else None
+        text = fs.text_prompt.strip()
+        box = np.array(fs.box) if fs.box else None
 
         progress = QProgressDialog(
             f"Propagating SAM3 (up to {max_frames} frames)…", "Cancel", 0, 0, self
@@ -1973,9 +2269,17 @@ class MainWindow(QMainWindow):
 
         def _done(results):
             progress.close()
-            self.state.sam3_propagated = results
-            self._refresh_sam3_prop_list()
-            self.statusBar().showMessage(f"SAM3 propagated {len(results)} frames", 3000)
+            # Store propagated masks in per-frame states
+            v = self._active_video()
+            if v:
+                for frame_idx, mask, quality in results:
+                    video_states = self.state.sam3_frame_states.setdefault(v.video_path, {})
+                    if frame_idx not in video_states:
+                        video_states[frame_idx] = SAM3FrameState()
+                    video_states[frame_idx].current_mask = mask
+                    # Copy text prompt to propagated frames
+                    video_states[frame_idx].text_prompt = text
+            self.statusBar().showMessage(f"SAM3 propagated {len(results)} masks to frames", 3000)
 
         def _err(msg):
             progress.close()
@@ -1987,29 +2291,46 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _refresh_sam3_prop_list(self) -> None:
+        """Show frames with SAM3 masks in the current video."""
         if not hasattr(self, 'sam3_prop_list'):
             return
         self.sam3_prop_list.clear()
-        for frame_idx, _mask, quality in self.state.sam3_propagated:
-            self.sam3_prop_list.addItem(f"Frame {frame_idx}  Q:{quality:.2f}")
-
-    def _sam3_clear_propagated(self) -> None:
-        self.state.sam3_propagated = []
-        self._refresh_sam3_prop_list()
-
-    def _sam3_export_voc(self) -> None:
-        if not self.state.sam3_propagated:
-            QMessageBox.warning(self, "SAM3 Export", "No propagated frames to export")
-            return
         v = self._active_video()
         if v is None:
             return
+        frame_states = self.state.sam3_frame_states.get(v.video_path, {})
+        for frame_idx in sorted(frame_states.keys()):
+            fs = frame_states[frame_idx]
+            if fs.current_mask is not None:
+                self.sam3_prop_list.addItem(f"Frame {frame_idx}")
 
-        fi = self._current_frame_idx()
+    def _sam3_clear_propagated(self) -> None:
+        """Clear all SAM3 masks in current video."""
+        v = self._active_video()
+        if v is None:
+            return
+        if v.video_path in self.state.sam3_frame_states:
+            self.state.sam3_frame_states[v.video_path] = {}
+        self._refresh_sam3_prop_list()
+        self._refresh_canvas()
+
+    def _sam3_export_voc(self) -> None:
+        """Export all SAM3 masks in current video to VOC format."""
+        v = self._active_video()
+        if v is None:
+            return
+        
+        # Collect all frames with masks from frame states
+        frame_states = self.state.sam3_frame_states.get(v.video_path, {})
         all_masks = []
-        if fi is not None and self.state.sam3_current_mask is not None:
-            all_masks.append((fi, self.state.sam3_current_mask))
-        all_masks.extend((fid, m) for fid, m, _ in self.state.sam3_propagated)
+        for frame_idx in sorted(frame_states.keys()):
+            fs = frame_states[frame_idx]
+            if fs.current_mask is not None:
+                all_masks.append((frame_idx, fs.current_mask))
+        
+        if not all_masks:
+            QMessageBox.warning(self, "SAM3 Export", "No frames with masks to export")
+            return
 
         progress = QProgressDialog(
             f"Exporting {len(all_masks)} masks…", None, 0, 0, self
@@ -2027,8 +2348,10 @@ class MainWindow(QMainWindow):
 
         def _done(created_ids):
             progress.close()
-            self.state.sam3_propagated = []
-            self.state.sam3_current_mask = None
+            # Clear exported frames from state
+            for frame_idx, _ in all_masks:
+                if frame_idx in frame_states:
+                    frame_states[frame_idx].current_mask = None
             self._refresh_sam3_prop_list()
             self._refresh_canvas()
             self.statusBar().showMessage(
@@ -2049,6 +2372,9 @@ class MainWindow(QMainWindow):
     # =========================================================================
 
     def closeEvent(self, event) -> None:
+        # Save workspace before closing
+        self._save_workspace()
+        
         if self._vm is not None:
             self._vm.release()
         # Wait for all workers
@@ -2056,6 +2382,222 @@ class MainWindow(QMainWindow):
             w.quit()
             w.wait(3000)
         super().closeEvent(event)
+
+    # =========================================================================
+    # Workspace Save/Load
+    # =========================================================================
+
+    def _get_workspace_path(self) -> Path:
+        """Get the path to the workspace file."""
+        if self.config.label_root and self.config.label_root.is_dir():
+            return self.config.label_root / "tt-label-workspace.json"
+        return Path("tt-label-workspace.json")
+
+    def _save_workspace(self) -> None:
+        """Save the entire application state to a workspace file."""
+        workspace_path = self._get_workspace_path()
+        try:
+            # Convert AppState to JSON-serializable format
+            workspace_data = {
+                "version": "1.0",
+                "open_videos": [],
+                "active_video_index": self.state.active_video_index,
+                "subsampled_indices": self.state.subsampled_indices,
+                "current_frame_pos": self.state.current_frame_pos,
+                "browse_mode": self.state.browse_mode,
+                "tool": self.state.tool,
+                "active_category_id": self.state.active_category_id,
+                "next_ann_id": self.state.next_ann_id,
+                "annotations": {},
+                "label_stack": {},
+                "sam2_frame_states": {},
+                "sam3_frame_states": {},
+            }
+            
+            # Serialize open videos
+            for vs in self.state.open_videos:
+                video_dict = {
+                    "video_path": vs.video_path,
+                    "output_dir": vs.output_dir,
+                    "crop_roi": None,
+                    "subsampling": {
+                        "mode": vs.subsampling.mode,
+                        "every_n": vs.subsampling.every_n,
+                        "custom_indices": vs.subsampling.custom_indices,
+                    },
+                    "categories": [
+                        {"id": cat.id, "name": cat.name, "supercategory": cat.supercategory}
+                        for cat in vs.categories
+                    ],
+                }
+                if vs.crop_roi:
+                    video_dict["crop_roi"] = {
+                        "x": vs.crop_roi.x,
+                        "y": vs.crop_roi.y,
+                        "w": vs.crop_roi.w,
+                        "h": vs.crop_roi.h,
+                    }
+                workspace_data["open_videos"].append(video_dict)
+            
+            # Serialize annotations (per video, per frame)
+            for video_path, frame_anns in self.state.annotations.items():
+                video_anns = {}
+                for frame_idx, fa in frame_anns.items():
+                    video_anns[str(frame_idx)] = {
+                        "frame_index": fa.frame_index,
+                        "masks": [ann.model_dump() for ann in fa.masks],
+                        "rects": [ann.model_dump() for ann in fa.rects],
+                        "points": [ann.model_dump() for ann in fa.points],
+                    }
+                workspace_data["annotations"][video_path] = video_anns
+            
+            # Serialize label stacks
+            for video_path, stack in self.state.label_stack.items():
+                workspace_data["label_stack"][video_path] = stack
+            
+            # Serialize SAM2 frame states (excluding masks - too large)
+            for video_path, frame_states in self.state.sam2_frame_states.items():
+                video_sam2 = {}
+                for frame_idx, fs in frame_states.items():
+                    video_sam2[str(frame_idx)] = {
+                        "box": fs.box,
+                        "pos_points": fs.pos_points,
+                        "neg_points": fs.neg_points,
+                        # Skip current_mask - too large and ephemeral
+                    }
+                workspace_data["sam2_frame_states"][video_path] = video_sam2
+            
+            # Serialize SAM3 frame states (excluding masks)
+            for video_path, frame_states3 in self.state.sam3_frame_states.items():
+                video_sam3 = {}
+                for frame_idx, fs3 in frame_states3.items():
+                    video_sam3[str(frame_idx)] = {
+                        "text_prompt": fs3.text_prompt,
+                        "box": fs3.box,
+                        "pos_points": fs3.pos_points,
+                        "neg_points": fs3.neg_points,
+                        # Skip current_mask
+                    }
+                workspace_data["sam3_frame_states"][video_path] = video_sam3
+            
+            # Write atomically
+            tmp_path = workspace_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(workspace_data, indent=2), encoding="utf-8")
+            os.replace(tmp_path, workspace_path)
+            
+            print(f"Workspace saved to {workspace_path}")
+        except Exception as e:
+            print(f"Warning: Failed to save workspace: {e}")
+
+    def _load_workspace(self) -> None:
+        """Load application state from workspace file if it exists."""
+        workspace_path = self._get_workspace_path()
+        if not workspace_path.exists():
+            return
+        
+        try:
+            import json
+            workspace_data = json.loads(workspace_path.read_text(encoding="utf-8"))
+            
+            # Check version
+            version = workspace_data.get("version", "1.0")
+            if version != "1.0":
+                print(f"Warning: Unknown workspace version {version}, attempting to load anyway")
+            
+            # Restore open videos
+            from .models import VideoSettings, SubsamplingConfig, CategoryDef, CropROI
+            for video_dict in workspace_data.get("open_videos", []):
+                crop_roi = None
+                if video_dict.get("crop_roi"):
+                    crop_roi = CropROI(**video_dict["crop_roi"])
+                
+                subsampling = SubsamplingConfig(**video_dict["subsampling"])
+                categories = [CategoryDef(**cat) for cat in video_dict["categories"]]
+                
+                vs = VideoSettings(
+                    video_path=video_dict["video_path"],
+                    output_dir=video_dict["output_dir"],
+                    crop_roi=crop_roi,
+                    subsampling=subsampling,
+                    categories=categories,
+                )
+                
+                # Only add if video file still exists
+                if Path(vs.video_path).exists():
+                    self.state.open_videos.append(vs)
+                else:
+                    print(f"Warning: Video not found, skipping: {vs.video_path}")
+            
+            # Restore annotations
+            from .models import FrameAnnotations, COCOMaskAnnotation, COCORectAnnotation, COCOPointAnnotation
+            for video_path, video_anns in workspace_data.get("annotations", {}).items():
+                frame_anns = {}
+                for frame_idx_str, fa_dict in video_anns.items():
+                    frame_idx = int(frame_idx_str)
+                    fa = FrameAnnotations(frame_index=frame_idx)
+                    fa.masks = [COCOMaskAnnotation(**ann) for ann in fa_dict.get("masks", [])]
+                    fa.rects = [COCORectAnnotation(**ann) for ann in fa_dict.get("rects", [])]
+                    fa.points = [COCOPointAnnotation(**ann) for ann in fa_dict.get("points", [])]
+                    frame_anns[frame_idx] = fa
+                self.state.annotations[video_path] = frame_anns
+            
+            # Restore label stacks
+            for video_path, stack in workspace_data.get("label_stack", {}).items():
+                self.state.label_stack[video_path] = stack
+            
+            # Restore SAM2 frame states
+            from .models import SAM2FrameState
+            for video_path, video_sam2 in workspace_data.get("sam2_frame_states", {}).items():
+                frame_states = {}
+                for frame_idx_str, fs_dict in video_sam2.items():
+                    frame_idx = int(frame_idx_str)
+                    fs = SAM2FrameState(
+                        box=fs_dict.get("box"),
+                        pos_points=fs_dict.get("pos_points", []),
+                        neg_points=fs_dict.get("neg_points", []),
+                    )
+                    frame_states[frame_idx] = fs
+                self.state.sam2_frame_states[video_path] = frame_states
+            
+            # Restore SAM3 frame states
+            from .models import SAM3FrameState
+            for video_path, video_sam3 in workspace_data.get("sam3_frame_states", {}).items():
+                frame_states3 = {}
+                for frame_idx_str, fs_dict in video_sam3.items():
+                    frame_idx = int(frame_idx_str)
+                    fs3 = SAM3FrameState(
+                        text_prompt=fs_dict.get("text_prompt", "There is a tongue in the image I want you to identify"),
+                        box=fs_dict.get("box"),
+                        pos_points=fs_dict.get("pos_points", []),
+                        neg_points=fs_dict.get("neg_points", []),
+                    )
+                    frame_states3[frame_idx] = fs3
+                self.state.sam3_frame_states[video_path] = frame_states3
+            
+            # Restore simple state fields
+            self.state.active_video_index = workspace_data.get("active_video_index")
+            self.state.subsampled_indices = workspace_data.get("subsampled_indices", [])
+            self.state.current_frame_pos = workspace_data.get("current_frame_pos", 0)
+            self.state.browse_mode = workspace_data.get("browse_mode", True)
+            self.state.tool = workspace_data.get("tool", "polygon")
+            self.state.active_category_id = workspace_data.get("active_category_id", 1)
+            self.state.next_ann_id = workspace_data.get("next_ann_id", 1)
+            
+            # Update UI to reflect loaded state
+            self._refresh_video_list()
+            if self.state.active_video_index is not None and self.state.open_videos:
+                # Open the last active video
+                idx = min(self.state.active_video_index, len(self.state.open_videos) - 1)
+                if idx >= 0:
+                    self.video_list.setCurrentRow(idx)
+                    self._on_video_selected(idx)
+            
+            print(f"Workspace loaded from {workspace_path}")
+            self.statusBar().showMessage(f"Loaded workspace: {len(self.state.open_videos)} videos, {sum(len(anns) for anns in self.state.annotations.values())} annotated frames", 5000)
+        except Exception as e:
+            print(f"Warning: Failed to load workspace: {e}")
+            import traceback
+            traceback.print_exc()
 
 
 # ---------------------------------------------------------------------------

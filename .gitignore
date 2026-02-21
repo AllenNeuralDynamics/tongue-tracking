@@ -18,7 +18,7 @@ wheels/
 
 # Extracted frames (reproducible with: uv run tt-extract)
 labeled-data/*
-
+training-data/*
 # Model checkpoints
 checkpoints/
 
