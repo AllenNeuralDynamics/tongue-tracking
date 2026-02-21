@@ -230,6 +230,8 @@ class MainWindow(QMainWindow):
         self._workers: list[_Worker] = []
         self._img_w: int = 0
         self._img_h: int = 0
+        self._rect_drag_active: bool = False
+        self._rect_drag_start: tuple[float, float] = (0.0, 0.0)
 
         self.setWindowTitle("tt-label")
         self.resize(1400, 900)
@@ -778,6 +780,7 @@ class MainWindow(QMainWindow):
         self._update_timeline()
 
         crop_roi = vs.crop_roi
+        # VideoManager doesn't expose raw frame access; accessing _cap directly
         cap = self._vm._cap  # direct access to cv2.VideoCapture
 
         def _decode():
@@ -896,6 +899,9 @@ class MainWindow(QMainWindow):
         wip = self.state.polygon_wip
         if wip is None or len(wip.vertices) < 3:
             return
+        fi = self._current_frame_idx()
+        if fi is None:
+            return
         self._push_undo()
         fa = self._get_or_create_frame_anns()
         if fa is None:
@@ -906,7 +912,7 @@ class MainWindow(QMainWindow):
         area = _poly_area(verts)
         ann = COCOMaskAnnotation(
             id=self.state.next_ann_id,
-            image_id=self._current_frame_idx() or 0,
+            image_id=fi,
             category_id=wip.category_id,
             segmentation=[seg],
             bbox=bbox,
@@ -924,13 +930,16 @@ class MainWindow(QMainWindow):
         bw, bh = abs(x1 - x0), abs(y1 - y0)
         if bw < 2 or bh < 2:
             return
+        fi = self._current_frame_idx()
+        if fi is None:
+            return
         self._push_undo()
         fa = self._get_or_create_frame_anns()
         if fa is None:
             return
         ann = COCORectAnnotation(
             id=self.state.next_ann_id,
-            image_id=self._current_frame_idx() or 0,
+            image_id=fi,
             category_id=wip.category_id,
             bbox=[bx, by, bw, bh],
             area=bw * bh,
@@ -942,13 +951,16 @@ class MainWindow(QMainWindow):
         self._refresh_ann_list()
 
     def _finalize_point(self, x: float, y: float) -> None:
+        fi = self._current_frame_idx()
+        if fi is None:
+            return
         self._push_undo()
         fa = self._get_or_create_frame_anns()
         if fa is None:
             return
         ann = COCOPointAnnotation(
             id=self.state.next_ann_id,
-            image_id=self._current_frame_idx() or 0,
+            image_id=fi,
             category_id=self.state.active_category_id,
             keypoints=[x, y, 2.0],
             num_keypoints=1,
@@ -1406,7 +1418,7 @@ class MainWindow(QMainWindow):
         # Wait for all workers
         for w in list(self._workers):
             w.quit()
-            w.wait(500)
+            w.wait(3000)
         super().closeEvent(event)
 
 
