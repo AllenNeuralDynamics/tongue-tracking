@@ -18,6 +18,7 @@ import numpy as np
 from PySide6.QtCore import (
     Qt,
     QThread,
+    QTimer,
     Signal,
     QSize,
 )
@@ -42,6 +43,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -1362,51 +1364,425 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Added {added} frames to label stack.", 3000)
 
     # =========================================================================
-    # SAM2 stubs (Task 10 — not implemented yet)
+    # SAM2 (Task 10)
     # =========================================================================
 
     def _toggle_sam2(self) -> None:
-        pass
+        v = self._active_video()
+        if v is None:
+            if hasattr(self, 'btn_sam2'):
+                self.btn_sam2.setChecked(False)
+            QMessageBox.warning(self, "SAM2", "Open a video first")
+            return
 
-    def _sam2_mouse_press(self, x, y, ctrl) -> None:
-        pass
+        self.state.sam2_mode = not self.state.sam2_mode
 
-    def _sam2_mouse_release(self, x, y) -> None:
-        pass
+        if self.state.sam2_mode:
+            self.state.polygon_wip = None
+            self.state.rect_wip = None
+            if self.state.sam2_predictor is None:
+                progress = QProgressDialog("Loading SAM2 model…", None, 0, 0, self)
+                progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+                progress.show()
+                QApplication.processEvents()
+
+                from ..sam2_model import SAM2Predictor
+
+                def _init():
+                    pred = SAM2Predictor(model_size="small")
+                    pred.init_video(Path(v.video_path))
+                    return pred
+
+                worker = _Worker(_init)
+
+                def _on_done(pred):
+                    progress.close()
+                    self.state.sam2_predictor = pred
+                    if hasattr(self, 'btn_sam2'):
+                        self.btn_sam2.setChecked(True)
+                    self.statusBar().showMessage("SAM2 ready — draw a box to start", 3000)
+                    self._refresh_canvas()
+
+                def _on_err(msg):
+                    progress.close()
+                    self.state.sam2_mode = False
+                    if hasattr(self, 'btn_sam2'):
+                        self.btn_sam2.setChecked(False)
+                    QMessageBox.critical(self, "SAM2 Error", msg)
+
+                worker.finished.connect(_on_done)
+                worker.error.connect(_on_err)
+                self._workers.append(worker)
+                worker.start()
+        else:
+            # Turn off — clear SAM2 prompts/mask
+            self.state.sam2_box = None
+            self.state.sam2_pos_points = []
+            self.state.sam2_neg_points = []
+            self.state.sam2_current_mask = None
+            if hasattr(self, 'btn_sam2'):
+                self.btn_sam2.setChecked(False)
+            self._refresh_canvas()
+
+    def _sam2_mouse_press(self, x: float, y: float, ctrl: bool) -> None:
+        click_r = 8.0
+        # Check if clicking on an existing point to delete it
+        for pts_list in (self.state.sam2_pos_points, self.state.sam2_neg_points):
+            for i, (px, py) in enumerate(pts_list):
+                if _dist(x, y, px, py) < click_r:
+                    pts_list.pop(i)
+                    self._refresh_canvas()
+                    self._sam2_auto_predict()
+                    return
+        if ctrl:
+            self.state.sam2_neg_points.append((x, y))
+            self._refresh_canvas()
+            self._sam2_auto_predict()
+        elif self.state.rect_wip is None and self.state.sam2_box is None:
+            # Start box drag
+            self.state.rect_wip = RectInProgress(x0=x, y0=y, x1=x, y1=y, category_id=1)
+            self._refresh_canvas()
+        else:
+            # Add positive point
+            self.state.sam2_pos_points.append((x, y))
+            self._refresh_canvas()
+            self._sam2_auto_predict()
+
+    def _sam2_mouse_release(self, x: float, y: float) -> None:
+        if self.state.rect_wip is not None:
+            self.state.rect_wip.x1 = x
+            self.state.rect_wip.y1 = y
+            x0, y0 = self.state.rect_wip.x0, self.state.rect_wip.y0
+            x1, y1 = self.state.rect_wip.x1, self.state.rect_wip.y1
+            if abs(x1 - x0) > 5 and abs(y1 - y0) > 5:
+                self.state.sam2_box = [x0, y0, x1, y1]
+                self._sam2_auto_predict()
+            self.state.rect_wip = None
+            self._refresh_canvas()
+
+    def _sam2_auto_predict(self) -> None:
+        """Run SAM2 single-frame prediction in a worker thread."""
+        if self.state.sam2_predictor is None:
+            return
+        if not self.state.sam2_box and not self.state.sam2_pos_points:
+            return
+        fi = self._current_frame_idx()
+        if fi is None:
+            return
+
+        box = np.array(self.state.sam2_box) if self.state.sam2_box else None
+        pos = np.array(self.state.sam2_pos_points) if self.state.sam2_pos_points else None
+        neg = np.array(self.state.sam2_neg_points) if self.state.sam2_neg_points else None
+        predictor = self.state.sam2_predictor
+
+        def _predict():
+            return predictor.predict_frame(fi, box, pos, neg)
+
+        worker = _Worker(_predict)
+        worker.finished.connect(self._on_sam2_mask)
+        worker.error.connect(lambda msg: self.statusBar().showMessage(f"SAM2: {msg}", 3000))
+        self._workers.append(worker)
+        worker.start()
+
+    def _on_sam2_mask(self, mask) -> None:
+        self.state.sam2_current_mask = mask
+        self._refresh_canvas()
 
     def _sam2_propagate(self) -> None:
-        pass
+        if self.state.sam2_predictor is None or self.state.sam2_current_mask is None:
+            QMessageBox.warning(self, "SAM2", "Run SAM2 prediction first")
+            return
+        fi = self._current_frame_idx()
+        if fi is None:
+            return
 
-    def _sam2_export_voc(self) -> None:
-        pass
+        max_frames = self.sam2_max_frames_spin.value()
+        threshold = self.sam2_quality_spin.value()
+        predictor = self.state.sam2_predictor
+
+        progress = QProgressDialog(
+            f"Propagating SAM2 (up to {max_frames} frames)…", "Cancel", 0, 0, self
+        )
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.show()
+        QApplication.processEvents()
+
+        def _propagate():
+            return predictor.propagate_forward(
+                start_frame=fi, max_frames=max_frames, quality_threshold=threshold
+            )
+
+        worker = _Worker(_propagate)
+
+        def _done(results):
+            progress.close()
+            self.state.sam2_propagated = results
+            self._refresh_sam2_prop_list()
+            self.statusBar().showMessage(f"Propagated {len(results)} frames", 3000)
+
+        def _err(msg):
+            progress.close()
+            QMessageBox.critical(self, "SAM2 Propagation", msg)
+
+        worker.finished.connect(_done)
+        worker.error.connect(_err)
+        self._workers.append(worker)
+        worker.start()
+
+    def _refresh_sam2_prop_list(self) -> None:
+        if not hasattr(self, 'sam2_prop_list'):
+            return
+        self.sam2_prop_list.clear()
+        for frame_idx, _mask, quality in self.state.sam2_propagated:
+            self.sam2_prop_list.addItem(f"Frame {frame_idx}  Q:{quality:.2f}")
 
     def _sam2_clear_propagated(self) -> None:
-        pass
+        self.state.sam2_propagated = []
+        self._refresh_sam2_prop_list()
+
+    def _sam2_export_voc(self) -> None:
+        if not self.state.sam2_propagated:
+            QMessageBox.warning(self, "SAM2 Export", "No propagated frames to export")
+            return
+        v = self._active_video()
+        if v is None:
+            return
+
+        fi = self._current_frame_idx()
+        all_masks = []
+        if fi is not None and self.state.sam2_current_mask is not None:
+            all_masks.append((fi, self.state.sam2_current_mask))
+        all_masks.extend((fid, m) for fid, m, _ in self.state.sam2_propagated)
+
+        progress = QProgressDialog(
+            f"Exporting {len(all_masks)} masks…", None, 0, 0, self
+        )
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.show()
+        QApplication.processEvents()
+
+        from ..sam2_export import export_masks_to_voc
+
+        def _export():
+            return export_masks_to_voc(video_path=Path(v.video_path), masks=all_masks)
+
+        worker = _Worker(_export)
+
+        def _done(created_ids):
+            progress.close()
+            self.state.sam2_propagated = []
+            self.state.sam2_current_mask = None
+            self._refresh_sam2_prop_list()
+            self._refresh_canvas()
+            self.statusBar().showMessage(
+                f"Exported {len(created_ids)} masks to labeled-data/", 5000
+            )
+
+        def _err(msg):
+            progress.close()
+            QMessageBox.critical(self, "SAM2 Export", msg)
+
+        worker.finished.connect(_done)
+        worker.error.connect(_err)
+        self._workers.append(worker)
+        worker.start()
 
     # =========================================================================
-    # SAM3 stubs (Task 11 — not implemented yet)
+    # SAM3 (Task 11)
     # =========================================================================
 
     def _toggle_sam3(self) -> None:
-        pass
+        v = self._active_video()
+        if v is None:
+            if hasattr(self, 'btn_sam3'):
+                self.btn_sam3.setChecked(False)
+            QMessageBox.warning(self, "SAM3", "Open a video first")
+            return
 
-    def _on_sam3_text_changed(self, text) -> None:
-        pass
+        # Disable SAM2 if active
+        if self.state.sam2_mode:
+            self.state.sam2_mode = False
+            self.state.sam2_box = None
+            self.state.sam2_pos_points = []
+            self.state.sam2_neg_points = []
+            self.state.sam2_current_mask = None
+            if hasattr(self, 'btn_sam2'):
+                self.btn_sam2.setChecked(False)
 
-    def _sam3_mouse_press(self, x, y, ctrl) -> None:
-        pass
+        self.state.sam3_mode = not self.state.sam3_mode
 
-    def _sam3_mouse_release(self, x, y) -> None:
-        pass
+        if self.state.sam3_mode:
+            self.state.polygon_wip = None
+            self.state.rect_wip = None
+            if self.state.sam3_predictor is None:
+                progress = QProgressDialog("Loading SAM3 model (~1.5 GB)…", None, 0, 0, self)
+                progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+                progress.show()
+                QApplication.processEvents()
+
+                from ..sam3_model import SAM3Predictor
+
+                def _init():
+                    pred = SAM3Predictor()
+                    pred.init_video(Path(v.video_path))
+                    return pred
+
+                worker = _Worker(_init)
+
+                def _on_done(pred):
+                    progress.close()
+                    self.state.sam3_predictor = pred
+                    if hasattr(self, 'btn_sam3'):
+                        self.btn_sam3.setChecked(True)
+                    self.statusBar().showMessage("SAM3 ready", 3000)
+
+                def _on_err(msg):
+                    progress.close()
+                    self.state.sam3_mode = False
+                    if hasattr(self, 'btn_sam3'):
+                        self.btn_sam3.setChecked(False)
+                    error_msg = str(msg)
+                    if "gated" in error_msg.lower() or "401" in error_msg:
+                        QMessageBox.critical(
+                            self, "SAM3 Error",
+                            "SAM3 requires access approval.\nSee README for instructions."
+                        )
+                    else:
+                        QMessageBox.critical(self, "SAM3 Error", error_msg)
+
+                worker.finished.connect(_on_done)
+                worker.error.connect(_on_err)
+                self._workers.append(worker)
+                worker.start()
+        else:
+            self.state.sam3_box = None
+            self.state.sam3_current_mask = None
+            if hasattr(self, 'btn_sam3'):
+                self.btn_sam3.setChecked(False)
+            self._refresh_canvas()
+
+    def _on_sam3_text_changed(self, text: str) -> None:
+        self.state.sam3_text_prompt = text
+        if self.state.sam3_mode and self.state.sam3_predictor is not None:
+            QTimer.singleShot(300, self._sam3_run_prediction)  # debounce 300ms
+
+    def _sam3_mouse_press(self, x: float, y: float, ctrl: bool) -> None:
+        if ctrl:
+            self.state.sam3_neg_points.append((x, y))
+            self._refresh_canvas()
+            QTimer.singleShot(50, self._sam3_run_prediction)
+            return
+        if self.state.rect_wip is None and self.state.sam3_box is None:
+            self.state.rect_wip = RectInProgress(x0=x, y0=y, x1=x, y1=y, category_id=1)
+            self._refresh_canvas()
+        else:
+            self.state.sam3_pos_points.append((x, y))
+            self._refresh_canvas()
+            QTimer.singleShot(50, self._sam3_run_prediction)
+
+    def _sam3_mouse_release(self, x: float, y: float) -> None:
+        if self.state.rect_wip is not None:
+            self.state.rect_wip.x1 = x
+            self.state.rect_wip.y1 = y
+            x0, y0 = self.state.rect_wip.x0, self.state.rect_wip.y0
+            x1, y1 = self.state.rect_wip.x1, self.state.rect_wip.y1
+            if abs(x1 - x0) > 5 and abs(y1 - y0) > 5:
+                self.state.sam3_box = [x0, y0, x1, y1]
+                QTimer.singleShot(50, self._sam3_run_prediction)
+            else:
+                # Too small — treat as positive point
+                self.state.sam3_pos_points.append((x0, y0))
+                QTimer.singleShot(50, self._sam3_run_prediction)
+            self.state.rect_wip = None
+            self._refresh_canvas()
 
     def _sam3_run_prediction(self) -> None:
-        pass
+        if self.state.sam3_predictor is None:
+            return
+        fi = self._current_frame_idx()
+        if fi is None:
+            return
+        text = self.state.sam3_text_prompt.strip()
+        box = np.array(self.state.sam3_box) if self.state.sam3_box else None
+        pos = np.array(self.state.sam3_pos_points) if self.state.sam3_pos_points else None
+        neg = np.array(self.state.sam3_neg_points) if self.state.sam3_neg_points else None
+        if not text and box is None:
+            return
+
+        predictor = self.state.sam3_predictor
+
+        def _predict():
+            return predictor.predict_frame(
+                frame_idx=fi,
+                text_prompt=text if text else None,
+                box=box,
+                pos_points=pos,
+                neg_points=neg,
+            )
+
+        worker = _Worker(_predict)
+        worker.finished.connect(self._on_sam3_mask)
+        worker.error.connect(lambda msg: self.statusBar().showMessage(f"SAM3: {msg}", 3000))
+        self._workers.append(worker)
+        worker.start()
+
+    def _on_sam3_mask(self, mask) -> None:
+        self.state.sam3_current_mask = mask
+        self._refresh_canvas()
 
     def _sam3_accept_mask(self) -> None:
-        pass
+        v = self._active_video()
+        fi = self._current_frame_idx()
+        if v is None or fi is None or self.state.sam3_current_mask is None:
+            QMessageBox.warning(self, "SAM3", "No mask to accept")
+            return
+
+        mask = self.state.sam3_current_mask.astype(np.uint8) * 255
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            QMessageBox.warning(self, "SAM3", "No contours found in mask")
+            return
+        largest = max(contours, key=cv2.contourArea)
+        approx = cv2.approxPolyDP(largest, 2.0, True)
+        vertices = [(float(p[0][0]), float(p[0][1])) for p in approx]
+        if len(vertices) < 3:
+            QMessageBox.warning(self, "SAM3", "Polygon too small")
+            return
+
+        self._push_undo()
+        flat = [c for pt in vertices for c in pt]
+        xs = [pt[0] for pt in vertices]
+        ys = [pt[1] for pt in vertices]
+        ann = COCOMaskAnnotation(
+            id=self.state.next_ann_id,
+            image_id=fi,
+            category_id=self.state.active_category_id,
+            segmentation=[flat],
+            bbox=[min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)],
+            area=(max(xs) - min(xs)) * (max(ys) - min(ys)),
+        )
+        self.state.next_ann_id += 1
+        self.state.annotations.setdefault(v.video_path, {}).setdefault(
+            fi, FrameAnnotations(frame_index=fi)
+        ).masks.append(ann)
+
+        self.state.sam3_current_mask = None
+        self.state.sam3_box = None
+        self._refresh_canvas()
+        self._refresh_ann_list()
+        self.statusBar().showMessage("SAM3 mask accepted", 2000)
 
     def _sam3_clear(self) -> None:
-        pass
+        self.state.sam3_text_prompt = "There is a tongue in the image I want you to identify"
+        self.state.sam3_box = None
+        self.state.sam3_pos_points = []
+        self.state.sam3_neg_points = []
+        self.state.sam3_current_mask = None
+        if hasattr(self, 'sam3_text') and self.sam3_text is not None:
+            self.sam3_text.blockSignals(True)
+            self.sam3_text.setText(self.state.sam3_text_prompt)
+            self.sam3_text.blockSignals(False)
+        self._refresh_canvas()
 
     # =========================================================================
     # Cleanup
