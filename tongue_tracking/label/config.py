@@ -1,142 +1,151 @@
-"""LabelConfig — pydantic-settings configuration for tt-label.
+"""LabelConfig — configuration for tt-label (PySide6 edition).
 
-Priority (highest → lowest):
-  CLI args  →  env vars  →  .env file  →  TOML config file  →  defaults
+Priority: CLI args → env vars → TOML file → defaults.
 
-Config file search order (first match wins):
-  1. Path given by --config-file <path> CLI arg or TT_LABEL_CONFIG_FILE env var
-  2. ./tt-label.toml  (working directory)
-  3. ~/.tt-label.toml (home directory)
-
-Example tt-label.toml:
-    port = 8088
-    host = "127.0.0.1"
-    default_output_dir = "C:/Data/labeled"
-    every_n_frames = 5
-    default_categories = ["tongue", "palate"]
-
-Example .env:
-    TT_LABEL_PORT=8088
-    TT_LABEL_HOST=0.0.0.0
-    TT_LABEL_EVERY_N_FRAMES=10
-
-CLI examples:
-    tt-label --port 9000
-    tt-label --host 0.0.0.0 --every-n-frames 5
-    tt-label --config-file ~/lab/tt-label.toml
+Config file search:
+  1. --config-file <path> CLI arg / TT_LABEL_CONFIG_FILE env var
+  2. ./tt-label.toml
+  3. ~/.tt-label.toml
 """
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
-from typing import Tuple
+from typing import Optional
 
-from pydantic import Field
-from pydantic_settings import (
-    BaseSettings,
-    CliSettingsSource,
-    PydanticBaseSettingsSource,
-    SettingsConfigDict,
-    TomlConfigSettingsSource,
-)
+try:
+    import tomllib
+except ImportError:
+    import tomli as tomllib  # type: ignore[no-redef]
+
+import tomli_w
 
 
-class LabelConfig(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_prefix="TT_LABEL_",
-        env_nested_delimiter="__",
-    )
+class LabelConfig:
+    """Flat configuration object populated from TOML + env + CLI."""
 
-    # Server
-    port: int = Field(8088, description="HTTP port to serve the GUI on")
-    host: str = Field("127.0.0.1", description="Host to bind the server to")
+    def __init__(
+        self,
+        every_n_frames: int = 1,
+        default_categories: Optional[list[str]] = None,
+        video_root: Optional[Path] = None,
+        label_root: Optional[Path] = None,
+        default_output_dir: Optional[Path] = None,
+        enable_sam2: bool = True,
+        enable_sam3: bool = False,
+        config_file: Optional[Path] = None,
+    ) -> None:
+        self.every_n_frames = every_n_frames
+        self.default_categories: list[str] = default_categories or ["tongue"]
+        self.video_root = video_root
+        self.label_root = label_root
+        self.default_output_dir = default_output_dir
+        self.enable_sam2 = enable_sam2
+        self.enable_sam3 = enable_sam3
+        self.config_file = config_file
 
-    # Annotation defaults
-    default_output_dir: Path | None = Field(
-        None, description="Default output directory proposed in the open-video dialog"
-    )
-    every_n_frames: int = Field(
-        1, ge=1, description="Default frame subsampling rate (every N frames)"
-    )
-    default_categories: list[str] = Field(
-        ["tongue"], description="Default category names (IDs assigned 1, 2, …)"
-    )
-    video_root: Path | None = Field(
-        None, description="Root directory to scan for video files"
-    )
-    label_root: Path | None = Field(
-        None, description="Root directory for annotation outputs (mirrors video_root structure)"
-    )
-    
-    # SAM2 configuration
-    enable_sam2: bool = Field(
-        True, description="Enable SAM2 segmentation model (set to false to skip loading)"
-    )
-    
-    # SAM3 configuration
-    enable_sam3: bool = Field(
-        True, description="Enable SAM3 segmentation model with text prompts (requires HuggingFace access approval - see README)"
-    )
-
-    # Config file (used only during source construction — see below)
-    config_file: Path | None = Field(
-        None, description="Path to a TOML config file (overrides auto-discovery)"
-    )
+    # ------------------------------------------------------------------
+    # Factory
+    # ------------------------------------------------------------------
 
     @classmethod
-    def settings_customise_sources(
-        cls,
-        settings_cls: type[BaseSettings],
-        init_settings: PydanticBaseSettingsSource,
-        env_settings: PydanticBaseSettingsSource,
-        dotenv_settings: PydanticBaseSettingsSource,
-        file_secret_settings: PydanticBaseSettingsSource,
-    ) -> Tuple[PydanticBaseSettingsSource, ...]:
-        # Pre-parse --config-file early so we can load the right TOML source.
-        # CliSettingsSource will parse it again properly as a typed field.
-        pre = argparse.ArgumentParser(add_help=False)
-        pre.add_argument("--config-file", default=None)
-        known, _ = pre.parse_known_args(sys.argv[1:])
+    def from_args(cls, argv: Optional[list[str]] = None) -> "LabelConfig":
+        """Build config from CLI args + env vars + TOML file."""
+        p = argparse.ArgumentParser(description="tt-label annotation tool", add_help=False)
+        p.add_argument("--config-file", default=None)
+        p.add_argument("--every-n-frames", type=int, default=None)
+        p.add_argument("--video-root", default=None)
+        p.add_argument("--label-root", default=None)
+        p.add_argument("--default-output-dir", default=None)
+        p.add_argument("--enable-sam2", action=argparse.BooleanOptionalAction, default=None)
+        p.add_argument("--enable-sam3", action=argparse.BooleanOptionalAction, default=None)
+        args, _ = p.parse_known_args(argv if argv is not None else sys.argv[1:])
 
-        toml_source: TomlConfigSettingsSource | None = None
-        if known.config_file:
-            p = Path(known.config_file)
-            if p.exists():
-                toml_source = TomlConfigSettingsSource(settings_cls, toml_file=p)
+        # Defaults
+        cfg = cls()
+
+        # TOML file
+        cf = args.config_file or os.environ.get("TT_LABEL_CONFIG_FILE")
+        toml_path: Optional[Path] = None
+        if cf:
+            toml_path = Path(cf)
         else:
             for candidate in (Path("tt-label.toml"), Path.home() / ".tt-label.toml"):
                 if candidate.exists():
-                    toml_source = TomlConfigSettingsSource(settings_cls, toml_file=candidate)
+                    toml_path = candidate
                     break
+        if toml_path and toml_path.exists():
+            data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            cfg._apply_dict(data)
 
-        sources: list[PydanticBaseSettingsSource] = [
-            init_settings,
-            CliSettingsSource(settings_cls, cli_parse_args=True),
-            env_settings,
-            dotenv_settings,
-        ]
-        if toml_source is not None:
-            sources.append(toml_source)
-        sources.append(file_secret_settings)
-        return tuple(sources)
+        # Env vars
+        env_map = {
+            "TT_LABEL_EVERY_N_FRAMES": ("every_n_frames", int),
+            "TT_LABEL_VIDEO_ROOT": ("video_root", Path),
+            "TT_LABEL_LABEL_ROOT": ("label_root", Path),
+            "TT_LABEL_DEFAULT_OUTPUT_DIR": ("default_output_dir", Path),
+            "TT_LABEL_ENABLE_SAM2": (
+                "enable_sam2",
+                lambda v: v.lower() not in ("0", "false", "no"),
+            ),
+            "TT_LABEL_ENABLE_SAM3": (
+                "enable_sam3",
+                lambda v: v.lower() not in ("0", "false", "no"),
+            ),
+        }
+        for env_key, (attr, conv) in env_map.items():
+            val = os.environ.get(env_key)
+            if val is not None:
+                setattr(cfg, attr, conv(val))
+
+        # CLI args (highest priority)
+        if args.every_n_frames is not None:
+            cfg.every_n_frames = args.every_n_frames
+        if args.video_root is not None:
+            cfg.video_root = Path(args.video_root)
+        if args.label_root is not None:
+            cfg.label_root = Path(args.label_root)
+        if args.default_output_dir is not None:
+            cfg.default_output_dir = Path(args.default_output_dir)
+        if args.enable_sam2 is not None:
+            cfg.enable_sam2 = args.enable_sam2
+        if args.enable_sam3 is not None:
+            cfg.enable_sam3 = args.enable_sam3
+
+        cfg.config_file = toml_path
+        return cfg
+
+    def _apply_dict(self, data: dict) -> None:
+        if "every_n_frames" in data:
+            self.every_n_frames = int(data["every_n_frames"])
+        if "default_categories" in data:
+            self.default_categories = list(data["default_categories"])
+        if "video_root" in data:
+            self.video_root = Path(data["video_root"])
+        if "label_root" in data:
+            self.label_root = Path(data["label_root"])
+        if "default_output_dir" in data:
+            self.default_output_dir = Path(data["default_output_dir"])
+        if "enable_sam2" in data:
+            self.enable_sam2 = bool(data["enable_sam2"])
+        if "enable_sam3" in data:
+            self.enable_sam3 = bool(data["enable_sam3"])
 
     def save_to_toml(self, path: Path) -> None:
         """Persist mutable settings to a TOML file (atomic write)."""
-        import os
-        import tomli_w
-
         data: dict = {}
         if self.video_root is not None:
             data["video_root"] = str(self.video_root)
         if self.label_root is not None:
             data["label_root"] = str(self.label_root)
-        data["port"] = self.port
-        data["host"] = self.host
         data["every_n_frames"] = self.every_n_frames
         data["default_categories"] = self.default_categories
+        data["enable_sam2"] = self.enable_sam2
+        data["enable_sam3"] = self.enable_sam3
 
         tmp = path.with_suffix(".tmp")
         tmp.write_bytes(tomli_w.dumps(data).encode())
-        os.replace(tmp, path)
+        import os as _os
+        _os.replace(tmp, path)
