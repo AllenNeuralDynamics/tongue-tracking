@@ -95,8 +95,6 @@ class LabelConfig:
             cfg.label_root = Path(args.label_root)
         if args.default_output_dir is not None:
             cfg.default_output_dir = Path(args.default_output_dir)
-        if args.enable_sam2 is not None:
-            cfg.enable_sam2 = args.enable_sam2
 
         cfg.config_file = toml_path
         return cfg
@@ -112,8 +110,6 @@ class LabelConfig:
             self.label_root = Path(data["label_root"])
         if "default_output_dir" in data:
             self.default_output_dir = Path(data["default_output_dir"])
-        if "enable_sam2" in data:
-            self.enable_sam2 = bool(data["enable_sam2"])
 
     def save_to_toml(self, path: Path) -> None:
         """Persist mutable settings to a TOML file (atomic write)."""
@@ -124,7 +120,6 @@ class LabelConfig:
             data["label_root"] = str(self.label_root)
         data["every_n_frames"] = self.every_n_frames
         data["default_categories"] = self.default_categories
-        data["enable_sam2"] = self.enable_sam2
 
         tmp = path.with_suffix(".tmp")
         tmp.write_bytes(tomli_w.dumps(data).encode())

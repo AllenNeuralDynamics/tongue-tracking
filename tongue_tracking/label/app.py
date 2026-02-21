@@ -263,10 +263,9 @@ class MainWindow(QMainWindow):
         stack_tab = self._build_stack_tab()
         self.tab_widget.addTab(stack_tab, "Label Stack")
 
-        # SAM2 tab
-        if self.config.enable_sam2:
-            sam2_tab = self._build_sam2_tab()
-            self.tab_widget.addTab(sam2_tab, "SAM2")
+        # SAM2 tab (always enabled)
+        sam2_tab = self._build_sam2_tab()
+        self.tab_widget.addTab(sam2_tab, "SAM2")
 
         return w
 
