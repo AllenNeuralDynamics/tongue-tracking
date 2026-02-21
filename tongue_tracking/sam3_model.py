@@ -189,46 +189,44 @@ class SAM3Predictor:
         image = Image.fromarray(frame_rgb)
         
         # Prepare prompts for SAM3
-        input_boxes = None
-        input_boxes_labels = None
-        input_points = None
-        input_labels = None
-        
-        # SAM3 uses input_boxes and input_boxes_labels (not nested like SAM2)
+        # Note: transformers Sam3Processor only supports text + boxes.
+        # Point prompts (pos_points / neg_points) are not part of the API in
+        # transformers >= 5.x, so we convert points to small bounding boxes.
+        # SAM3 supports multiple boxes with labels (1=positive, 0=negative).
+        boxes_list = []
+        labels_list = []
+
+        # Add main box if provided
         if box is not None:
-            # Box format: [[x0, y0, x1, y1]]
-            input_boxes = [[box.reshape(-1).tolist()]]
-            input_boxes_labels = [[1]]  # 1 = positive box
-        
-        # Points: Combine positive and negative points
-        # Format: [[[x1, y1], [x2, y2], ...]]
-        # Labels: [[1, 1, ..., 0, 0, ...]] (1=positive, 0=negative)
-        if pos_points is not None or neg_points is not None:
-            points_list = []
-            labels_list = []
-            
-            if pos_points is not None and len(pos_points) > 0:
-                for pt in pos_points:
-                    points_list.append([float(pt[0]), float(pt[1])])
-                    labels_list.append(1)  # Positive
-            
-            if neg_points is not None and len(neg_points) > 0:
-                for pt in neg_points:
-                    points_list.append([float(pt[0]), float(pt[1])])
-                    labels_list.append(0)  # Negative
-            
-            if points_list:
-                input_points = [[points_list]]
-                input_labels = [[labels_list]]
-        
+            boxes_list.append(box.reshape(-1).tolist())
+            labels_list.append(1)  # Positive box
+
+        # Convert positive points to small boxes (5x5 pixel boxes)
+        if pos_points is not None and len(pos_points) > 0:
+            for pt in pos_points:
+                x, y = float(pt[0]), float(pt[1])
+                # Create 5x5 box centered on point
+                boxes_list.append([x - 2.5, y - 2.5, x + 2.5, y + 2.5])
+                labels_list.append(1)  # Positive
+
+        # Convert negative points to small boxes
+        if neg_points is not None and len(neg_points) > 0:
+            for pt in neg_points:
+                x, y = float(pt[0]), float(pt[1])
+                # Create 5x5 box centered on point
+                boxes_list.append([x - 2.5, y - 2.5, x + 2.5, y + 2.5])
+                labels_list.append(0)  # Negative
+
+        # Format for processor
+        input_boxes = [boxes_list] if boxes_list else None
+        input_boxes_labels = [labels_list] if labels_list else None
+
         # Process inputs
         inputs = self.processor(
             images=image,
             text=text_prompt,
             input_boxes=input_boxes,
             input_boxes_labels=input_boxes_labels,
-            input_points=input_points,
-            input_labels=input_labels,
             return_tensors="pt",
         )
         
@@ -332,6 +330,41 @@ class SAM3Predictor:
         
         return masks, scores
     
+    def propagate_forward(
+        self,
+        start_frame: int,
+        max_frames: int,
+        quality_threshold: float = 0.0,
+        text_prompt: Optional[str] = None,
+        box: Optional[np.ndarray] = None,
+    ) -> list[tuple[int, np.ndarray, float]]:
+        """Apply current prompts to up to *max_frames* frames starting from *start_frame*.
+
+        Unlike SAM2, SAM3 has no temporal tracking; each frame is predicted
+        independently with the same text + box prompts.
+
+        Returns list of (frame_idx, merged_mask, quality_score).
+        """
+        results = []
+        end_frame = min(start_frame + max_frames, self.total_frames)
+        for fi in range(start_frame, end_frame):
+            try:
+                masks, scores = self.predict_frame_multi_instance(
+                    frame_idx=fi, text_prompt=text_prompt, box=box
+                )
+                if not masks:
+                    continue
+                merged = np.logical_or.reduce(
+                    [m.astype(bool) for m in masks]
+                ).astype(np.uint8)
+                quality = float(max(scores))
+                if quality >= quality_threshold:
+                    results.append((fi, merged, quality))
+            except Exception as e:
+                print(f"SAM3 propagate frame {fi}: {e}")
+                continue
+        return results
+
     def reset_video_state(self) -> None:
         """Reset video state."""
         pass  # No persistent state needed

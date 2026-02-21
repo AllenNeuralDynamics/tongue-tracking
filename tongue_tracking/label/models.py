@@ -132,4 +132,5 @@ class AppState(BaseModel):
     sam3_pos_points: list[tuple[float, float]] = []  # Positive points (future support)
     sam3_neg_points: list[tuple[float, float]] = []  # Negative points (future support)
     sam3_current_mask: object | None = None  # Current mask (numpy array)
+    sam3_propagated: list[tuple[int, object, float]] = []  # List of (frame_idx, mask, quality)
     sam3_predictor: object | None = None  # SAM3Predictor instance

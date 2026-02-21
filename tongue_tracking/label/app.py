@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -117,10 +118,10 @@ def _poly_area(verts: list[tuple[float, float]]) -> float:
 
 
 def _scan_videos(root: Path) -> list[Path]:
-    """Recursively find all video files under *root*."""
+    """Find all video files directly inside *root* (non-recursive)."""
     results: list[Path] = []
-    for p in sorted(root.rglob("*")):
-        if p.suffix.lower() in _VIDEO_EXTS:
+    for p in sorted(root.glob("*")):
+        if p.is_file() and p.suffix.lower() in _VIDEO_EXTS:
             results.append(p)
     return results
 
@@ -182,6 +183,7 @@ class AnnotationView(QGraphicsView):
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setRenderHint(self.renderHints())
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self._user_zoomed = False  # Track if user has manually zoomed
 
     def _scene_pos(self, event) -> tuple[float, float]:
         pt = self.mapToScene(event.position().toPoint())
@@ -210,9 +212,17 @@ class AnnotationView(QGraphicsView):
     def wheelEvent(self, event) -> None:
         factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
         self.scale(factor, factor)
+        self._user_zoomed = True  # User has zoomed, don't auto-fit anymore
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        # Only auto-fit if user hasn't manually zoomed
+        if not self._user_zoomed and self.scene() and not self.scene().sceneRect().isEmpty():
+            self.fitInView(self.scene().sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def reset_zoom(self) -> None:
+        """Reset zoom to fit view - called when loading a new frame."""
+        self._user_zoomed = False
         if self.scene() and not self.scene().sceneRect().isEmpty():
             self.fitInView(self.scene().sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
@@ -234,6 +244,13 @@ class MainWindow(QMainWindow):
         self._img_h: int = 0
         self._rect_drag_active: bool = False
         self._rect_drag_start: tuple[float, float] = (0.0, 0.0)
+
+        # Debounce slider seeks so rapid dragging doesn't queue dozens of decodes
+        self._seek_timer = QTimer()
+        self._seek_timer.setSingleShot(True)
+        self._seek_timer.setInterval(40)  # ms — coalesce seeks within a 40 ms window
+        self._seek_pending_pos: Optional[int] = None
+        self._seek_timer.timeout.connect(self._flush_seek)
 
         self.setWindowTitle("tt-label")
         self.resize(1400, 900)
@@ -446,7 +463,21 @@ class MainWindow(QMainWindow):
         w = QWidget()
         layout = QVBoxLayout(w)
         layout.setContentsMargins(4, 4, 4, 4)
-        layout.addWidget(QLabel("SAM2 not yet configured"))
+
+        self.btn_sam2 = QPushButton("Enable SAM2")
+        self.btn_sam2.setCheckable(True)
+        self.btn_sam2.clicked.connect(self._toggle_sam2)
+        layout.addWidget(self.btn_sam2)
+
+        hint = QLabel("Click: positive point\nCtrl+click: negative point\nClick 'Draw Box' to add bounding box")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.btn_sam2_draw_box = QPushButton("Draw Box")
+        self.btn_sam2_draw_box.setCheckable(True)
+        self.btn_sam2_draw_box.clicked.connect(self._sam2_toggle_draw_box)
+        self.btn_sam2_draw_box.setToolTip("Enable box drawing mode. Drag to create a bounding box.")
+        layout.addWidget(self.btn_sam2_draw_box)
 
         form = QFormLayout()
         self.sam2_max_frames_spin = QSpinBox()
@@ -461,17 +492,11 @@ class MainWindow(QMainWindow):
         form.addRow("Quality threshold:", self.sam2_quality_spin)
         layout.addLayout(form)
 
-        prop_btn = QPushButton("Propagate")
-        prop_btn.clicked.connect(self._sam2_propagate)
-        layout.addWidget(prop_btn)
-
-        export_btn = QPushButton("Export VOC")
-        export_btn.clicked.connect(self._sam2_export_voc)
-        layout.addWidget(export_btn)
-
-        clear_btn = QPushButton("Clear Propagated")
-        clear_btn.clicked.connect(self._sam2_clear_propagated)
-        layout.addWidget(clear_btn)
+        layout.addWidget(QPushButton("Propagate", clicked=self._sam2_propagate))
+        layout.addWidget(QPushButton("Accept Current Mask", clicked=self._sam2_accept_mask))
+        layout.addWidget(QPushButton("Clear Prompts", clicked=self._sam2_clear))
+        layout.addWidget(QPushButton("Clear Propagated", clicked=self._sam2_clear_propagated))
+        layout.addWidget(QPushButton("Export VOC", clicked=self._sam2_export_voc))
 
         layout.addWidget(QLabel("Propagated frames:"))
         self.sam2_prop_list = QListWidget()
@@ -483,7 +508,51 @@ class MainWindow(QMainWindow):
         w = QWidget()
         layout = QVBoxLayout(w)
         layout.setContentsMargins(4, 4, 4, 4)
-        layout.addWidget(QLabel("SAM3 not yet configured"))
+
+        self.btn_sam3 = QPushButton("Enable SAM3")
+        self.btn_sam3.setCheckable(True)
+        self.btn_sam3.clicked.connect(self._toggle_sam3)
+        layout.addWidget(self.btn_sam3)
+
+        hint = QLabel("Click: positive point\nCtrl+click: negative point\nClick 'Draw Box' to add bounding box")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        layout.addWidget(QLabel("Text prompt:"))
+        self.sam3_text = QLineEdit()
+        self.sam3_text.setText("There is a tongue in the image I want you to identify")
+        self.sam3_text.textChanged.connect(self._on_sam3_text_changed)
+        layout.addWidget(self.sam3_text)
+
+        self.btn_sam3_draw_box = QPushButton("Draw Box")
+        self.btn_sam3_draw_box.setCheckable(True)
+        self.btn_sam3_draw_box.clicked.connect(self._sam3_toggle_draw_box)
+        self.btn_sam3_draw_box.setToolTip("Enable box drawing mode. Drag to create a bounding box.")
+        layout.addWidget(self.btn_sam3_draw_box)
+
+        form = QFormLayout()
+        self.sam3_max_frames_spin = QSpinBox()
+        self.sam3_max_frames_spin.setRange(1, 10000)
+        self.sam3_max_frames_spin.setValue(100)
+        form.addRow("Max frames:", self.sam3_max_frames_spin)
+
+        self.sam3_quality_spin = QDoubleSpinBox()
+        self.sam3_quality_spin.setRange(0.0, 1.0)
+        self.sam3_quality_spin.setSingleStep(0.05)
+        self.sam3_quality_spin.setValue(0.0)
+        form.addRow("Quality threshold:", self.sam3_quality_spin)
+        layout.addLayout(form)
+
+        layout.addWidget(QPushButton("Propagate", clicked=self._sam3_propagate))
+        layout.addWidget(QPushButton("Accept Current Mask", clicked=self._sam3_accept_mask))
+        layout.addWidget(QPushButton("Clear Prompts", clicked=self._sam3_clear))
+        layout.addWidget(QPushButton("Clear Propagated", clicked=self._sam3_clear_propagated))
+        layout.addWidget(QPushButton("Export VOC", clicked=self._sam3_export_voc))
+
+        layout.addWidget(QLabel("Propagated frames:"))
+        self.sam3_prop_list = QListWidget()
+        layout.addWidget(self.sam3_prop_list)
+
         return w
 
     def _build_timeline(self) -> QWidget:
@@ -763,7 +832,13 @@ class MainWindow(QMainWindow):
     # =========================================================================
 
     def _goto_frame(self, pos: int) -> None:
-        """Navigate to position *pos* in the current navigation sequence."""
+        """Navigate to position *pos* in the current navigation sequence.
+
+        Decoding is done synchronously on the main thread.  cv2.VideoCapture
+        is not thread-safe, and frame decode is fast enough (<5 ms typical)
+        that background threading only causes FFmpeg async_lock assertion
+        failures when seeks overlap.
+        """
         vs = self._active_video()
         if vs is None or self._vm is None:
             return
@@ -781,42 +856,22 @@ class MainWindow(QMainWindow):
 
         self._update_timeline()
 
-        crop_roi = vs.crop_roi
         # VideoManager doesn't expose raw frame access; accessing _cap directly
         cap = self._vm._cap  # direct access to cv2.VideoCapture
-
-        def _decode():
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
-            ok, frame = cap.read()
-            if not ok:
-                raise ValueError(f"Could not read frame {fi}")
-            if crop_roi is not None:
-                x, y, w, h = crop_roi.x, crop_roi.y, crop_roi.w, crop_roi.h
-                frame = frame[y: y + h, x: x + w]
-            return frame
-
-        worker = _Worker(_decode)
-        worker.finished.connect(self._on_frame_decoded)
-        worker.error.connect(lambda e: print(f"Frame decode error: {e}"))
-        # Keep reference to prevent GC
-        self._workers.append(worker)
-        worker.finished.connect(lambda _: self._cleanup_worker(worker))
-        worker.error.connect(lambda _: self._cleanup_worker(worker))
-        worker.start()
-
-    def _cleanup_worker(self, worker: _Worker) -> None:
-        try:
-            self._workers.remove(worker)
-        except ValueError:
-            pass
+        cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+        ok, frame = cap.read()
+        if not ok:
+            return
+        crop_roi = vs.crop_roi
+        if crop_roi is not None:
+            x, y, w, h = crop_roi.x, crop_roi.y, crop_roi.w, crop_roi.h
+            frame = frame[y: y + h, x: x + w]
+        self._on_frame_decoded(frame)
 
     def _on_frame_decoded(self, frame: np.ndarray) -> None:
         self.canvas.set_frame(frame)
-        # Fit the view to the new frame
-        if not self.canvas.sceneRect().isEmpty():
-            self.view.fitInView(
-                self.canvas.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio
-            )
+        # Reset zoom to fit the new frame
+        self.view.reset_zoom()
         self._refresh_canvas()
         self._refresh_ann_list()
 
@@ -869,7 +924,14 @@ class MainWindow(QMainWindow):
 
     def _on_slider_changed(self, v: int) -> None:
         if v != self.state.current_frame_pos:
-            self._goto_frame(v)
+            # Debounce: coalesce rapid slider drags into a single decode
+            self._seek_pending_pos = v
+            self._seek_timer.start()  # restarts the timer if already running
+
+    def _flush_seek(self) -> None:
+        if self._seek_pending_pos is not None:
+            self._goto_frame(self._seek_pending_pos)
+            self._seek_pending_pos = None
 
     def _on_spinbox_changed(self) -> None:
         v = self.frame_spinbox.value()
@@ -1006,6 +1068,14 @@ class MainWindow(QMainWindow):
 
     def _on_mouse_move(self, x: float, y: float) -> None:
         self.state.mouse_pos = (x, y)
+        
+        # Handle SAM2/SAM3 box dragging
+        if (self.state.sam2_mode or self.state.sam3_mode) and self.state.rect_wip is not None:
+            self.state.rect_wip.x1 = x
+            self.state.rect_wip.y1 = y
+            self._refresh_canvas()
+            return
+        
         if self.state.polygon_wip is not None or self.state.rect_wip is not None:
             self._refresh_canvas()
         # Update WIP rect during drag
@@ -1400,7 +1470,7 @@ class MainWindow(QMainWindow):
                     self.state.sam2_predictor = pred
                     if hasattr(self, 'btn_sam2'):
                         self.btn_sam2.setChecked(True)
-                    self.statusBar().showMessage("SAM2 ready — draw a box to start", 3000)
+                    self.statusBar().showMessage("SAM2 ready — click to add points, use 'Draw Box' button for bounding box", 4000)
                     self._refresh_canvas()
 
                 def _on_err(msg):
@@ -1424,6 +1494,14 @@ class MainWindow(QMainWindow):
                 self.btn_sam2.setChecked(False)
             self._refresh_canvas()
 
+    def _sam2_toggle_draw_box(self) -> None:
+        """Toggle SAM2 draw box mode."""
+        # When enabling draw box, show status message
+        if hasattr(self, 'btn_sam2_draw_box') and self.btn_sam2_draw_box.isChecked():
+            self.statusBar().showMessage("Draw box mode: drag to create bounding box", 2000)
+        else:
+            self.statusBar().showMessage("Point mode: click to add points", 2000)
+
     def _sam2_mouse_press(self, x: float, y: float, ctrl: bool) -> None:
         click_r = 8.0
         # Check if clicking on an existing point to delete it
@@ -1434,16 +1512,21 @@ class MainWindow(QMainWindow):
                     self._refresh_canvas()
                     self._sam2_auto_predict()
                     return
+        
+        # Check if in draw box mode
+        draw_box_mode = hasattr(self, 'btn_sam2_draw_box') and self.btn_sam2_draw_box.isChecked()
+        
         if ctrl:
+            # Ctrl+click: add negative point
             self.state.sam2_neg_points.append((x, y))
             self._refresh_canvas()
             self._sam2_auto_predict()
-        elif self.state.rect_wip is None and self.state.sam2_box is None:
-            # Start box drag
+        elif draw_box_mode and self.state.rect_wip is None:
+            # Draw box mode: start box drag
             self.state.rect_wip = RectInProgress(x0=x, y0=y, x1=x, y1=y, category_id=1)
             self._refresh_canvas()
         else:
-            # Add positive point
+            # Default: add positive point
             self.state.sam2_pos_points.append((x, y))
             self._refresh_canvas()
             self._sam2_auto_predict()
@@ -1457,6 +1540,9 @@ class MainWindow(QMainWindow):
             if abs(x1 - x0) > 5 and abs(y1 - y0) > 5:
                 self.state.sam2_box = [x0, y0, x1, y1]
                 self._sam2_auto_predict()
+                # Turn off draw box mode after creating box
+                if hasattr(self, 'btn_sam2_draw_box'):
+                    self.btn_sam2_draw_box.setChecked(False)
             self.state.rect_wip = None
             self._refresh_canvas()
 
@@ -1464,6 +1550,7 @@ class MainWindow(QMainWindow):
         """Run SAM2 single-frame prediction in a worker thread."""
         if self.state.sam2_predictor is None:
             return
+        # Allow prediction with just points or just box or just text
         if not self.state.sam2_box and not self.state.sam2_pos_points:
             return
         fi = self._current_frame_idx()
@@ -1486,6 +1573,55 @@ class MainWindow(QMainWindow):
 
     def _on_sam2_mask(self, mask) -> None:
         self.state.sam2_current_mask = mask
+        self._refresh_canvas()
+
+    def _sam2_accept_mask(self) -> None:
+        v = self._active_video()
+        fi = self._current_frame_idx()
+        if v is None or fi is None or self.state.sam2_current_mask is None:
+            QMessageBox.warning(self, "SAM2", "No mask to accept")
+            return
+
+        mask = self.state.sam2_current_mask.astype(np.uint8) * 255
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            QMessageBox.warning(self, "SAM2", "No contours found in mask")
+            return
+        largest = max(contours, key=cv2.contourArea)
+        approx = cv2.approxPolyDP(largest, 2.0, True)
+        vertices = [(float(p[0][0]), float(p[0][1])) for p in approx]
+        if len(vertices) < 3:
+            QMessageBox.warning(self, "SAM2", "Polygon too small")
+            return
+
+        self._push_undo()
+        flat = [c for pt in vertices for c in pt]
+        xs = [pt[0] for pt in vertices]
+        ys = [pt[1] for pt in vertices]
+        ann = COCOMaskAnnotation(
+            id=self.state.next_ann_id,
+            image_id=fi,
+            category_id=self.state.active_category_id,
+            segmentation=[flat],
+            bbox=[min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)],
+            area=(max(xs) - min(xs)) * (max(ys) - min(ys)),
+        )
+        self.state.next_ann_id += 1
+        self.state.annotations.setdefault(v.video_path, {}).setdefault(
+            fi, FrameAnnotations(frame_index=fi)
+        ).masks.append(ann)
+
+        self.state.sam2_current_mask = None
+        self.state.sam2_box = None
+        self._refresh_canvas()
+        self._refresh_ann_list()
+        self.statusBar().showMessage("SAM2 mask accepted", 2000)
+
+    def _sam2_clear(self) -> None:
+        self.state.sam2_box = None
+        self.state.sam2_pos_points = []
+        self.state.sam2_neg_points = []
+        self.state.sam2_current_mask = None
         self._refresh_canvas()
 
     def _sam2_propagate(self) -> None:
@@ -1634,7 +1770,7 @@ class MainWindow(QMainWindow):
                     self.state.sam3_predictor = pred
                     if hasattr(self, 'btn_sam3'):
                         self.btn_sam3.setChecked(True)
-                    self.statusBar().showMessage("SAM3 ready", 3000)
+                    self.statusBar().showMessage("SAM3 ready — click to add points or use text prompt", 4000)
 
                 def _on_err(msg):
                     progress.close()
@@ -1666,16 +1802,31 @@ class MainWindow(QMainWindow):
         if self.state.sam3_mode and self.state.sam3_predictor is not None:
             QTimer.singleShot(300, self._sam3_run_prediction)  # debounce 300ms
 
+    def _sam3_toggle_draw_box(self) -> None:
+        """Toggle SAM3 draw box mode."""
+        # When enabling draw box, show status message
+        if hasattr(self, 'btn_sam3_draw_box') and self.btn_sam3_draw_box.isChecked():
+            self.statusBar().showMessage("Draw box mode: drag to create bounding box", 2000)
+        else:
+            self.statusBar().showMessage("Point mode: click to add points", 2000)
+
     def _sam3_mouse_press(self, x: float, y: float, ctrl: bool) -> None:
+        # Check if in draw box mode
+        draw_box_mode = hasattr(self, 'btn_sam3_draw_box') and self.btn_sam3_draw_box.isChecked()
+        
         if ctrl:
+            # Ctrl+click: add negative point
             self.state.sam3_neg_points.append((x, y))
             self._refresh_canvas()
             QTimer.singleShot(50, self._sam3_run_prediction)
             return
-        if self.state.rect_wip is None and self.state.sam3_box is None:
+        
+        if draw_box_mode and self.state.rect_wip is None:
+            # Draw box mode: start box drag
             self.state.rect_wip = RectInProgress(x0=x, y0=y, x1=x, y1=y, category_id=1)
             self._refresh_canvas()
         else:
+            # Default: add positive point
             self.state.sam3_pos_points.append((x, y))
             self._refresh_canvas()
             QTimer.singleShot(50, self._sam3_run_prediction)
@@ -1689,6 +1840,9 @@ class MainWindow(QMainWindow):
             if abs(x1 - x0) > 5 and abs(y1 - y0) > 5:
                 self.state.sam3_box = [x0, y0, x1, y1]
                 QTimer.singleShot(50, self._sam3_run_prediction)
+                # Turn off draw box mode after creating box
+                if hasattr(self, 'btn_sam3_draw_box'):
+                    self.btn_sam3_draw_box.setChecked(False)
             else:
                 # Too small — treat as positive point
                 self.state.sam3_pos_points.append((x0, y0))
@@ -1706,7 +1860,8 @@ class MainWindow(QMainWindow):
         box = np.array(self.state.sam3_box) if self.state.sam3_box else None
         pos = np.array(self.state.sam3_pos_points) if self.state.sam3_pos_points else None
         neg = np.array(self.state.sam3_neg_points) if self.state.sam3_neg_points else None
-        if not text and box is None:
+        # Allow prediction with just text or just points or just box
+        if not text and box is None and pos is None:
             return
 
         predictor = self.state.sam3_predictor
@@ -1784,6 +1939,111 @@ class MainWindow(QMainWindow):
             self.sam3_text.blockSignals(False)
         self._refresh_canvas()
 
+    def _sam3_propagate(self) -> None:
+        if self.state.sam3_predictor is None or self.state.sam3_current_mask is None:
+            QMessageBox.warning(self, "SAM3", "Run SAM3 prediction first")
+            return
+        fi = self._current_frame_idx()
+        if fi is None:
+            return
+
+        max_frames = self.sam3_max_frames_spin.value()
+        threshold = self.sam3_quality_spin.value()
+        predictor = self.state.sam3_predictor
+        text = self.state.sam3_text_prompt.strip()
+        box = np.array(self.state.sam3_box) if self.state.sam3_box else None
+
+        progress = QProgressDialog(
+            f"Propagating SAM3 (up to {max_frames} frames)…", "Cancel", 0, 0, self
+        )
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.show()
+        QApplication.processEvents()
+
+        def _propagate():
+            return predictor.propagate_forward(
+                start_frame=fi,
+                max_frames=max_frames,
+                quality_threshold=threshold,
+                text_prompt=text if text else None,
+                box=box,
+            )
+
+        worker = _Worker(_propagate)
+
+        def _done(results):
+            progress.close()
+            self.state.sam3_propagated = results
+            self._refresh_sam3_prop_list()
+            self.statusBar().showMessage(f"SAM3 propagated {len(results)} frames", 3000)
+
+        def _err(msg):
+            progress.close()
+            QMessageBox.critical(self, "SAM3 Propagation", msg)
+
+        worker.finished.connect(_done)
+        worker.error.connect(_err)
+        self._workers.append(worker)
+        worker.start()
+
+    def _refresh_sam3_prop_list(self) -> None:
+        if not hasattr(self, 'sam3_prop_list'):
+            return
+        self.sam3_prop_list.clear()
+        for frame_idx, _mask, quality in self.state.sam3_propagated:
+            self.sam3_prop_list.addItem(f"Frame {frame_idx}  Q:{quality:.2f}")
+
+    def _sam3_clear_propagated(self) -> None:
+        self.state.sam3_propagated = []
+        self._refresh_sam3_prop_list()
+
+    def _sam3_export_voc(self) -> None:
+        if not self.state.sam3_propagated:
+            QMessageBox.warning(self, "SAM3 Export", "No propagated frames to export")
+            return
+        v = self._active_video()
+        if v is None:
+            return
+
+        fi = self._current_frame_idx()
+        all_masks = []
+        if fi is not None and self.state.sam3_current_mask is not None:
+            all_masks.append((fi, self.state.sam3_current_mask))
+        all_masks.extend((fid, m) for fid, m, _ in self.state.sam3_propagated)
+
+        progress = QProgressDialog(
+            f"Exporting {len(all_masks)} masks…", None, 0, 0, self
+        )
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.show()
+        QApplication.processEvents()
+
+        from ..sam2_export import export_masks_to_voc
+
+        def _export():
+            return export_masks_to_voc(video_path=Path(v.video_path), masks=all_masks)
+
+        worker = _Worker(_export)
+
+        def _done(created_ids):
+            progress.close()
+            self.state.sam3_propagated = []
+            self.state.sam3_current_mask = None
+            self._refresh_sam3_prop_list()
+            self._refresh_canvas()
+            self.statusBar().showMessage(
+                f"Exported {len(created_ids)} masks to labeled-data/", 5000
+            )
+
+        def _err(msg):
+            progress.close()
+            QMessageBox.critical(self, "SAM3 Export", msg)
+
+        worker.finished.connect(_done)
+        worker.error.connect(_err)
+        self._workers.append(worker)
+        worker.start()
+
     # =========================================================================
     # Cleanup
     # =========================================================================
@@ -1806,5 +2066,5 @@ def main() -> None:
     app = QApplication(sys.argv)
     config = LabelConfig.from_args()
     win = MainWindow(config)
-    win.show()
+    win.showMaximized()  # Launch window maximized
     sys.exit(app.exec())

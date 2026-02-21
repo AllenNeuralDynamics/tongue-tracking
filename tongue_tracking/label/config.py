@@ -34,7 +34,7 @@ class LabelConfig:
         label_root: Optional[Path] = None,
         default_output_dir: Optional[Path] = None,
         enable_sam2: bool = True,
-        enable_sam3: bool = False,
+        enable_sam3: bool = True,
         config_file: Optional[Path] = None,
     ) -> None:
         self.every_n_frames = every_n_frames
