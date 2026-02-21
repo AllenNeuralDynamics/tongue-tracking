@@ -176,10 +176,14 @@ def main():
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=True,
         num_workers=args.workers, pin_memory=(device.type == "cuda"),
+        persistent_workers=args.workers > 0,
+        prefetch_factor=4,
     )
     val_loader = DataLoader(
         val_ds, batch_size=args.batch_size, shuffle=False,
         num_workers=args.workers, pin_memory=(device.type == "cuda"),
+        persistent_workers=args.workers > 0,
+        prefetch_factor=4,
     )
 
     # ── Model + optimiser + scheduler ─────────────────────────────────────────

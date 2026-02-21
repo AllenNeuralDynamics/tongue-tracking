@@ -33,8 +33,6 @@ class LabelConfig:
         video_root: Optional[Path] = None,
         label_root: Optional[Path] = None,
         default_output_dir: Optional[Path] = None,
-        enable_sam2: bool = True,
-        enable_sam3: bool = True,
         config_file: Optional[Path] = None,
     ) -> None:
         self.every_n_frames = every_n_frames
@@ -42,8 +40,6 @@ class LabelConfig:
         self.video_root = video_root
         self.label_root = label_root
         self.default_output_dir = default_output_dir
-        self.enable_sam2 = enable_sam2
-        self.enable_sam3 = enable_sam3
         self.config_file = config_file
 
     # ------------------------------------------------------------------
@@ -59,8 +55,6 @@ class LabelConfig:
         p.add_argument("--video-root", default=None)
         p.add_argument("--label-root", default=None)
         p.add_argument("--default-output-dir", default=None)
-        p.add_argument("--enable-sam2", action=argparse.BooleanOptionalAction, default=None)
-        p.add_argument("--enable-sam3", action=argparse.BooleanOptionalAction, default=None)
         args, _ = p.parse_known_args(argv if argv is not None else sys.argv[1:])
 
         # Defaults
@@ -86,14 +80,6 @@ class LabelConfig:
             "TT_LABEL_VIDEO_ROOT": ("video_root", Path),
             "TT_LABEL_LABEL_ROOT": ("label_root", Path),
             "TT_LABEL_DEFAULT_OUTPUT_DIR": ("default_output_dir", Path),
-            "TT_LABEL_ENABLE_SAM2": (
-                "enable_sam2",
-                lambda v: v.lower() not in ("0", "false", "no"),
-            ),
-            "TT_LABEL_ENABLE_SAM3": (
-                "enable_sam3",
-                lambda v: v.lower() not in ("0", "false", "no"),
-            ),
         }
         for env_key, (attr, conv) in env_map.items():
             val = os.environ.get(env_key)
@@ -111,8 +97,6 @@ class LabelConfig:
             cfg.default_output_dir = Path(args.default_output_dir)
         if args.enable_sam2 is not None:
             cfg.enable_sam2 = args.enable_sam2
-        if args.enable_sam3 is not None:
-            cfg.enable_sam3 = args.enable_sam3
 
         cfg.config_file = toml_path
         return cfg
@@ -130,8 +114,6 @@ class LabelConfig:
             self.default_output_dir = Path(data["default_output_dir"])
         if "enable_sam2" in data:
             self.enable_sam2 = bool(data["enable_sam2"])
-        if "enable_sam3" in data:
-            self.enable_sam3 = bool(data["enable_sam3"])
 
     def save_to_toml(self, path: Path) -> None:
         """Persist mutable settings to a TOML file (atomic write)."""
@@ -143,7 +125,6 @@ class LabelConfig:
         data["every_n_frames"] = self.every_n_frames
         data["default_categories"] = self.default_categories
         data["enable_sam2"] = self.enable_sam2
-        data["enable_sam3"] = self.enable_sam3
 
         tmp = path.with_suffix(".tmp")
         tmp.write_bytes(tomli_w.dumps(data).encode())
