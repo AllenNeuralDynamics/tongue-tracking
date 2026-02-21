@@ -143,6 +143,136 @@ def build_svg(state: AppState, img_w: int, img_h: int) -> str:
             f'fill="{color}" fill-opacity="0.15" '
             f'stroke="{color}" stroke-width="1.5" stroke-dasharray="5,3"/>'
         )
+    
+    # --- SAM2 prompts ---
+    if state.sam2_mode:
+        # Draw bounding box
+        if state.sam2_box is not None:
+            x0, y0, x1, y1 = state.sam2_box
+            x = min(x0, x1)
+            y = min(y0, y1)
+            w = abs(x1 - x0)
+            h = abs(y1 - y0)
+            parts.append(
+                f'<rect x="{x}" y="{y}" width="{w}" height="{h}" '
+                f'fill="none" stroke="#00FFFF" stroke-width="2" '
+                f'stroke-dasharray="5,3"/>'
+            )
+        
+        # Draw positive points (green)
+        for px, py in state.sam2_pos_points:
+            parts.append(
+                f'<circle cx="{px}" cy="{py}" r="6" '
+                f'fill="#00FF00" stroke="white" stroke-width="2"/>'
+            )
+        
+        # Draw negative points (red)
+        for nx, ny in state.sam2_neg_points:
+            parts.append(
+                f'<circle cx="{nx}" cy="{ny}" r="6" '
+                f'fill="#FF0000" stroke="white" stroke-width="2"/>'
+            )
+        
+        # Draw SAM2 mask overlay if available
+        if state.sam2_current_mask is not None:
+            import numpy as np
+            import cv2
+            mask = state.sam2_current_mask
+            if isinstance(mask, np.ndarray) and mask.size > 0:
+                # Ensure mask is 2D single-channel uint8
+                if mask.ndim > 2:
+                    # If mask has extra dimensions, squeeze and take first channel
+                    mask = mask.squeeze()
+                    if mask.ndim > 2:
+                        # Still has multiple channels, take first one
+                        mask = mask[:, :, 0] if mask.shape[2] <= mask.shape[0] else mask[0]
+                if mask.ndim == 2:
+                    # Convert to contiguous uint8 array for OpenCV
+                    mask_uint8 = np.ascontiguousarray(mask, dtype=np.uint8)
+                    # Find contours of the mask
+                    contours, _ = cv2.findContours(
+                        mask_uint8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                    )
+                    # Draw each contour as a polygon
+                    for contour in contours:
+                        if len(contour) >= 3:  # Need at least 3 points
+                            pts = [(int(pt[0][0]), int(pt[0][1]))
+                                   for pt in contour]
+                            parts.append(
+                                f'<polygon points="{_pts_str(pts)}" '
+                                f'fill="#FF00FF" fill-opacity="0.3" '
+                                f'stroke="#FF00FF" stroke-width="2"/>'
+                            )
+    
+    # --- SAM3 prompts ---
+    if state.sam3_mode:
+        # Draw bounding box (orange color to distinguish from SAM2)
+        if state.sam3_box is not None:
+            x0, y0, x1, y1 = state.sam3_box
+            x = min(x0, x1)
+            y = min(y0, y1)
+            w = abs(x1 - x0)
+            h = abs(y1 - y0)
+            parts.append(
+                f'<rect x="{x}" y="{y}" width="{w}" height="{h}" '
+                f'fill="none" stroke="#FFA500" stroke-width="2" '
+                f'stroke-dasharray="5,3"/>'
+            )
+            
+            # Add text label with prompt near box
+            if state.sam3_text_prompt and state.sam3_text_prompt.strip():
+                # Truncate long text
+                text = state.sam3_text_prompt[:40] + "..." if len(state.sam3_text_prompt) > 40 else state.sam3_text_prompt
+                label_x = x
+                label_y = y - 5
+                parts.append(
+                    f'<text x="{label_x}" y="{label_y}" '
+                    f'fill="#FFA500" font-size="14" font-weight="bold" '
+                    f'stroke="black" stroke-width="0.5">{text}</text>'
+                )
+        
+        # Draw positive points (green)
+        for px, py in state.sam3_pos_points:
+            parts.append(
+                f'<circle cx="{px}" cy="{py}" r="4" '
+                f'fill="#00FF00" stroke="black" stroke-width="1.5"/>'
+            )
+        
+        # Draw negative points (red)
+        for px, py in state.sam3_neg_points:
+            parts.append(
+                f'<circle cx="{px}" cy="{py}" r="4" '
+                f'fill="#FF0000" stroke="black" stroke-width="1.5"/>'
+            )
+        
+        # Draw SAM3 mask overlay if available (blue-green tint)
+        if state.sam3_current_mask is not None:
+            import numpy as np
+            import cv2
+            mask = state.sam3_current_mask
+            if isinstance(mask, np.ndarray) and mask.size > 0:
+                # Ensure mask is 2D single-channel uint8
+                if mask.ndim > 2:
+                    mask = mask.squeeze()
+                    if mask.ndim > 2:
+                        mask = mask[:, :, 0] if mask.shape[2] <= mask.shape[0] else mask[0]
+                if mask.ndim == 2:
+                    # Convert to contiguous uint8 array for OpenCV
+                    mask_uint8 = np.ascontiguousarray(mask, dtype=np.uint8)
+                    # Find contours of the mask
+                    contours, _ = cv2.findContours(
+                        mask_uint8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                    )
+                    # Draw each contour as a polygon (cyan/blue color)
+                    for contour in contours:
+                        if len(contour) >= 3:  # Need at least 3 points
+                            pts = [(int(pt[0][0]), int(pt[0][1]))
+                                   for pt in contour]
+                            parts.append(
+                                f'<polygon points="{_pts_str(pts)}" '
+                                f'fill="#00CED1" fill-opacity="0.4" '
+                                f'stroke="#00CED1" stroke-width="2"/>'
+                            )
 
     parts.append("</svg>")
     return "\n".join(parts)

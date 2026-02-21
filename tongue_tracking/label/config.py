@@ -69,6 +69,16 @@ class LabelConfig(BaseSettings):
     label_root: Path | None = Field(
         None, description="Root directory for annotation outputs (mirrors video_root structure)"
     )
+    
+    # SAM2 configuration
+    enable_sam2: bool = Field(
+        True, description="Enable SAM2 segmentation model (set to false to skip loading)"
+    )
+    
+    # SAM3 configuration
+    enable_sam3: bool = Field(
+        True, description="Enable SAM3 segmentation model with text prompts (requires HuggingFace access approval - see README)"
+    )
 
     # Config file (used only during source construction — see below)
     config_file: Path | None = Field(

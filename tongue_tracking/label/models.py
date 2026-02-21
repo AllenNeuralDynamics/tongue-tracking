@@ -112,5 +112,24 @@ class AppState(BaseModel):
     polygon_wip: PolygonInProgress | None = None
     rect_wip: RectInProgress | None = None
     mouse_pos: tuple[float, float] = (0.0, 0.0)
+    ctrl_pressed: bool = False  # Track Ctrl key state for mouse events
     next_ann_id: int = 1
     undo_stack: list[dict[int, FrameAnnotations]] = []  # per-frame snapshot stack (keyed by frame_idx)
+    
+    # SAM2 state
+    sam2_mode: bool = False  # Toggle SAM2 workflow
+    sam2_box: list[float] | None = None  # [x0, y0, x1, y1]
+    sam2_pos_points: list[tuple[float, float]] = []  # Positive points
+    sam2_neg_points: list[tuple[float, float]] = []  # Negative points
+    sam2_current_mask: object | None = None  # Current mask (numpy array, but stored as object for pydantic)
+    sam2_propagated: list[tuple[int, object, float]] = []  # List of (frame_idx, mask, quality)
+    sam2_predictor: object | None = None  # SAM2Predictor instance
+    
+    # SAM3 state
+    sam3_mode: bool = False  # Toggle SAM3 workflow
+    sam3_text_prompt: str = "There is a tongue in the image I want you to identify"  # Default text prompt
+    sam3_box: list[float] | None = None  # [x0, y0, x1, y1]
+    sam3_pos_points: list[tuple[float, float]] = []  # Positive points (future support)
+    sam3_neg_points: list[tuple[float, float]] = []  # Negative points (future support)
+    sam3_current_mask: object | None = None  # Current mask (numpy array)
+    sam3_predictor: object | None = None  # SAM3Predictor instance

@@ -73,6 +73,183 @@ Once `roi.json` exists:
 
 ---
 
+## SAM2-Assisted Labeling
+
+For quick annotation of new videos, use SAM2 (Segment Anything Model 2) to automatically segment and track the tongue across multiple frames with minimal manual input.
+
+### Quick Start
+
+```bash
+uv run tt-label    # Open the annotation tool
+```
+
+Then:
+
+1. **Navigate to a clear frame** showing the tongue
+2. **Click "SAM2" button** in the toolbar to enable SAM2 mode
+3. **Provide prompts** to segment the tongue:
+   - **First drag**: Automatically creates bounding box around tongue
+   - **Click**: Add positive point (GREEN dot) on tongue interior
+     - You'll see notification: "Added positive point (green)"
+   - **Ctrl+click**: Add negative point (RED dot) on background
+     - **Hold Control key** THEN click (don't release Control)
+     - You'll see notification: "Added negative point (red)"
+     - Check console for "CTRL KEY DOWN" message if not working
+   - **Click existing point**: Remove it
+   - **Segmentation runs automatically** after each prompt change
+4. **Refine** by adding/removing prompts (inference updates in real-time)
+5. **Click "Propagate Forward"** to automatically track across frames
+   - Set max frames (default: 100)
+   - Set quality threshold (default: 0.75) — stops when IoU drops below
+6. **Review propagated masks** in SAM2 tab
+7. **Click "Export All to labeled-data/"** to add masks to VOC dataset
+8. **Train U-Net** on the new data: `uv run tt-train`
+
+### Configuration
+
+To disable SAM2 (skip model loading at startup), add to `tt-label.toml`:
+
+```toml
+enable_sam2 = false
+```
+
+Or set environment variable:
+```bash
+export TT_LABEL_ENABLE_SAM2=false  # Linux/Mac
+$env:TT_LABEL_ENABLE_SAM2="false"  # PowerShell
+```
+
+### How it works
+
+- **Single-frame prediction**: SAM2 uses your prompts (box + points) to segment the tongue in the current frame
+- **Video propagation**: SAM2 tracks the mask forward automatically, monitoring quality via frame-to-frame IoU
+- **Auto-stop**: Propagation stops when:
+  - Quality (3-frame moving average IoU) drops below threshold
+  - Reached maximum frame count
+  - Reached end of video
+- **VOC export**: Masks are automatically converted to the VOC format expected by `tt-train`
+
+### Tips
+
+- Start with a **clear, well-lit frame** where the tongue is fully visible
+- Use **box + 2-3 positive points** for best initial segmentation
+- Add **negative points** if background regions are incorrectly included
+- **Lower quality threshold** (e.g., 0.6) to propagate through challenging frames
+- **Higher quality threshold** (e.g., 0.85) to ensure only high-confidence masks
+- Review propagated frames — bad predictions early will propagate errors forward
+
+### Model checkpoints
+
+SAM2 will auto-download the model checkpoint on first use:
+
+| Model Size   | Speed      | Quality    | Checkpoint Size |
+|--------------|------------|------------|-----------------|
+| `tiny`       | Fastest    | Good       | ~38 MB          |
+| `small`      | Fast       | Better     | ~159 MB         |
+| `base-plus`  | Moderate   | Excellent  | ~305 MB         |
+| `large`      | Slow       | Best       | ~899 MB         |
+
+Default: `small` (good balance for tongue segmentation)
+
+Checkpoints are stored in `checkpoints/sam2/`
+
+---
+
+## SAM3-Assisted Labeling (Text-Based Prompting)
+
+SAM3 extends SAM2 with **text-based prompting** for automatic segmentation using natural language descriptions. Perfect for quickly annotating tongue regions without manual box drawing.
+
+### Prerequisites
+
+⚠️ **SAM3 is a gated model** - you need to request access:
+
+1. **Request Access**: Visit https://huggingface.co/facebook/sam3 and click "Request Access"
+2. **Wait for Approval**: Usually granted within a few hours
+3. **Create Token**: Get a HuggingFace token at https://huggingface.co/settings/tokens
+4. **Set Environment Variable**:
+   ```bash
+   # PowerShell (Windows)
+   $env:HF_TOKEN="your_token_here"
+   
+   # Bash (Linux/Mac)
+   export HF_TOKEN=your_token_here
+   ```
+5. **Enable in Config**: Add to `tt-label.toml`:
+   ```toml
+   enable_sam3 = true
+   ```
+
+### Quick Start
+
+```bash
+uv run tt-label    # Open the annotation tool
+```
+
+Then:
+
+1. **Navigate to a frame** showing the tongue
+2. **Click "SAM3" button** in the toolbar to enable SAM3 mode
+3. **Use text prompts** to segment:
+   - **Default prompt**: "There is a tongue in the image I want you to identify"
+   - **Edit text** in the input field — inference runs automatically after each change
+   - **Optional box**: Draw bounding box to constrain the search region (auto-runs inference)
+4. **Review the mask** (shown in cyan/blue overlay)
+5. **Click "Accept"** to convert the mask to a polygon annotation
+6. **Click "Clear"** to reset prompts and try again
+
+### Configuration
+
+SAM3 is **disabled by default** (requires access approval). To enable after getting access:
+
+**Add to `tt-label.toml`:**
+```toml
+enable_sam3 = true
+```
+
+**Or set environment variable:**
+```bash
+export TT_LABEL_ENABLE_SAM3=true  # Linux/Mac
+$env:TT_LABEL_ENABLE_SAM3="true"  # PowerShell
+```
+
+To disable SAM3 again:
+
+```toml
+enable_sam3 = false
+```
+
+### How it works
+
+- **Text-based segmentation**: SAM3 uses Promptable Concept Segmentation (PCS) to find ALL instances of the concept described in the text prompt
+- **Optional visual constraints**: Add a bounding box to constrain the search region
+- **Auto-inference**: Segmentation runs automatically after text changes or box drawing
+- **Single mask output**: Multiple detected instances are merged into one mask (use "Run SAM3" repeatedly if you need separate instances)
+
+### Tips
+
+- **Clear descriptions** work best: "tongue", "pink muscle", "oral structure"
+- **Add context** if needed: "There is a tongue in the image I want you to identify"
+- **Use boxes** to exclude similar objects: draw a box around the tongue to prevent detecting similar textures elsewhere
+- **Start simple**: Begin with just "tongue" — add details only if results are poor
+- **Accept good masks quickly**: Click "Accept" as soon as you see a good result to save time
+
+### Model details
+
+SAM3 auto-downloads from Hugging Face on first use:
+
+| Model    | Size     | Features                          | Access      |
+|----------|----------|-----------------------------------|-------------|
+| `sam3`   | ~1.5 GB  | Text + visual prompts, PCS mode   | Gated (requires approval) |
+
+**Note**: SAM3 requires `transformers>=4.50.0` with SAM3 support. The model checkpoint is larger than SAM2 but provides more flexible prompting.
+
+**Troubleshooting**:
+- If you see "401 Client Error" or "gated repo", you need to request access (see Prerequisites above)
+- If you see "Cannot find SAM3Model", update transformers: `uv sync`
+- Token not working? Make sure it has "Read access to contents of all public gated repos you can access" permission
+
+---
+
 ## Training
 
 ```bash
@@ -171,17 +348,53 @@ tongue_tracking/
 ├── unet.py         # U-Net architecture (~31 M parameters)
 ├── dataset.py      # TongueSegDataset + albumentations pipeline
 ├── train.py        # tt-train: training loop with resume support
-└── infer.py        # tt-infer: video overlay + mask export
+├── infer.py        # tt-infer: video overlay + mask export
+├── sam2_model.py   # SAM2 predictor wrapper for video segmentation
+├── sam2_export.py  # SAM2 mask export to VOC format
+└── label/          # tt-label: NiceGUI annotation tool with SAM2 integration
+    ├── app.py
+    ├── canvas.py
+    ├── config.py
+    ├── io.py
+    ├── models.py
+    └── video.py
 
 roi.json            # saved ROI (created by tt-roi, auto-read by train + infer)
 labeled-data/       # VOC 1.1 dataset (see above)
 checkpoints/        # saved model weights + training log
+  ├── unet/         # U-Net checkpoints
+  ├── unetpp/       # U-Net++ checkpoints
+  └── sam2/         # SAM2 model checkpoints (auto-downloaded)
 predictions/        # inference outputs
 ```
 
 ---
 
 ## Recommended workflow
+
+**Quick start with SAM2:**
+
+```bash
+# 1. Pick a ROI centered on the tongue
+uv run tt-roi --size 64 64
+
+# 2. Label frames interactively with SAM2
+uv run tt-label
+# - Click SAM2 button, provide prompts, propagate across frames
+# - Export to labeled-data/
+
+# 3. Train U-Net on SAM2-generated labels
+uv run tt-train --epochs 300
+
+# 4. Check predictions
+uv run tt-infer --video cropped.mp4 --frames
+
+# 5. Refine with more SAM2 labels if needed
+uv run tt-label
+uv run tt-train --resume checkpoints/best.pth --new-labels --epochs 200
+```
+
+**Traditional workflow (manual labeling):**
 
 ```bash
 # 1. Extract frames (once)
@@ -204,10 +417,22 @@ uv run tt-train --resume checkpoints/best.pth --new-labels --epochs 200
 
 ## Adding more labels
 
+**Option 1: SAM2-assisted (recommended)**
+
+```bash
+uv run tt-label               # Open annotation tool
+# Enable SAM2 mode, annotate frames, propagate, export
+uv run tt-train --resume checkpoints/best.pth --new-labels --epochs 200
+```
+
+**Option 2: Manual annotation**
+
 1. Open the video in your annotation tool and export new masks to `labeled-data/SegmentationClass/` (RGB PNG, tongue = `#FA3253`, background = `#000000`) and `labeled-data/SegmentationObject/`.
 2. Add the corresponding frame names to `labeled-data/ImageSets/Segmentation/default.txt`.
 3. Extract the new frames: `uv run tt-extract` (skips existing ones).
 4. Fine-tune: `uv run tt-train --resume checkpoints/best.pth --new-labels`.
+
+---
 
 ## Running inference with different architectures
 
