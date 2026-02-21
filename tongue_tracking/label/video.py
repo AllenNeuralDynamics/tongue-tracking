@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .models import CropROI, SubsamplingConfig
+from .models import CropROI
 
 
 class VideoManager:
@@ -33,12 +33,22 @@ class VideoManager:
     def height(self) -> int:
         return self._height
 
-    def get_subsampled_indices(self, cfg: SubsamplingConfig) -> list[int]:
-        if cfg.mode == "custom":
-            return [i for i in cfg.custom_indices if 0 <= i < self._total_frames]
-        # every_n
-        n = max(1, cfg.every_n)
-        return list(range(0, self._total_frames, n))
+    def get_frame(
+        self,
+        frame_idx: int,
+        crop_roi: CropROI | None = None,
+    ) -> np.ndarray:
+        """Decode frame_idx from the video and return BGR numpy array."""
+        self._cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        ok, frame = self._cap.read()
+        if not ok:
+            raise ValueError(f"Could not read frame {frame_idx} from {self.video_path}")
+
+        if crop_roi is not None:
+            x, y, w, h = crop_roi.x, crop_roi.y, crop_roi.w, crop_roi.h
+            frame = frame[y : y + h, x : x + w]
+
+        return frame
 
     def get_frame_jpeg(
         self,
