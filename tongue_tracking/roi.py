@@ -10,7 +10,7 @@ Usage:
     uv run tt-roi --size 128 96        # custom width x height
     uv run tt-roi --roi-file my.json   # save to a different path
 
-Controls (tkinter window):
+Controls (PySide6 window):
     Mouse move  — position the candidate ROI box (white outline)
     Enter/Space — confirm and save; the confirmed region turns red (stays open)
     R           — show a different random image
@@ -20,12 +20,18 @@ Controls (tkinter window):
 import argparse
 import json
 import random
-import tkinter as tk
+import sys
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QImage, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QGraphicsScene, QGraphicsView,
+    QLabel, QVBoxLayout,
+)
 
 # Tongue mask colour (SegmentationClass PNGs)
 _TONGUE_RGB = np.array([250, 50, 83], dtype=np.uint8)
@@ -75,7 +81,7 @@ def _base_display(image_path: Path, mask_dir: Path, scale: float) -> Image.Image
 def _apply_confirmed_tint(base: Image.Image, roi: Optional[dict], scale: float) -> Image.Image:
     """Composite a transparent red tint over the confirmed ROI region.
 
-    Returns a PIL Image (caller converts to ImageTk.PhotoImage inside a tkinter context).
+    Returns a PIL Image (caller converts to QPixmap inside a PySide6 context).
     """
     arr = np.array(base, dtype=np.float32)
 
@@ -93,24 +99,24 @@ def _apply_confirmed_tint(base: Image.Image, roi: Optional[dict], scale: float) 
 
 # ── Interactive picker ─────────────────────────────────────────────────────────
 
-class _ROIPicker:
-    """Tkinter window for interactive ROI placement.
+class ROIPickerDialog(QDialog):
+    """PySide6 dialog for interactive ROI placement.
 
-    Visual language
-    ---------------
-    - Red tint fill  : the currently *confirmed* ROI (from roi.json or last Enter)
-    - White outline  : the candidate position following the mouse
+    Visual language:
+      Red tint fill  — currently confirmed ROI (from roi.json or last Enter)
+      White outline  — candidate position following the mouse
     """
 
     def __init__(
         self,
-        image_paths: list[Path],
+        image_paths: list,
         mask_dir: Path,
         roi_w: int,
         roi_h: int,
         scale: float,
         initial_roi: Optional[dict],
     ) -> None:
+        super().__init__()
         self.image_paths = image_paths
         self.mask_dir = mask_dir
         self.roi_w = roi_w
@@ -118,110 +124,130 @@ class _ROIPicker:
         self.scale = scale
         self.roi_dw = max(1, round(roi_w * scale))
         self.roi_dh = max(1, round(roi_h * scale))
-
-        self._confirmed_roi: Optional[dict] = initial_roi  # shown as red tint
-        self._base: Optional[Image.Image] = None           # mask-overlaid, no tint
-        self._photo: Optional[ImageTk.PhotoImage] = None   # keeps reference alive
+        self._confirmed_roi: Optional[dict] = initial_roi
+        self._base: Optional[Image.Image] = None
         self._current_path: Optional[Path] = None
-
+        self.result: Optional[dict] = None
         self.bx = self.by = 0
         self.disp_w = self.disp_h = 1
-        self.result: Optional[dict] = None
 
-        # ── Build UI ──────────────────────────────────────────────────────────
-        self.root = tk.Tk()
-        self.root.title("ROI Selector")
-        self.root.resizable(False, False)
-        self.root.configure(bg="#1e1e1e")
+        self.setWindowTitle("ROI Selector")
+        self.setMouseTracking(True)
 
-        self.canvas = tk.Canvas(self.root, cursor="crosshair", highlightthickness=0)
-        self.canvas.pack()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        self.status = tk.Label(
-            self.root, text="", anchor="w",
-            font=("Courier", 9), bg="#1e1e1e", fg="#dddddd", padx=6, pady=3,
+        # Graphics scene + view
+        self._scene = QGraphicsScene(self)
+        self._view = QGraphicsView(self._scene)
+        self._view.setMouseTracking(True)
+        self._view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._view.setStyleSheet("background: #1e1e1e;")
+        layout.addWidget(self._view)
+
+        # Status label
+        self._status_label = QLabel()
+        self._status_label.setStyleSheet(
+            "background:#2a2a2a; color:#ddd; padding:3px; font-family:Courier; font-size:9pt;"
         )
-        self.status.pack(fill="x")
+        layout.addWidget(self._status_label)
 
-        tk.Label(
-            self.root,
-            text="  Enter/Space: save (stay open)   |   R: new image   |   Q/Esc: close",
-            font=("Courier", 8), bg="#2a2a2a", fg="#888888", padx=6, pady=3,
-            anchor="w",
-        ).pack(fill="x")
+        # Hint label
+        hint = QLabel(
+            "  Enter/Space: save (stay open)   |   R: new image   |   Q/Esc: close"
+        )
+        hint.setStyleSheet(
+            "background:#333; color:#888; padding:2px; font-family:Courier; font-size:8pt;"
+        )
+        layout.addWidget(hint)
 
-        # Canvas items (created once, repositioned later)
-        self._bg_item = self.canvas.create_image(0, 0, anchor="nw")
-        self._rect_outer = self.canvas.create_rectangle(0, 0, 1, 1, outline="white", width=2)
-        self._rect_inner = self.canvas.create_rectangle(0, 0, 1, 1, outline="black", width=1)
+        # Graphics items (created once, repositioned later)
+        self._bg_item = self._scene.addPixmap(QPixmap())
+        self._bg_item.setZValue(0)
+        self._rect_outer = self._scene.addRect(
+            0, 0, 1, 1, QPen(QColor("white"), 2)
+        )
+        self._rect_outer.setZValue(1)
+        self._rect_inner = self._scene.addRect(
+            0, 0, 1, 1, QPen(QColor("black"), 1)
+        )
+        self._rect_inner.setZValue(1)
+
+        # Install event filter on the view to intercept mouse move
+        self._view.installEventFilter(self)
 
         self._load_random()
 
-        self.canvas.bind("<Motion>", self._on_motion)
-        self.root.bind("<Key>", self._on_key)
-
-    # ── Image management ──────────────────────────────────────────────────────
-
     def _load_random(self) -> None:
-        self._current_path = random.choice(self.image_paths)
+        import random as _random
+        self._current_path = _random.choice(self.image_paths)
         self._base = _base_display(self._current_path, self.mask_dir, self.scale)
         self.disp_w, self.disp_h = self._base.size  # PIL: (width, height)
-        self.canvas.config(width=self.disp_w, height=self.disp_h)
+        self._view.setFixedSize(self.disp_w, self.disp_h)
+        self.adjustSize()
         self._refresh_photo()
 
     def _refresh_photo(self) -> None:
         """Re-render the canvas background with the current confirmed-ROI tint."""
         tinted = _apply_confirmed_tint(self._base, self._confirmed_roi, self.scale)
-        self._photo = ImageTk.PhotoImage(tinted)
-        self.canvas.itemconfig(self._bg_item, image=self._photo)
+        data = tinted.tobytes("raw", "RGB")
+        qimg = QImage(
+            data, tinted.width, tinted.height,
+            tinted.width * 3, QImage.Format.Format_RGB888
+        )
+        px = QPixmap.fromImage(qimg.copy())
+        self._bg_item.setPixmap(px)
+        self._scene.setSceneRect(0, 0, tinted.width, tinted.height)
 
-    # ── Box drawing ───────────────────────────────────────────────────────────
-
-    def _move_box(self) -> None:
-        x0, y0 = self.bx, self.by
-        x1, y1 = x0 + self.roi_dw, y0 + self.roi_dh
-        self.canvas.coords(self._rect_outer, x0, y0, x1, y1)
-        self.canvas.coords(self._rect_inner, x0 + 1, y0 + 1, x1 - 1, y1 - 1)
-
-    def _update_status(self) -> None:
-        cursor_x = round(self.bx / self.scale)
-        cursor_y = round(self.by / self.scale)
+    def _move_box(self, bx: int, by: int) -> None:
+        self.bx, self.by = bx, by
+        self._rect_outer.setRect(bx, by, self.roi_dw, self.roi_dh)
+        self._rect_inner.setRect(bx + 1, by + 1, self.roi_dw - 2, self.roi_dh - 2)
+        cursor_x = round(bx / self.scale)
+        cursor_y = round(by / self.scale)
         if self._confirmed_roi:
             r = self._confirmed_roi
             saved = f"saved x={r['x']} y={r['y']}   "
         else:
             saved = "no saved ROI   "
-        self.status.config(
-            text=f"  {saved}|   cursor x={cursor_x} y={cursor_y}   |   {self._current_path.stem}"
+        name = self._current_path.stem if self._current_path else ""
+        self._status_label.setText(
+            f"  {saved}|   cursor x={cursor_x} y={cursor_y}   |   {name}"
         )
 
-    # ── Event handlers ────────────────────────────────────────────────────────
+    def eventFilter(self, obj, event) -> bool:
+        from PySide6.QtCore import QEvent
+        if obj is self._view and event.type() == QEvent.Type.MouseMove:
+            scene_pos = self._view.mapToScene(event.position().toPoint())
+            bx = max(0, min(int(scene_pos.x()) - self.roi_dw // 2, self.disp_w - self.roi_dw))
+            by = max(0, min(int(scene_pos.y()) - self.roi_dh // 2, self.disp_h - self.roi_dh))
+            self._move_box(bx, by)
+        return super().eventFilter(obj, event)
 
-    def _on_motion(self, event: tk.Event) -> None:
-        self.bx = max(0, min(event.x - self.roi_dw // 2, self.disp_w - self.roi_dw))
-        self.by = max(0, min(event.y - self.roi_dh // 2, self.disp_h - self.roi_dh))
-        self._move_box()
-        self._update_status()
-
-    def _on_key(self, event: tk.Event) -> None:
-        key = event.keysym.lower()
-        if key in ("return", "space"):
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Space):
             img_x = round(self.bx / self.scale)
             img_y = round(self.by / self.scale)
-            self._confirmed_roi = {"x": img_x, "y": img_y, "w": self.roi_w, "h": self.roi_h}
+            self._confirmed_roi = {
+                "x": img_x, "y": img_y,
+                "w": self.roi_w, "h": self.roi_h,
+            }
             self.result = self._confirmed_roi
             self._refresh_photo()
-            self._update_status()
-            # stay open — user can keep adjusting and pressing Enter
-        elif key == "r":
+            self._move_box(self.bx, self.by)
+        elif key == Qt.Key.Key_R:
             self._load_random()
-            self._move_box()
-            self._update_status()
-        elif key in ("escape", "q"):
-            self.root.destroy()
+            self._move_box(self.bx, self.by)
+        elif key in (Qt.Key.Key_Escape, Qt.Key.Key_Q):
+            self.close()
+        else:
+            super().keyPressEvent(event)
 
     def run(self) -> Optional[dict]:
-        self.root.mainloop()
+        self.exec()
         return self.result
 
 
@@ -232,13 +258,15 @@ def select_roi(
     display_scale: float,
     initial_roi: Optional[dict] = None,
 ) -> Optional[dict]:
+    app = QApplication.instance() or QApplication(sys.argv)
+
     image_dir = dataset_dir / "JPEGImages"
     mask_dir = dataset_dir / "SegmentationClass"
     image_paths = sorted(image_dir.glob("*.jpg"))
     if not image_paths:
         raise FileNotFoundError(f"No JPEGImages found in {image_dir}")
 
-    picker = _ROIPicker(image_paths, mask_dir, roi_w, roi_h, display_scale, initial_roi)
+    picker = ROIPickerDialog(image_paths, mask_dir, roi_w, roi_h, display_scale, initial_roi)
     return picker.run()
 
 
