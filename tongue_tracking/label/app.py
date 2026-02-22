@@ -429,19 +429,20 @@ class MainWindow(QMainWindow):
         form = QFormLayout()
         self.sam2_max_frames_spin = QSpinBox()
         self.sam2_max_frames_spin.setRange(1, 10000)
-        self.sam2_max_frames_spin.setValue(100)
+        self.sam2_max_frames_spin.setValue(10)
         form.addRow("Max frames:", self.sam2_max_frames_spin)
 
         self.sam2_quality_spin = QDoubleSpinBox()
         self.sam2_quality_spin.setRange(0.0, 1.0)
         self.sam2_quality_spin.setSingleStep(0.05)
-        self.sam2_quality_spin.setValue(0.5)
+        self.sam2_quality_spin.setValue(0.95)
         form.addRow("Quality threshold:", self.sam2_quality_spin)
         layout.addLayout(form)
 
-        layout.addWidget(QPushButton("Propagate", clicked=self._sam2_propagate))
-        layout.addWidget(QPushButton("Clear Prompts", clicked=self._sam2_clear))
+        layout.addWidget(QPushButton("Propagate [P]", clicked=self._sam2_propagate))
+        layout.addWidget(QPushButton("Clear Prompts [C]", clicked=self._sam2_clear))
         layout.addWidget(QPushButton("Clear Propagated", clicked=self._sam2_clear_propagated))
+        layout.addWidget(QPushButton("Add Propagated to Labeled", clicked=self._sam2_add_propagated_to_labeled))
 
         layout.addWidget(QLabel("Propagated frames:"))
         self.sam2_prop_list = QListWidget()
@@ -499,6 +500,8 @@ class MainWindow(QMainWindow):
             (QKeySequence(Qt.Key.Key_Left), self._prev_frame),
             (QKeySequence(Qt.Key.Key_Right), self._next_frame),
             (QKeySequence("A"), self._add_frame_to_stack),
+            (QKeySequence("P"), self._sam2_propagate),
+            (QKeySequence("C"), self._sam2_clear),
         ]
         for seq, slot in shortcuts:
             QShortcut(seq, self).activated.connect(slot)
@@ -548,6 +551,14 @@ class MainWindow(QMainWindow):
         self.state.active_video_index = idx
         self._img_w = self._vm.width
         self._img_h = self._vm.height
+        
+        # Initialize SAM2 with new video if enabled
+        if self.state.sam2_predictor is not None:
+            try:
+                self.state.sam2_predictor.init_video(Path(vs.video_path))
+            except Exception as e:
+                self.statusBar().showMessage(f"Failed to init SAM2 video: {e}", 3000)
+                traceback.print_exc()
         
         # Build subsampled indices (all frames for now)
         self.state.subsampled_indices = list(range(self._vm.total_frames))
@@ -966,6 +977,12 @@ class MainWindow(QMainWindow):
                 from ..sam2_model import SAM2Predictor
                 
                 pred = SAM2Predictor(model_size="small")
+                
+                # Initialize with current video if one is open
+                vs = self._active_video()
+                if vs is not None:
+                    pred.init_video(Path(vs.video_path))
+                
                 self.state.sam2_predictor = pred
                 self.btn_sam2.setText("Disable SAM2")
                 self.statusBar().showMessage("SAM2 enabled", 2000)
@@ -989,18 +1006,18 @@ class MainWindow(QMainWindow):
         if fs is None:
             return
         
-        # Get full frame (no crop)
-        frame = self._vm.get_frame(fi)
-        if frame is None:
-            return
-        
         # Run SAM2 prediction
         try:
-            mask = self.state.sam2_predictor.predict(
-                frame,
-                box=fs.box,
-                pos_points=fs.pos_points,
-                neg_points=fs.neg_points,
+            # Convert prompts to numpy arrays if needed
+            box = np.array(fs.box) if fs.box is not None else None
+            pos_points = np.array(fs.pos_points) if fs.pos_points else None
+            neg_points = np.array(fs.neg_points) if fs.neg_points else None
+            
+            mask = self.state.sam2_predictor.predict_frame(
+                fi,
+                box=box,
+                pos_points=pos_points,
+                neg_points=neg_points,
             )
             fs.current_mask = mask
             self._refresh_canvas()
@@ -1024,7 +1041,43 @@ class MainWindow(QMainWindow):
             for fs in frame_states.values():
                 fs.current_mask = None
             self._refresh_sam2_prop_list()
-            self._refresh_canvas()
+
+    def _sam2_add_propagated_to_labeled(self) -> None:
+        """Add all propagated frames to the label stack and clear propagation."""
+        vs = self._active_video()
+        if vs is None:
+            return
+        
+        frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
+        propagated_frames = [fi for fi, fs in frame_states.items() if fs.current_mask is not None]
+        
+        if not propagated_frames:
+            self.statusBar().showMessage("No propagated frames to add", 2000)
+            return
+        
+        # Add to label stack
+        stack = self.state.label_stack.setdefault(vs.video_path, [])
+        new_frames = [fi for fi in propagated_frames if fi not in stack]
+        stack.extend(new_frames)
+        
+        # Clear propagated frames
+        for fi in propagated_frames:
+            frame_states[fi].current_mask = None
+        
+        # Refresh UI
+        self._refresh_stack_list()
+        self._refresh_sam2_prop_list()
+        
+        # Update subsampled indices if in "only label frames" mode
+        if self.only_label_frames_cb.isChecked():
+            self.state.subsampled_indices = sorted(stack)
+            self.frame_slider.setMaximum(len(self.state.subsampled_indices) - 1)
+            self.frame_spinbox.setMaximum(len(self.state.subsampled_indices) - 1)
+            self.total_label.setText(f"/ {len(self.state.subsampled_indices)}")
+        
+        self.statusBar().showMessage(
+            f"Added {len(new_frames)} propagated frames to label stack", 3000
+        )
 
     def _sam2_propagate(self) -> None:
         if self.state.sam2_predictor is None:
@@ -1065,16 +1118,17 @@ class MainWindow(QMainWindow):
                 progress.setLabelText(f"Propagating to frame {next_fi}...")
                 QApplication.processEvents()
                 
-                frame = self._vm.get_frame(next_fi)
-                if frame is None:
-                    break
-                
                 # Propagate using previous mask
                 prev_mask = frame_states[fi + i].current_mask if (fi + i) in frame_states else None
                 if prev_mask is None:
                     break
                 
-                mask = self.state.sam2_predictor.predict(frame, box=fs.box, pos_points=fs.pos_points, neg_points=fs.neg_points)
+                # Convert prompts to numpy arrays
+                box = np.array(fs.box) if fs.box is not None else None
+                pos_points = np.array(fs.pos_points) if fs.pos_points else None
+                neg_points = np.array(fs.neg_points) if fs.neg_points else None
+                
+                mask = self.state.sam2_predictor.predict_frame(next_fi, box=box, pos_points=pos_points, neg_points=neg_points)
                 
                 # Store mask
                 if next_fi not in frame_states:
