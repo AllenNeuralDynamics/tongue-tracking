@@ -1,7 +1,5 @@
-video_root = "C:\\Data\\tongue-tracking"
-label_root = "C:\\Data\\tongue-tracking\\training-data"
-port = 8088
-host = "127.0.0.1"
+video_root = "C:\\Data\\lickometer_benchmark\\"
+label_root = "C:\\Data\\lickometer_benchmark_training_data"
 every_n_frames = 1
 default_categories = [
     "tongue",

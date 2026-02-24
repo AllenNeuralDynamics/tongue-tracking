@@ -58,6 +58,29 @@ def _dist(x0: float, y0: float, x1: float, y1: float) -> float:
     return math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
 
 
+class FrameListItem(QWidget):
+    """Custom widget for list items with a delete button."""
+
+    delete_clicked = Signal(int)  # emits frame index
+
+    def __init__(self, frame_index: int, parent=None):
+        super().__init__(parent)
+        self.frame_index = frame_index
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(8)
+
+        label = QLabel(f"Frame {frame_index}")
+        layout.addWidget(label, stretch=1)
+
+        delete_btn = QPushButton("🗑")
+        delete_btn.setFixedSize(24, 24)
+        delete_btn.setStyleSheet("QPushButton { font-size: 14px; padding: 0; }")
+        delete_btn.clicked.connect(lambda: self.delete_clicked.emit(self.frame_index))
+        layout.addWidget(delete_btn)
+
+
 def _scan_videos(root: Path) -> list[Path]:
     """Find all video files directly inside *root*."""
     results: list[Path] = []
@@ -707,11 +730,18 @@ class MainWindow(QMainWindow):
 
         stack = sorted(self.state.label_stack.get(vs.video_path, []))
         for fi in stack:
-            self.stack_list.addItem(f"Frame {fi}")
+            item = QListWidgetItem(self.stack_list)
+            widget = FrameListItem(fi)
+            widget.delete_clicked.connect(self._delete_from_label_stack)
+            item.setSizeHint(widget.sizeHint())
+            self.stack_list.addItem(item)
+            self.stack_list.setItemWidget(item, widget)
 
     def _on_stack_item_clicked(self, item: QListWidgetItem) -> None:
-        text = item.text()
-        fi = int(text.split()[-1])
+        widget = self.stack_list.itemWidget(item)
+        if widget is None:
+            return
+        fi = widget.frame_index
 
         # Find position in subsampled indices
         try:
@@ -722,6 +752,18 @@ class MainWindow(QMainWindow):
         except ValueError:
             # Frame not in current subsampled indices
             self.statusBar().showMessage(f"Frame {fi} not in current view mode", 2000)
+
+    def _delete_from_label_stack(self, frame_index: int) -> None:
+        """Remove a frame from the label stack."""
+        vs = self._active_video()
+        if vs is None:
+            return
+
+        stack = self.state.label_stack.get(vs.video_path, [])
+        if frame_index in stack:
+            stack.remove(frame_index)
+            self._refresh_stack_list()
+            self.statusBar().showMessage(f"Removed frame {frame_index} from label stack", 2000)
 
     def _on_label_frames_toggle(self, state: int) -> None:
         """Toggle between all frames and only label stack frames."""
@@ -911,24 +953,29 @@ class MainWindow(QMainWindow):
                 if fs is None:
                     return
 
-                # Check if clicking near existing point (remove it)
-                for pts_list in [fs.pos_points, fs.neg_points]:
-                    for i, pt in enumerate(pts_list):
-                        if _dist(x, y, pt[0], pt[1]) < 10:
-                            pts_list.pop(i)
-                            self._sam2_predict()
-                            return
+                # Right click: delete nearby point
+                if button == Qt.MouseButton.RightButton:
+                    for pts_list in [fs.pos_points, fs.neg_points]:
+                        for i, pt in enumerate(pts_list):
+                            if _dist(x, y, pt[0], pt[1]) < 15:  # Larger radius for easier deletion
+                                pts_list.pop(i)
+                                self._sam2_predict()
+                                self.statusBar().showMessage("Deleted point", 1000)
+                                return
+                    self.statusBar().showMessage("No point near click", 1000)
+                    return
 
-                # Add new point
-                is_negative = modifiers & Qt.KeyboardModifier.ControlModifier
-                if is_negative:
-                    fs.neg_points.append((x, y))
-                    self.statusBar().showMessage("Added negative point (red)", 2000)
-                else:
-                    fs.pos_points.append((x, y))
-                    self.statusBar().showMessage("Added positive point (green)", 2000)
+                # Left click: add new point
+                if button == Qt.MouseButton.LeftButton:
+                    is_negative = modifiers & Qt.KeyboardModifier.ControlModifier
+                    if is_negative:
+                        fs.neg_points.append((x, y))
+                        self.statusBar().showMessage("Added negative point (red)", 2000)
+                    else:
+                        fs.pos_points.append((x, y))
+                        self.statusBar().showMessage("Added positive point (green)", 2000)
 
-                self._sam2_predict()
+                    self._sam2_predict()
 
     def _on_mouse_release(self, x: float, y: float, button: Qt.MouseButton) -> None:
         pass  # ROI placement now happens on press
@@ -1203,7 +1250,27 @@ class MainWindow(QMainWindow):
         frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
         for fi in sorted(frame_states.keys()):
             if frame_states[fi].current_mask is not None:
-                self.sam2_prop_list.addItem(f"Frame {fi}")
+                item = QListWidgetItem(self.sam2_prop_list)
+                widget = FrameListItem(fi)
+                widget.delete_clicked.connect(self._delete_from_sam2_frames)
+                item.setSizeHint(widget.sizeHint())
+                self.sam2_prop_list.addItem(item)
+                self.sam2_prop_list.setItemWidget(item, widget)
+
+    def _delete_from_sam2_frames(self, frame_index: int) -> None:
+        """Remove a frame from SAM2 propagated frames."""
+        vs = self._active_video()
+        if vs is None:
+            return
+
+        frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
+        if frame_index in frame_states:
+            del frame_states[frame_index]
+            self._refresh_sam2_prop_list()
+            # Also refresh canvas if we're currently viewing this frame
+            if self._current_frame_index() == frame_index:
+                self._refresh_canvas()
+            self.statusBar().showMessage(f"Removed SAM2 frame {frame_index}", 2000)
 
     def _on_sam_show_points_toggled(self, checked: bool) -> None:
         self.state.show_sam_points = checked

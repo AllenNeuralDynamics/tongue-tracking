@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtGui import QBrush, QColor, QPen, QPixmap, QPolygonF, QImage
-from PySide6.QtWidgets import QGraphicsScene, QGraphicsPixmapItem
+from PySide6.QtWidgets import QGraphicsScene, QGraphicsPixmapItem, QGraphicsItem
 
 
 _Z_FRAME = 0.0
@@ -78,8 +78,9 @@ class AnnotationCanvas(QGraphicsScene):
         self._overlay_items = []
 
     def _add(self, item, z: float) -> None:
+        # Item is already added to scene by addRect/addEllipse/addPolygon
+        # We just need to set z-value and track it for cleanup
         item.setZValue(z)
-        self.addItem(item)
         self._overlay_items.append(item)
 
     def _draw_sam2_overlays(
@@ -100,28 +101,26 @@ class AnnotationCanvas(QGraphicsScene):
 
         # Points
         if show_points:
-            # Positive points (green, 30×30 dots)
+            # Positive points (green, 10×10 dots - 5px radius)
             for px, py in fs.pos_points:
                 dot = self.addEllipse(
-                    px - 15,
-                    py - 15,
-                    30,
-                    30,
-                    _make_pen(QColor("white"), 2),
+                    -5, -5, 10, 10,  # Centered at origin with 5px radius
+                    _make_pen(QColor("white"), 1),
                     QBrush(QColor("#00FF00")),
                 )
+                dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+                dot.setPos(px, py)  # Position in scene coordinates
                 self._add(dot, _Z_PROMPTS)
 
-            # Negative points (red, 30×30 dots)
+            # Negative points (red, 10×10 dots - 5px radius)
             for nx, ny in fs.neg_points:
                 dot = self.addEllipse(
-                    nx - 15,
-                    ny - 15,
-                    30,
-                    30,
-                    _make_pen(QColor("white"), 2),
+                    -5, -5, 10, 10,  # Centered at origin with 5px radius
+                    _make_pen(QColor("white"), 1),
                     QBrush(QColor("#FF0000")),
                 )
+                dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+                dot.setPos(nx, ny)  # Position in scene coordinates
                 self._add(dot, _Z_PROMPTS)
 
         # Mask overlay (red)
