@@ -1,19 +1,16 @@
 """
 Run inference with a trained U-Net.
 
+All settings can be stored in ``tt-infer.toml`` in the working directory.
+CLI arguments always take priority over the TOML file.
+
 Modes
 -----
-  # Overlay predictions on the full video (ROI applied automatically if roi.json exists):
-  uv run tt-infer --video cropped.mp4
-
-  # Save binary mask PNGs for all labeled frames:
-  uv run tt-infer --frames
-
-  # Both at once:
-  uv run tt-infer --video cropped.mp4 --frames
+  uv run tt-infer --video cropped.mp4      # overlay video
+  uv run tt-infer --frames                 # masks for labeled frames
+  uv run tt-infer --video cropped.mp4 --frames  # both
 """
 
-import argparse
 from pathlib import Path
 from typing import Optional
 
@@ -24,6 +21,15 @@ import torch
 from torch import nn
 from albumentations.pytorch import ToTensorV2
 from PIL import Image
+from pydantic import Field
+from pydantic_settings import (
+    BaseSettings,
+    CliApp,
+    CliSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    TomlConfigSettingsSource,
+)
 from tqdm import tqdm
 
 from .roi import load_roi, crop_to_roi, ROI_DEFAULT_PATH
@@ -68,7 +74,7 @@ def predict(
     """Run model on one frame.
 
     Returns:
-        crop_rgb:    The (possibly ROI-cropped) image region that was fed to the model.
+        crop_rgb:    The (possibly ROI-cropped) image region fed to the model.
         mask:        Binary mask (uint8, 0/1) at the size of crop_rgb.
         confidence:  Float32 confidence map (0.0-1.0) at the size of crop_rgb.
     """
@@ -100,7 +106,6 @@ def _embed_roi(full_frame: np.ndarray, roi_overlay: np.ndarray, roi: dict) -> np
     out[y : y + h, x : x + w] = cv2.resize(
         roi_overlay, (w, h), interpolation=cv2.INTER_LINEAR
     )
-    # Draw a border around the ROI so it's easy to see
     cv2.rectangle(out, (x, y), (x + w, y + h), (255, 255, 255), 1)
     return out
 
@@ -134,7 +139,6 @@ def infer_video(
         crop_rgb, mask, _ = predict(model, rgb, transform, device, threshold, roi)
 
         if roi is not None:
-            # Overlay only inside the ROI, show the rest of the frame unchanged
             crop_bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
             vis_crop = overlay(crop_bgr, mask)
             writer.write(_embed_roi(frame, vis_crop, roi))
@@ -160,8 +164,6 @@ def infer_frames(
     Saves compressed NPZ files containing:
       - 'mask': binary segmentation (uint8, 0/1)
       - 'confidence': model confidence (float32, 0.0-1.0)
-
-    If a ROI is active, both arrays cover only the ROI region.
     """
     image_paths = sorted((dataset_dir / "JPEGImages").glob("*.jpg"))
     if not image_paths:
@@ -172,7 +174,6 @@ def infer_frames(
     for img_path in tqdm(image_paths, desc="Frame inference"):
         rgb = np.array(Image.open(img_path).convert("RGB"))
         _, mask, confidence = predict(model, rgb, transform, device, threshold, roi)
-        # Save both mask and confidence in compressed format
         np.savez_compressed(
             output_dir / f"{img_path.stem}.npz",
             mask=mask,
@@ -183,52 +184,68 @@ def infer_frames(
     print("Load with: data = np.load('file.npz'); mask = data['mask']; conf = data['confidence']")
 
 
+# ── Settings ───────────────────────────────────────────────────────────────────
+
+class InferSettings(BaseSettings):
+    """Settings for tt-infer. Can be stored in ``tt-infer.toml``."""
+
+    model_config = SettingsConfigDict(toml_file="tt-infer.toml")
+
+    checkpoint: str = Field("checkpoints/best.pth", description="Checkpoint file to load")
+    video: str | None = Field(None, description="Input video path for overlay output")
+    output_video: str = Field("predictions/overlay.mp4", description="Overlay video output path")
+    frames: bool = Field(False, description="Run on all frames in labeled-data/JPEGImages/")
+    dataset: str = Field("labeled-data", description="Dataset directory for --frames mode")
+    output_dir: str = Field("predictions/masks", description="Output directory for frame masks")
+    threshold: float = Field(0.5, description="Sigmoid threshold for binary mask")
+    img_h: int | None = Field(None, description="Override inference height (default: from checkpoint)")
+    img_w: int | None = Field(None, description="Override inference width (default: from checkpoint)")
+    roi: bool = Field(True, description="Use roi.json if it exists (--no-roi to run on full frame)")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (
+            CliSettingsSource(settings_cls, cli_parse_args=True),
+            TomlConfigSettingsSource(settings_cls),
+        )
+
+    def cli_cmd(self) -> None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        print(f"Device: {device}")
+
+        model, cfg = load_model(Path(self.checkpoint), device)
+
+        active_roi = None if not self.roi else load_roi(ROI_DEFAULT_PATH)
+        if active_roi is not None:
+            print(f"ROI active: x={active_roi['x']} y={active_roi['y']} {active_roi['w']}x{active_roi['h']} px")
+
+        img_h = self.img_h or cfg.get("img_h", 384)
+        img_w = self.img_w or cfg.get("img_w", 512)
+        transform = get_transform(img_h, img_w)
+
+        if self.video:
+            infer_video(model, Path(self.video), Path(self.output_video),
+                        transform, device, self.threshold, active_roi)
+
+        if self.frames:
+            infer_frames(model, Path(self.dataset), Path(self.output_dir),
+                         transform, device, self.threshold, active_roi)
+
+        if not self.video and not self.frames:
+            print("Nothing to do. Use --video and/or --frames. Run with -h for help.")
+
+
 # ── Entry point ────────────────────────────────────────────────────────────────
 
-def parse_args():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--checkpoint", default="checkpoints/best.pth")
-    p.add_argument("--video", default=None)
-    p.add_argument("--output-video", default="predictions/overlay.mp4")
-    p.add_argument("--frames", action="store_true",
-                   help="Run on all frames in labeled-data/JPEGImages/")
-    p.add_argument("--dataset", default="labeled-data")
-    p.add_argument("--output-dir", default="predictions/masks")
-    p.add_argument("--threshold", type=float, default=0.5)
-    p.add_argument("--img-h", type=int, default=None,
-                   help="Override inference height (default: from checkpoint cfg)")
-    p.add_argument("--img-w", type=int, default=None,
-                   help="Override inference width (default: from checkpoint cfg)")
-    p.add_argument("--no-roi", action="store_true",
-                   help="Ignore roi.json and run on the full frame")
-    return p.parse_args()
-
-
 def main():
-    args = parse_args()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}")
-
-    model, cfg = load_model(Path(args.checkpoint), device)
-
-    roi = None if args.no_roi else load_roi(ROI_DEFAULT_PATH)
-    if roi is not None:
-        print(f"ROI active: x={roi['x']} y={roi['y']} {roi['w']}x{roi['h']} px")
-
-    img_h = args.img_h or cfg.get("img_h", 384)
-    img_w = args.img_w or cfg.get("img_w", 512)
-    transform = get_transform(img_h, img_w)
-
-    if args.video:
-        infer_video(model, Path(args.video), Path(args.output_video),
-                    transform, device, args.threshold, roi)
-
-    if args.frames:
-        infer_frames(model, Path(args.dataset), Path(args.output_dir),
-                     transform, device, args.threshold, roi)
-
-    if not args.video and not args.frames:
-        print("Nothing to do. Use --video and/or --frames. Run with -h for help.")
+    CliApp.run(InferSettings)
 
 
 if __name__ == "__main__":

@@ -9,10 +9,18 @@ After running, the dataset will be ready for U-Net training with paired
 images in JPEGImages/ and masks in SegmentationClass/.
 """
 
-import argparse
 from pathlib import Path
 
 import cv2
+from pydantic import Field
+from pydantic_settings import (
+    BaseSettings,
+    CliApp,
+    CliSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    TomlConfigSettingsSource,
+)
 
 
 def extract_frames(
@@ -79,18 +87,39 @@ def extract_frames(
     print(f"\nUsable image/mask pairs for U-Net training: {n_with_mask}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--video", default="cropped.mp4")
-    parser.add_argument("--dataset", default="labeled-data")
-    parser.add_argument("--split", default="default")
-    args = parser.parse_args()
+class ExtractSettings(BaseSettings):
+    """Settings for tt-extract. Can be stored in ``tt-extract.toml``."""
 
-    extract_frames(
-        video_path=Path(args.video),
-        dataset_dir=Path(args.dataset),
-        split=args.split,
-    )
+    model_config = SettingsConfigDict(toml_file="tt-extract.toml")
+
+    video: str = Field("cropped.mp4", description="Input video file")
+    dataset: str = Field("labeled-data", description="Dataset directory")
+    split: str = Field("default", description="Dataset split name")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (
+            CliSettingsSource(settings_cls, cli_parse_args=True),
+            TomlConfigSettingsSource(settings_cls),
+        )
+
+    def cli_cmd(self) -> None:
+        extract_frames(
+            video_path=Path(self.video),
+            dataset_dir=Path(self.dataset),
+            split=self.split,
+        )
+
+
+def main() -> None:
+    CliApp.run(ExtractSettings)
 
 
 if __name__ == "__main__":

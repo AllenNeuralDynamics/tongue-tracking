@@ -17,12 +17,21 @@ Controls (PySide6 window):
     Q / Esc     — close the window (last saved ROI is kept)
 """
 
-import argparse
 import json
 import random
 import sys
 from pathlib import Path
 from typing import Optional
+
+from pydantic import Field
+from pydantic_settings import (
+    BaseSettings,
+    CliApp,
+    CliSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    TomlConfigSettingsSource,
+)
 
 import numpy as np
 from PIL import Image
@@ -272,40 +281,60 @@ def select_roi(
 
 # ── Entry point ────────────────────────────────────────────────────────────────
 
+
+class RoiSettings(BaseSettings):
+    """Settings for tt-roi. Can be stored in ``tt-roi.toml``."""
+
+    model_config = SettingsConfigDict(toml_file="tt-roi.toml")
+
+    dataset: str = Field("labeled-data", description="Dataset directory")
+    roi_width: int = Field(64, description="ROI width in pixels")
+    roi_height: int = Field(64, description="ROI height in pixels")
+    roi_file: str = Field(str(ROI_DEFAULT_PATH), description="Path to write the ROI JSON")
+    scale: float = Field(1.5, description="Display scale factor")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (
+            CliSettingsSource(settings_cls, cli_parse_args=True),
+            TomlConfigSettingsSource(settings_cls),
+        )
+
+    def cli_cmd(self) -> None:
+        roi_w, roi_h = self.roi_width, self.roi_height
+        roi_path = Path(self.roi_file)
+
+        initial_roi = load_roi(roi_path)
+        if initial_roi:
+            print(f"Existing ROI loaded: {initial_roi}")
+
+        roi = select_roi(
+            dataset_dir=Path(self.dataset),
+            roi_w=roi_w,
+            roi_h=roi_h,
+            display_scale=self.scale,
+            initial_roi=initial_roi,
+        )
+
+        if roi is not None:
+            roi_path.write_text(json.dumps(roi, indent=2))
+            print(f"ROI saved → {roi_path}: {roi}")
+            print(f"\nNext steps:")
+            print(f"  uv run tt-train   # img size auto-set to {roi_w}×{roi_h} from ROI")
+            print(f"  uv run tt-infer --video cropped.mp4")
+        else:
+            print("Cancelled — no ROI saved.")
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dataset", default="labeled-data")
-    p.add_argument("--size", nargs=2, type=int, default=[64, 64], metavar=("W", "H"),
-                   help="ROI size in pixels: width height (default: 64 64)")
-    p.add_argument("--roi-file", default=str(ROI_DEFAULT_PATH),
-                   help="Where to write the ROI JSON (default: roi.json)")
-    p.add_argument("--scale", type=float, default=1.5,
-                   help="Display scale factor (default: 1.5)")
-    args = p.parse_args()
-
-    roi_w, roi_h = args.size
-    roi_path = Path(args.roi_file)
-
-    initial_roi = load_roi(roi_path)
-    if initial_roi:
-        print(f"Existing ROI loaded: {initial_roi}")
-
-    roi = select_roi(
-        dataset_dir=Path(args.dataset),
-        roi_w=roi_w,
-        roi_h=roi_h,
-        display_scale=args.scale,
-        initial_roi=initial_roi,
-    )
-
-    if roi is not None:
-        roi_path.write_text(json.dumps(roi, indent=2))
-        print(f"ROI saved → {roi_path}: {roi}")
-        print(f"\nNext steps:")
-        print(f"  uv run tt-train   # img size auto-set to {roi_w}×{roi_h} from ROI")
-        print(f"  uv run tt-infer --video cropped.mp4")
-    else:
-        print("Cancelled — no ROI saved.")
+    CliApp.run(RoiSettings)
 
 
 if __name__ == "__main__":
