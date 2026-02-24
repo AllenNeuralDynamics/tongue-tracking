@@ -1,4 +1,5 @@
 """tt-label: Simplified SAM2-only annotation tool."""
+
 from __future__ import annotations
 
 import json
@@ -123,7 +124,11 @@ class AnnotationView(QGraphicsView):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if not self._user_zoomed and self.scene() and not self.scene().sceneRect().isEmpty():
+        if (
+            not self._user_zoomed
+            and self.scene()
+            and not self.scene().sceneRect().isEmpty()
+        ):
             self.fitInView(self.scene().sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
     def reset_zoom(self) -> None:
@@ -162,10 +167,10 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("tt-label (SAM2-only)")
-        
+
         # Configuration
         self.config = LabelConfig.from_args()
-        
+
         # State
         self.state = AppState()
         self._vm: Optional[VideoManager] = None
@@ -173,26 +178,28 @@ class MainWindow(QMainWindow):
         self._img_h = 0
         self._crop_mode = False  # Whether we're in crop ROI selection mode
         self._crop_start: Optional[tuple[float, float]] = None
-        self._roi_hidden = False  # Whether to hide ROI visualization (but keep the record)
+        self._roi_hidden = (
+            False  # Whether to hide ROI visualization (but keep the record)
+        )
         self._crop_rect_item = None  # Visual feedback rectangle during crop selection
-        
+
         # Load ROIs from roi.json
         self.state.crop_rois = load_roi_json()
-        
+
         # UI
         self._build_ui()
         self._connect_signals()
         self._apply_shortcuts()
-        
+
         # Load videos from video_root if configured
         if self.config.video_root:
             for vp in _scan_videos(self.config.video_root):
                 self._add_video(str(vp))
             self._refresh_video_list()
-        
+
         # Load workspace
         self._load_workspace()
-        
+
         # Show maximized
         self.showMaximized()
 
@@ -232,23 +239,23 @@ class MainWindow(QMainWindow):
         """Simplified toolbar."""
         # ROI Size Configuration
         self.toolbar.addWidget(QLabel("ROI Size:"))
-        
+
         self.roi_width_spin = QSpinBox()
         self.roi_width_spin.setRange(16, 2048)
         self.roi_width_spin.setValue(64)
         self.roi_width_spin.setPrefix("W: ")
         self.roi_width_spin.setToolTip("ROI width in pixels")
         self.toolbar.addWidget(self.roi_width_spin)
-        
+
         self.roi_height_spin = QSpinBox()
         self.roi_height_spin.setRange(16, 2048)
         self.roi_height_spin.setValue(64)
         self.roi_height_spin.setPrefix("H: ")
         self.roi_height_spin.setToolTip("ROI height in pixels")
         self.toolbar.addWidget(self.roi_height_spin)
-        
+
         self.toolbar.addSeparator()
-        
+
         # ROI Controls
         crop_btn = QPushButton("Set Crop ROI")
         crop_btn.setCheckable(True)
@@ -256,14 +263,14 @@ class MainWindow(QMainWindow):
         crop_btn.clicked.connect(self._toggle_crop_mode)
         self.toolbar.addWidget(crop_btn)
         self._crop_btn = crop_btn
-        
+
         hide_roi_btn = QPushButton("Hide ROI")
         hide_roi_btn.setCheckable(True)
         hide_roi_btn.setToolTip("Toggle ROI visualization (keeps ROI record)")
         hide_roi_btn.clicked.connect(self._toggle_hide_roi)
         self.toolbar.addWidget(hide_roi_btn)
         self._hide_roi_btn = hide_roi_btn
-        
+
         clear_roi_btn = QPushButton("Clear ROI")
         clear_roi_btn.setToolTip("Remove ROI for current video")
         clear_roi_btn.clicked.connect(self._clear_roi)
@@ -302,7 +309,9 @@ class MainWindow(QMainWindow):
 
         self.canvas = AnnotationCanvas()
         self.view = AnnotationView(self.canvas)
-        self.view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.view.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
         layout.addWidget(self.view, stretch=1)
 
         return w
@@ -338,10 +347,12 @@ class MainWindow(QMainWindow):
         add_btn.clicked.connect(self._add_frame_to_stack)
         btn_row.addWidget(add_btn)
         layout.addLayout(btn_row)
-        
+
         # Toggle between all frames and label frames
         self.only_label_frames_cb = QCheckBox("Seek Only Label Frames")
-        self.only_label_frames_cb.setToolTip("Toggle between all frames and only label stack frames")
+        self.only_label_frames_cb.setToolTip(
+            "Toggle between all frames and only label stack frames"
+        )
         self.only_label_frames_cb.stateChanged.connect(self._on_label_frames_toggle)
         layout.addWidget(self.only_label_frames_cb)
 
@@ -349,7 +360,7 @@ class MainWindow(QMainWindow):
         auto_group = QGroupBox("Auto-add Frames")
         auto_layout = QVBoxLayout(auto_group)
         auto_layout.setContentsMargins(4, 4, 4, 4)
-        
+
         method_row = QHBoxLayout()
         method_row.addWidget(QLabel("Method:"))
         self.auto_method_combo = QComboBox()
@@ -357,7 +368,7 @@ class MainWindow(QMainWindow):
         self.auto_method_combo.currentIndexChanged.connect(self._on_auto_method_changed)
         method_row.addWidget(self.auto_method_combo)
         auto_layout.addLayout(method_row)
-        
+
         param_row = QHBoxLayout()
         self.auto_param_label = QLabel("Count:")
         param_row.addWidget(self.auto_param_label)
@@ -366,11 +377,11 @@ class MainWindow(QMainWindow):
         self.auto_param_spin.setValue(10)
         param_row.addWidget(self.auto_param_spin)
         auto_layout.addLayout(param_row)
-        
+
         auto_btn = QPushButton("Add Frames")
         auto_btn.clicked.connect(self._auto_add_frames)
         auto_layout.addWidget(auto_btn)
-        
+
         layout.addWidget(auto_group)
 
         self.stack_list = QListWidget()
@@ -389,7 +400,9 @@ class MainWindow(QMainWindow):
         self.btn_sam2.clicked.connect(self._toggle_sam2)
         layout.addWidget(self.btn_sam2)
 
-        hint = QLabel("Click: positive point\\nCtrl+click: negative point\\nShift+click: box mode")
+        hint = QLabel(
+            "Click: positive point\\nCtrl+click: negative point\\nShift+click: box mode"
+        )
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
@@ -401,17 +414,17 @@ class MainWindow(QMainWindow):
         # Visualization controls
         vis_group = QGroupBox("Visualization")
         vis_layout = QVBoxLayout()
-        
+
         self.sam2_show_points_cb = QCheckBox("Show Points")
         self.sam2_show_points_cb.setChecked(True)
         self.sam2_show_points_cb.toggled.connect(self._on_sam_show_points_toggled)
         vis_layout.addWidget(self.sam2_show_points_cb)
-        
+
         self.sam2_show_masks_cb = QCheckBox("Show Masks")
         self.sam2_show_masks_cb.setChecked(True)
         self.sam2_show_masks_cb.toggled.connect(self._on_sam_show_masks_toggled)
         vis_layout.addWidget(self.sam2_show_masks_cb)
-        
+
         alpha_layout = QHBoxLayout()
         alpha_layout.addWidget(QLabel("Mask Alpha:"))
         self.sam_alpha_slider = QSlider(Qt.Orientation.Horizontal)
@@ -422,7 +435,7 @@ class MainWindow(QMainWindow):
         self.sam_alpha_label = QLabel("40%")
         alpha_layout.addWidget(self.sam_alpha_label)
         vis_layout.addLayout(alpha_layout)
-        
+
         vis_group.setLayout(vis_layout)
         layout.addWidget(vis_group)
 
@@ -441,8 +454,15 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(QPushButton("Propagate [P]", clicked=self._sam2_propagate))
         layout.addWidget(QPushButton("Clear Prompts [C]", clicked=self._sam2_clear))
-        layout.addWidget(QPushButton("Clear Propagated", clicked=self._sam2_clear_propagated))
-        layout.addWidget(QPushButton("Add Propagated to Labeled", clicked=self._sam2_add_propagated_to_labeled))
+        layout.addWidget(
+            QPushButton("Clear Propagated", clicked=self._sam2_clear_propagated)
+        )
+        layout.addWidget(
+            QPushButton(
+                "Add Propagated to Labeled",
+                clicked=self._sam2_add_propagated_to_labeled,
+            )
+        )
 
         layout.addWidget(QLabel("Propagated frames:"))
         self.sam2_prop_list = QListWidget()
@@ -522,7 +542,9 @@ class MainWindow(QMainWindow):
         self.state.open_videos.append(vs)
 
     def _add_video_dialog(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Open Video", "", "Videos (*.mp4 *.avi *.mkv *.mov)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Video", "", "Videos (*.mp4 *.avi *.mkv *.mov)"
+        )
         if path:
             self._add_video(path)
             self._refresh_video_list()
@@ -545,13 +567,13 @@ class MainWindow(QMainWindow):
     def _open_video(self, idx: int) -> None:
         if idx == self.state.active_video_index:
             return
-        
+
         vs = self.state.open_videos[idx]
         self._vm = VideoManager(vs.video_path)
         self.state.active_video_index = idx
         self._img_w = self._vm.width
         self._img_h = self._vm.height
-        
+
         # Initialize SAM2 with new video if enabled
         if self.state.sam2_predictor is not None:
             try:
@@ -559,19 +581,19 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 self.statusBar().showMessage(f"Failed to init SAM2 video: {e}", 3000)
                 traceback.print_exc()
-        
+
         # Build subsampled indices (all frames for now)
         self.state.subsampled_indices = list(range(self._vm.total_frames))
         self.state.current_frame_pos = 0
-        
+
         # Update timeline
         self.frame_slider.setMaximum(len(self.state.subsampled_indices) - 1)
         self.frame_spinbox.setMaximum(len(self.state.subsampled_indices) - 1)
         self.total_label.setText(f"/ {len(self.state.subsampled_indices)}")
-        
+
         # Refresh stack list
         self._refresh_stack_list()
-        
+
         # Decode first frame
         self._decode_current_frame()
 
@@ -605,16 +627,19 @@ class MainWindow(QMainWindow):
 
     def _on_spinbox_changed(self) -> None:
         value = self.frame_spinbox.value()
-        
+
         # Validate the value is within bounds
         if value < 0 or value >= len(self.state.subsampled_indices):
             # Invalid value, revert to current position
             self.frame_spinbox.blockSignals(True)
             self.frame_spinbox.setValue(self.state.current_frame_pos)
             self.frame_spinbox.blockSignals(False)
-            self.statusBar().showMessage(f"Invalid frame position. Valid range: 0-{len(self.state.subsampled_indices) - 1}", 2000)
+            self.statusBar().showMessage(
+                f"Invalid frame position. Valid range: 0-{len(self.state.subsampled_indices) - 1}",
+                2000,
+            )
             return
-        
+
         # Valid value, navigate to it
         if self.state.current_frame_pos != value:
             self.state.current_frame_pos = value
@@ -624,24 +649,24 @@ class MainWindow(QMainWindow):
     def _decode_current_frame(self) -> None:
         if self._vm is None:
             return
-        
+
         fi = self._current_frame_index()
         if fi is None:
             return
-        
+
         frame = self._vm.get_frame(fi)
         if frame is None:
             return
-        
+
         # Apply crop ROI for visualization if configured (unless hidden)
         vs = self._active_video()
         if vs and vs.video_path in self.state.crop_rois and not self._roi_hidden:
             roi = self.state.crop_rois[vs.video_path]
-            frame = frame[roi.y:roi.y+roi.h, roi.x:roi.x+roi.w].copy()
-        
+            frame = frame[roi.y : roi.y + roi.h, roi.x : roi.x + roi.w].copy()
+
         self.canvas.set_image(frame)
         self._refresh_canvas()
-        
+
         # Update spinbox
         self.frame_spinbox.blockSignals(True)
         self.frame_spinbox.setValue(self.state.current_frame_pos)
@@ -655,23 +680,23 @@ class MainWindow(QMainWindow):
         vs = self._active_video()
         if vs is None:
             return
-        
+
         fi = self._current_frame_index()
         if fi is None:
             return
-        
+
         stack = self.state.label_stack.setdefault(vs.video_path, [])
         if fi not in stack:
             stack.append(fi)
             self._refresh_stack_list()
-            
+
             # If in "only label frames" mode, update subsampled indices
             if self.only_label_frames_cb.isChecked():
                 self.state.subsampled_indices = sorted(stack)
                 self.frame_slider.setMaximum(len(self.state.subsampled_indices) - 1)
                 self.frame_spinbox.setMaximum(len(self.state.subsampled_indices) - 1)
                 self.total_label.setText(f"/ {len(self.state.subsampled_indices)}")
-            
+
             self.statusBar().showMessage(f"Added frame {fi} to label stack", 2000)
 
     def _refresh_stack_list(self) -> None:
@@ -679,7 +704,7 @@ class MainWindow(QMainWindow):
         vs = self._active_video()
         if vs is None:
             return
-        
+
         stack = sorted(self.state.label_stack.get(vs.video_path, []))
         for fi in stack:
             self.stack_list.addItem(f"Frame {fi}")
@@ -687,7 +712,7 @@ class MainWindow(QMainWindow):
     def _on_stack_item_clicked(self, item: QListWidgetItem) -> None:
         text = item.text()
         fi = int(text.split()[-1])
-        
+
         # Find position in subsampled indices
         try:
             pos = self.state.subsampled_indices.index(fi)
@@ -703,7 +728,7 @@ class MainWindow(QMainWindow):
         vs = self._active_video()
         if vs is None or self._vm is None:
             return
-        
+
         if state == Qt.CheckState.Checked.value:
             # Show only label stack frames
             label_frames = sorted(self.state.label_stack.get(vs.video_path, []))
@@ -711,26 +736,30 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("No frames in label stack", 2000)
                 self.only_label_frames_cb.setChecked(False)
                 return
-            
+
             self.state.subsampled_indices = label_frames
         else:
             # Show all frames
             self.state.subsampled_indices = list(range(self._vm.total_frames))
-        
+
         # Reset position to start
         self.state.current_frame_pos = 0
-        
+
         # Update timeline
         self.frame_slider.setMaximum(len(self.state.subsampled_indices) - 1)
         self.frame_spinbox.setMaximum(len(self.state.subsampled_indices) - 1)
         self.total_label.setText(f"/ {len(self.state.subsampled_indices)}")
-        
+
         # Refresh display
         self._decode_current_frame()
-        
-        mode = "label frames only" if state == Qt.CheckState.Checked.value else "all frames"
+
+        mode = (
+            "label frames only"
+            if state == Qt.CheckState.Checked.value
+            else "all frames"
+        )
         self.statusBar().showMessage(f"Seeker mode: {mode}", 2000)
-    
+
     def _on_auto_method_changed(self) -> None:
         """Update label when method changes."""
         method = self.auto_method_combo.currentText()
@@ -747,47 +776,48 @@ class MainWindow(QMainWindow):
         if vs is None:
             self.statusBar().showMessage("No video selected", 2000)
             return
-        
+
         if self._vm is None:
             return
-        
+
         method = self.auto_method_combo.currentText()
         param = self.auto_param_spin.value()
-        
+
         # Get existing frames to avoid duplicates
         existing = set(self.state.label_stack.get(vs.video_path, []))
         total_frames = self._vm.total_frames
-        
+
         if method == "Random":
             # Random selection
             import random
+
             available = [i for i in range(total_frames) if i not in existing]
             if len(available) == 0:
                 self.statusBar().showMessage("All frames already in stack", 2000)
                 return
-            
+
             count = min(param, len(available))
             new_frames = random.sample(available, count)
-            
+
         else:  # Slice
             # Every Nth frame
             new_frames = [i for i in range(0, total_frames, param) if i not in existing]
             if len(new_frames) == 0:
                 self.statusBar().showMessage("All frames already in stack", 2000)
                 return
-        
+
         # Add frames
         stack = self.state.label_stack.setdefault(vs.video_path, [])
         stack.extend(new_frames)
         self._refresh_stack_list()
-        
+
         # If in "only label frames" mode, update subsampled indices
         if self.only_label_frames_cb.isChecked():
             self.state.subsampled_indices = sorted(stack)
             self.frame_slider.setMaximum(len(self.state.subsampled_indices) - 1)
             self.frame_spinbox.setMaximum(len(self.state.subsampled_indices) - 1)
             self.total_label.setText(f"/ {len(self.state.subsampled_indices)}")
-        
+
         self.statusBar().showMessage(
             f"Added {len(new_frames)} frames using {method} method", 3000
         )
@@ -801,7 +831,9 @@ class MainWindow(QMainWindow):
         if self._crop_mode:
             roi_w = self.roi_width_spin.value()
             roi_h = self.roi_height_spin.value()
-            self.statusBar().showMessage(f"Crop ROI mode: Click to place {roi_w}×{roi_h} region", 0)
+            self.statusBar().showMessage(
+                f"Crop ROI mode: Click to place {roi_w}×{roi_h} region", 0
+            )
         else:
             self.statusBar().showMessage("Crop ROI mode disabled", 2000)
             self._clear_crop_preview()
@@ -816,7 +848,7 @@ class MainWindow(QMainWindow):
         vs = self._active_video()
         if vs is None:
             return
-        
+
         if vs.video_path in self.state.crop_rois:
             del self.state.crop_rois[vs.video_path]
             save_roi_json(self.state.crop_rois)
@@ -829,16 +861,22 @@ class MainWindow(QMainWindow):
     # Mouse handlers
     # ======================================================================
 
-    def _on_mouse_press(self, x: float, y: float, button: Qt.MouseButton, modifiers: Qt.KeyboardModifiers) -> None:
+    def _on_mouse_press(
+        self,
+        x: float,
+        y: float,
+        button: Qt.MouseButton,
+        modifiers: Qt.KeyboardModifiers,
+    ) -> None:
         if self._crop_mode:
             # Place ROI with configured dimensions
             roi_w = self.roi_width_spin.value()
             roi_h = self.roi_height_spin.value()
-            
+
             # Center ROI at click position
             roi_x = int(x - roi_w / 2)
             roi_y = int(y - roi_h / 2)
-            
+
             # Clamp to frame boundaries
             if self._vm:
                 frame = self._vm.get_frame(self._current_frame_index())
@@ -846,22 +884,24 @@ class MainWindow(QMainWindow):
                     frame_h, frame_w = frame.shape[:2]
                     roi_x = max(0, min(roi_x, frame_w - roi_w))
                     roi_y = max(0, min(roi_y, frame_h - roi_h))
-            
+
             vs = self._active_video()
             if vs:
                 roi = CropROI(x=roi_x, y=roi_y, w=roi_w, h=roi_h)
                 self.state.crop_rois[vs.video_path] = roi
                 save_roi_json(self.state.crop_rois)
-                self.statusBar().showMessage(f"Crop ROI set: {roi_w}×{roi_h} at ({roi_x}, {roi_y})", 5000)
-                
+                self.statusBar().showMessage(
+                    f"Crop ROI set: {roi_w}×{roi_h} at ({roi_x}, {roi_y})", 5000
+                )
+
                 # Refresh display
                 self._decode_current_frame()
-            
+
             self._crop_btn.setChecked(False)
             self._crop_mode = False
             self._clear_crop_preview()
             return
-        
+
         # SAM2 point prompting
         if self.state.sam2_predictor is not None:
             vs = self._active_video()
@@ -870,7 +910,7 @@ class MainWindow(QMainWindow):
                 fs = self._get_sam2_frame_state()
                 if fs is None:
                     return
-                
+
                 # Check if clicking near existing point (remove it)
                 for pts_list in [fs.pos_points, fs.neg_points]:
                     for i, pt in enumerate(pts_list):
@@ -878,7 +918,7 @@ class MainWindow(QMainWindow):
                             pts_list.pop(i)
                             self._sam2_predict()
                             return
-                
+
                 # Add new point
                 is_negative = modifiers & Qt.KeyboardModifier.ControlModifier
                 if is_negative:
@@ -887,7 +927,7 @@ class MainWindow(QMainWindow):
                 else:
                     fs.pos_points.append((x, y))
                     self.statusBar().showMessage("Added positive point (green)", 2000)
-                
+
                 self._sam2_predict()
 
     def _on_mouse_release(self, x: float, y: float, button: Qt.MouseButton) -> None:
@@ -897,32 +937,31 @@ class MainWindow(QMainWindow):
         # Show crop preview if in crop mode
         if self._crop_mode:
             self._draw_crop_preview(x, y)
-    
+
     def _draw_crop_preview(self, x: float, y: float) -> None:
         """Draw ROI rectangle preview centered at cursor."""
         from PySide6.QtCore import QRectF
         from PySide6.QtGui import QPen, QColor
         from PySide6.QtCore import Qt
-        
+
         # Remove old preview
         self._clear_crop_preview()
-        
+
         roi_w = self.roi_width_spin.value()
         roi_h = self.roi_height_spin.value()
-        
+
         # Center ROI at cursor
         rect_x = x - roi_w / 2
         rect_y = y - roi_h / 2
-        
+
         # Draw dashed yellow rectangle
         pen = QPen(QColor("#FFFF00"), 2.0)
         pen.setStyle(Qt.PenStyle.DashLine)
         self._crop_rect_item = self.canvas.addRect(
-            QRectF(rect_x, rect_y, roi_w, roi_h),
-            pen
+            QRectF(rect_x, rect_y, roi_w, roi_h), pen
         )
         self._crop_rect_item.setZValue(10.0)  # Draw on top
-    
+
     def _clear_crop_preview(self) -> None:
         """Remove crop preview rectangle."""
         if self._crop_rect_item is not None:
@@ -938,10 +977,10 @@ class MainWindow(QMainWindow):
         fi = self._current_frame_index()
         if vs is None or fi is None:
             return
-        
+
         # Get SAM2 frame state
         sam2_fs = self._get_sam2_frame_state()
-        
+
         self.canvas.refresh_annotations(
             sam2_frame_state=sam2_fs,
             show_sam_points=self.state.show_sam_points,
@@ -958,11 +997,11 @@ class MainWindow(QMainWindow):
         fi = self._current_frame_index()
         if vs is None or fi is None:
             return None
-        
+
         frame_states = self.state.sam2_frame_states.setdefault(vs.video_path, {})
         if fi not in frame_states:
             frame_states[fi] = SAM2FrameState()
-        
+
         return frame_states[fi]
 
     def _toggle_sam2(self) -> None:
@@ -975,14 +1014,14 @@ class MainWindow(QMainWindow):
             # Enable SAM2
             try:
                 from ..sam2_model import SAM2Predictor
-                
+
                 pred = SAM2Predictor(model_size="small")
-                
+
                 # Initialize with current video if one is open
                 vs = self._active_video()
                 if vs is not None:
                     pred.init_video(Path(vs.video_path))
-                
+
                 self.state.sam2_predictor = pred
                 self.btn_sam2.setText("Disable SAM2")
                 self.statusBar().showMessage("SAM2 enabled", 2000)
@@ -996,23 +1035,23 @@ class MainWindow(QMainWindow):
     def _sam2_predict(self) -> None:
         if self.state.sam2_predictor is None:
             return
-        
+
         vs = self._active_video()
         fi = self._current_frame_index()
         if vs is None or fi is None or self._vm is None:
             return
-        
+
         fs = self._get_sam2_frame_state()
         if fs is None:
             return
-        
+
         # Run SAM2 prediction
         try:
             # Convert prompts to numpy arrays if needed
             box = np.array(fs.box) if fs.box is not None else None
             pos_points = np.array(fs.pos_points) if fs.pos_points else None
             neg_points = np.array(fs.neg_points) if fs.neg_points else None
-            
+
             mask = self.state.sam2_predictor.predict_frame(
                 fi,
                 box=box,
@@ -1047,34 +1086,36 @@ class MainWindow(QMainWindow):
         vs = self._active_video()
         if vs is None:
             return
-        
+
         frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
-        propagated_frames = [fi for fi, fs in frame_states.items() if fs.current_mask is not None]
-        
+        propagated_frames = [
+            fi for fi, fs in frame_states.items() if fs.current_mask is not None
+        ]
+
         if not propagated_frames:
             self.statusBar().showMessage("No propagated frames to add", 2000)
             return
-        
+
         # Add to label stack
         stack = self.state.label_stack.setdefault(vs.video_path, [])
         new_frames = [fi for fi in propagated_frames if fi not in stack]
         stack.extend(new_frames)
-        
+
         # Clear propagated frames
         for fi in propagated_frames:
             frame_states[fi].current_mask = None
-        
+
         # Refresh UI
         self._refresh_stack_list()
         self._refresh_sam2_prop_list()
-        
+
         # Update subsampled indices if in "only label frames" mode
         if self.only_label_frames_cb.isChecked():
             self.state.subsampled_indices = sorted(stack)
             self.frame_slider.setMaximum(len(self.state.subsampled_indices) - 1)
             self.frame_spinbox.setMaximum(len(self.state.subsampled_indices) - 1)
             self.total_label.setText(f"/ {len(self.state.subsampled_indices)}")
-        
+
         self.statusBar().showMessage(
             f"Added {len(new_frames)} propagated frames to label stack", 3000
         )
@@ -1083,53 +1124,59 @@ class MainWindow(QMainWindow):
         if self.state.sam2_predictor is None:
             QMessageBox.warning(self, "SAM2", "SAM2 not enabled")
             return
-        
+
         vs = self._active_video()
         fi = self._current_frame_index()
         if vs is None or fi is None or self._vm is None:
             return
-        
+
         fs = self._get_sam2_frame_state()
         if fs is None or not fs.pos_points:
             QMessageBox.warning(self, "SAM2", "Add at least one positive point first")
             return
-        
+
         max_frames = self.sam2_max_frames_spin.value()
         quality_thresh = self.sam2_quality_spin.value()
-        
+
         progress = QProgressDialog("Propagating SAM2...", "Cancel", 0, max_frames, self)
         progress.setWindowModality(Qt.WindowModality.ApplicationModal)
         progress.show()
         QApplication.processEvents()
-        
+
         try:
             # Propagate forward from current frame
             frame_states = self.state.sam2_frame_states.setdefault(vs.video_path, {})
-            
+
             for i in range(max_frames):
                 if progress.wasCanceled():
                     break
-                
+
                 next_fi = fi + i + 1
                 if next_fi >= self._vm.total_frames:
                     break
-                
+
                 progress.setValue(i)
                 progress.setLabelText(f"Propagating to frame {next_fi}...")
                 QApplication.processEvents()
-                
+
                 # Propagate using previous mask
-                prev_mask = frame_states[fi + i].current_mask if (fi + i) in frame_states else None
+                prev_mask = (
+                    frame_states[fi + i].current_mask
+                    if (fi + i) in frame_states
+                    else None
+                )
                 if prev_mask is None:
                     break
-                
+
                 # Convert prompts to numpy arrays
                 box = np.array(fs.box) if fs.box is not None else None
                 pos_points = np.array(fs.pos_points) if fs.pos_points else None
                 neg_points = np.array(fs.neg_points) if fs.neg_points else None
-                
-                mask = self.state.sam2_predictor.predict_frame(next_fi, box=box, pos_points=pos_points, neg_points=neg_points)
-                
+
+                mask = self.state.sam2_predictor.predict_frame(
+                    next_fi, box=box, pos_points=pos_points, neg_points=neg_points
+                )
+
                 # Store mask
                 if next_fi not in frame_states:
                     frame_states[next_fi] = SAM2FrameState()
@@ -1137,11 +1184,11 @@ class MainWindow(QMainWindow):
                 frame_states[next_fi].box = fs.box
                 frame_states[next_fi].pos_points = list(fs.pos_points)
                 frame_states[next_fi].neg_points = list(fs.neg_points)
-            
+
             progress.close()
             self._refresh_sam2_prop_list()
-            self.statusBar().showMessage(f"Propagated {i+1} frames", 5000)
-        
+            self.statusBar().showMessage(f"Propagated {i + 1} frames", 5000)
+
         except Exception as e:
             progress.close()
             QMessageBox.warning(self, "SAM2 Propagation Error", str(e))
@@ -1152,7 +1199,7 @@ class MainWindow(QMainWindow):
         vs = self._active_video()
         if vs is None:
             return
-        
+
         frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
         for fi in sorted(frame_states.keys()):
             if frame_states[fi].current_mask is not None:
@@ -1180,17 +1227,19 @@ class MainWindow(QMainWindow):
         vs = self._active_video()
         if vs is None or self._vm is None:
             return
-        
+
         stack = sorted(self.state.label_stack.get(vs.video_path, []))
         if not stack:
             QMessageBox.information(self, "Export", "No frames in label stack.")
             return
-        
-        progress = QProgressDialog(f"Exporting {len(stack)} frames...", "Cancel", 0, len(stack), self)
+
+        progress = QProgressDialog(
+            f"Exporting {len(stack)} frames...", "Cancel", 0, len(stack), self
+        )
         progress.setWindowModality(Qt.WindowModality.ApplicationModal)
         progress.show()
         QApplication.processEvents()
-        
+
         try:
             dataset_root = Path("labeled-data")
             jpeg_dir = dataset_root / "JPEGImages"
@@ -1198,80 +1247,83 @@ class MainWindow(QMainWindow):
             seg_obj_dir = dataset_root / "SegmentationObject"
             imageset_dir = dataset_root / "ImageSets" / "Segmentation"
             default_file = imageset_dir / "default.txt"
-            
+
             for d in [jpeg_dir, seg_class_dir, seg_obj_dir, imageset_dir]:
                 d.mkdir(parents=True, exist_ok=True)
-            
+
             existing_ids = set()
             if default_file.exists():
                 with open(default_file, "r") as f:
                     existing_ids = {line.strip() for line in f if line.strip()}
-            
+
             frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
             created_ids = []
-            
+
             for i, fi in enumerate(stack):
                 if progress.wasCanceled():
                     return
-                
+
                 progress.setValue(i)
                 progress.setLabelText(f"Exporting frame {fi}...")
                 QApplication.processEvents()
-                
+
                 frame_id = f"{fi:06d}"
                 if frame_id in existing_ids:
                     continue
-                
+
                 # Get full frame
                 frame = self._vm.get_frame(fi)
                 if frame is None:
                     continue
-                
+
                 # Save frame
                 jpeg_path = jpeg_dir / f"{frame_id}.jpg"
                 cv2.imwrite(str(jpeg_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                
+
                 # Create mask
                 h, w = frame.shape[:2]
                 mask = np.zeros((h, w), dtype=np.uint8)
-                
+
                 # Get SAM2 mask if available
                 if fi in frame_states and frame_states[fi].current_mask is not None:
                     sam_mask = frame_states[fi].current_mask
                     if sam_mask.shape == (h, w):
                         mask = (sam_mask > 0).astype(np.uint8)
-                
+
                 # Convert to RGB
                 TONGUE_COLOR = (250, 50, 83)
                 mask_rgb = np.zeros((h, w, 3), dtype=np.uint8)
                 mask_rgb[mask == 1] = TONGUE_COLOR
-                
+
                 # Save masks
                 seg_class_path = seg_class_dir / f"{frame_id}.png"
                 Image.fromarray(mask_rgb).save(seg_class_path)
-                
+
                 seg_obj_path = seg_obj_dir / f"{frame_id}.png"
                 shutil.copy(seg_class_path, seg_obj_path)
-                
+
                 created_ids.append(frame_id)
                 existing_ids.add(frame_id)
-            
+
             # Update default.txt
             if created_ids:
                 with open(default_file, "w") as f:
                     for frame_id in sorted(existing_ids):
                         f.write(f"{frame_id}\\n")
-            
+
             progress.close()
-            
-            self.statusBar().showMessage(f"Exported {len(created_ids)} frames to {dataset_root}/", 5000)
+
+            self.statusBar().showMessage(
+                f"Exported {len(created_ids)} frames to {dataset_root}/", 5000
+            )
             QMessageBox.information(
-                self, "Export Complete",
+                self,
+                "Export Complete",
                 f"Exported dataset to: {dataset_root}/\\n\\n"
                 f"- {len(created_ids)} new frames\\n"
-                f"- Total frames in dataset: {len(existing_ids)}"
+                f"- Total frames in dataset: {len(existing_ids)}",
             )
-        
+
         except Exception as e:
             progress.close()
             QMessageBox.warning(self, "Export Error", str(e))
@@ -1287,7 +1339,7 @@ class MainWindow(QMainWindow):
     def _save_workspace(self) -> None:
         try:
             workspace_path = self._get_workspace_path()
-            
+
             data = {
                 "version": "1.0",
                 "videos": [vs.video_path for vs in self.state.open_videos],
@@ -1295,7 +1347,7 @@ class MainWindow(QMainWindow):
                 "label_stack": self.state.label_stack,
                 "sam2_prompts": {},
             }
-            
+
             # Save only prompts (not masks)
             for video_path, frame_states in self.state.sam2_frame_states.items():
                 data["sam2_prompts"][video_path] = {}
@@ -1305,13 +1357,13 @@ class MainWindow(QMainWindow):
                         "pos_points": fs.pos_points,
                         "neg_points": fs.neg_points,
                     }
-            
+
             tmp_path = workspace_path.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
             os.replace(tmp_path, workspace_path)
-            
+
             print(f"Saved workspace to {workspace_path}")
-        
+
         except Exception as e:
             print(f"Failed to save workspace: {e}")
             traceback.print_exc()
@@ -1321,20 +1373,20 @@ class MainWindow(QMainWindow):
             workspace_path = self._get_workspace_path()
             if not workspace_path.exists():
                 return
-            
+
             data = json.loads(workspace_path.read_text(encoding="utf-8"))
-            
+
             # Load videos (avoid duplicates)
             existing_paths = {vs.video_path for vs in self.state.open_videos}
             for video_path in data.get("videos", []):
                 if Path(video_path).exists() and video_path not in existing_paths:
                     self._add_video(video_path)
-            
+
             self._refresh_video_list()
-            
+
             # Restore label stack
             self.state.label_stack = data.get("label_stack", {})
-            
+
             # Restore SAM2 prompts
             for video_path, prompts in data.get("sam2_prompts", {}).items():
                 frame_states = {}
@@ -1346,14 +1398,16 @@ class MainWindow(QMainWindow):
                     )
                     frame_states[int(frame_idx_str)] = fs
                 self.state.sam2_frame_states[video_path] = frame_states
-            
+
             # Restore active video
             active_idx = data.get("active_video_index")
             if active_idx is not None and 0 <= active_idx < len(self.state.open_videos):
                 self._open_video(active_idx)
-            
-            self.statusBar().showMessage(f"Loaded workspace: {len(self.state.open_videos)} videos", 3000)
-        
+
+            self.statusBar().showMessage(
+                f"Loaded workspace: {len(self.state.open_videos)} videos", 3000
+            )
+
         except Exception as e:
             print(f"Failed to load workspace: {e}")
             traceback.print_exc()

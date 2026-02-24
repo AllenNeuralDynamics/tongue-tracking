@@ -1,4 +1,5 @@
 """Simplified AnnotationCanvas - SAM2 only."""
+
 from __future__ import annotations
 
 import cv2
@@ -94,9 +95,7 @@ class AnnotationCanvas(QGraphicsScene):
             x, y = min(x0, x1), min(y0, y1)
             w, h = abs(x1 - x0), abs(y1 - y0)
             pen = _make_pen(QColor("#00FFFF"), 2.0, dashed=True)
-            item = self.addRect(
-                QRectF(x, y, w, h), pen, QBrush(Qt.BrushStyle.NoBrush)
-            )
+            item = self.addRect(QRectF(x, y, w, h), pen, QBrush(Qt.BrushStyle.NoBrush))
             self._add(item, _Z_PROMPTS)
 
         # Points
@@ -104,7 +103,10 @@ class AnnotationCanvas(QGraphicsScene):
             # Positive points (green, 30×30 dots)
             for px, py in fs.pos_points:
                 dot = self.addEllipse(
-                    px - 15, py - 15, 30, 30,
+                    px - 15,
+                    py - 15,
+                    30,
+                    30,
                     _make_pen(QColor("white"), 2),
                     QBrush(QColor("#00FF00")),
                 )
@@ -113,7 +115,10 @@ class AnnotationCanvas(QGraphicsScene):
             # Negative points (red, 30×30 dots)
             for nx, ny in fs.neg_points:
                 dot = self.addEllipse(
-                    nx - 15, ny - 15, 30, 30,
+                    nx - 15,
+                    ny - 15,
+                    30,
+                    30,
                     _make_pen(QColor("white"), 2),
                     QBrush(QColor("#FF0000")),
                 )
@@ -135,9 +140,7 @@ class AnnotationCanvas(QGraphicsScene):
             return
 
         m8 = np.ascontiguousarray(m, dtype=np.uint8)
-        contours, _ = cv2.findContours(
-            m8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
+        contours, _ = cv2.findContours(m8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         for contour in contours:
             if len(contour) < 3:
@@ -145,8 +148,6 @@ class AnnotationCanvas(QGraphicsScene):
             pts = [QPointF(float(p[0][0]), float(p[0][1])) for p in contour]
             poly = QPolygonF(pts)
             pen = QPen(Qt.PenStyle.NoPen)
-            fill_color = QColor(
-                color.red(), color.green(), color.blue(), color.alpha()
-            )
+            fill_color = QColor(color.red(), color.green(), color.blue(), color.alpha())
             item = self.addPolygon(poly, pen, QBrush(fill_color))
             self._add(item, _Z_MASK_OVERLAY)

@@ -41,6 +41,7 @@ _STD = (0.229, 0.224, 0.225)
 
 # ── Model loading ──────────────────────────────────────────────────────────────
 
+
 def load_model(checkpoint: Path, device: torch.device) -> tuple[nn.Module, dict]:
     ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
     cfg = ckpt.get("cfg", {})
@@ -48,19 +49,24 @@ def load_model(checkpoint: Path, device: torch.device) -> tuple[nn.Module, dict]
     model = build_model(model_name)
     model.load_state_dict(ckpt["model"])
     model.eval().to(device)
-    print(f"Loaded {model_name} checkpoint: {checkpoint}  (epoch {ckpt.get('epoch', '?')+1})")
+    print(
+        f"Loaded {model_name} checkpoint: {checkpoint}  (epoch {ckpt.get('epoch', '?') + 1})"
+    )
     return model, cfg
 
 
 def get_transform(img_h: int, img_w: int) -> A.Compose:
-    return A.Compose([
-        A.Resize(img_h, img_w),
-        A.Normalize(mean=_MEAN, std=_STD),
-        ToTensorV2(),
-    ])
+    return A.Compose(
+        [
+            A.Resize(img_h, img_w),
+            A.Normalize(mean=_MEAN, std=_STD),
+            ToTensorV2(),
+        ]
+    )
 
 
 # ── Prediction helpers ─────────────────────────────────────────────────────────
+
 
 @torch.no_grad()
 def predict(
@@ -94,12 +100,16 @@ def overlay(image_bgr: np.ndarray, mask: np.ndarray, alpha: float = 0.45) -> np.
     colour = np.array([50, 50, 220], dtype=np.float32)  # BGR: red
     fg = mask == 1
     out[fg] = (
-        (1 - alpha) * out[fg].astype(np.float32) + alpha * colour
-    ).clip(0, 255).astype(np.uint8)
+        ((1 - alpha) * out[fg].astype(np.float32) + alpha * colour)
+        .clip(0, 255)
+        .astype(np.uint8)
+    )
     return out
 
 
-def _embed_roi(full_frame: np.ndarray, roi_overlay: np.ndarray, roi: dict) -> np.ndarray:
+def _embed_roi(
+    full_frame: np.ndarray, roi_overlay: np.ndarray, roi: dict
+) -> np.ndarray:
     """Place the overlaid ROI crop back into the full frame for video output."""
     out = full_frame.copy()
     x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
@@ -111,6 +121,7 @@ def _embed_roi(full_frame: np.ndarray, roi_overlay: np.ndarray, roi: dict) -> np
 
 
 # ── Inference modes ────────────────────────────────────────────────────────────
+
 
 def infer_video(
     model: nn.Module,
@@ -181,26 +192,45 @@ def infer_frames(
         )
 
     print(f"Saved {len(image_paths)} masks + confidence maps → {output_dir}/")
-    print("Load with: data = np.load('file.npz'); mask = data['mask']; conf = data['confidence']")
+    print(
+        "Load with: data = np.load('file.npz'); mask = data['mask']; conf = data['confidence']"
+    )
 
 
 # ── Settings ───────────────────────────────────────────────────────────────────
+
 
 class InferSettings(BaseSettings):
     """Settings for tt-infer. Can be stored in ``tt-infer.toml``."""
 
     model_config = SettingsConfigDict(toml_file="tt-infer.toml")
 
-    checkpoint: str = Field("checkpoints/best.pth", description="Checkpoint file to load")
+    checkpoint: str = Field(
+        "checkpoints/best.pth", description="Checkpoint file to load"
+    )
     video: str | None = Field(None, description="Input video path for overlay output")
-    output_video: str = Field("predictions/overlay.mp4", description="Overlay video output path")
-    frames: bool = Field(False, description="Run on all frames in labeled-data/JPEGImages/")
-    dataset: str = Field("labeled-data", description="Dataset directory for --frames mode")
-    output_dir: str = Field("predictions/masks", description="Output directory for frame masks")
+    output_video: str = Field(
+        "predictions/overlay.mp4", description="Overlay video output path"
+    )
+    frames: bool = Field(
+        False, description="Run on all frames in labeled-data/JPEGImages/"
+    )
+    dataset: str = Field(
+        "labeled-data", description="Dataset directory for --frames mode"
+    )
+    output_dir: str = Field(
+        "predictions/masks", description="Output directory for frame masks"
+    )
     threshold: float = Field(0.5, description="Sigmoid threshold for binary mask")
-    img_h: int | None = Field(None, description="Override inference height (default: from checkpoint)")
-    img_w: int | None = Field(None, description="Override inference width (default: from checkpoint)")
-    roi: bool = Field(True, description="Use roi.json if it exists (--no-roi to run on full frame)")
+    img_h: int | None = Field(
+        None, description="Override inference height (default: from checkpoint)"
+    )
+    img_w: int | None = Field(
+        None, description="Override inference width (default: from checkpoint)"
+    )
+    roi: bool = Field(
+        True, description="Use roi.json if it exists (--no-roi to run on full frame)"
+    )
 
     @classmethod
     def settings_customise_sources(
@@ -224,25 +254,42 @@ class InferSettings(BaseSettings):
 
         active_roi = None if not self.roi else load_roi(ROI_DEFAULT_PATH)
         if active_roi is not None:
-            print(f"ROI active: x={active_roi['x']} y={active_roi['y']} {active_roi['w']}x{active_roi['h']} px")
+            print(
+                f"ROI active: x={active_roi['x']} y={active_roi['y']} {active_roi['w']}x{active_roi['h']} px"
+            )
 
         img_h = self.img_h or cfg.get("img_h", 384)
         img_w = self.img_w or cfg.get("img_w", 512)
         transform = get_transform(img_h, img_w)
 
         if self.video:
-            infer_video(model, Path(self.video), Path(self.output_video),
-                        transform, device, self.threshold, active_roi)
+            infer_video(
+                model,
+                Path(self.video),
+                Path(self.output_video),
+                transform,
+                device,
+                self.threshold,
+                active_roi,
+            )
 
         if self.frames:
-            infer_frames(model, Path(self.dataset), Path(self.output_dir),
-                         transform, device, self.threshold, active_roi)
+            infer_frames(
+                model,
+                Path(self.dataset),
+                Path(self.output_dir),
+                transform,
+                device,
+                self.threshold,
+                active_roi,
+            )
 
         if not self.video and not self.frames:
             print("Nothing to do. Use --video and/or --frames. Run with -h for help.")
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
+
 
 def main():
     CliApp.run(InferSettings)

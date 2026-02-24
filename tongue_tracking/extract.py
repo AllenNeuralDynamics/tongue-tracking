@@ -46,8 +46,10 @@ def extract_frames(
         raise RuntimeError(f"Cannot open video: {video_path}")
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    print(f"Video: {total_frames} frames  ({int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
-          f"{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} @ {cap.get(cv2.CAP_PROP_FPS):.0f}fps)")
+    print(
+        f"Video: {total_frames} frames  ({int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
+        f"{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} @ {cap.get(cv2.CAP_PROP_FPS):.0f}fps)"
+    )
     print(f"Extracting {len(frame_names)} frames → {output_dir}")
 
     mask_dir = dataset_dir / "SegmentationClass"
@@ -66,7 +68,9 @@ def extract_frames(
         frame_idx = int(frame_name.split("_")[1])
 
         if frame_idx >= total_frames:
-            print(f"  WARNING: {frame_name} (idx {frame_idx}) exceeds video length, skipping")
+            print(
+                f"  WARNING: {frame_name} (idx {frame_idx}) exceeds video length, skipping"
+            )
             continue
 
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)

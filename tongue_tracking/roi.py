@@ -38,8 +38,12 @@ from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QGraphicsScene, QGraphicsView,
-    QLabel, QVBoxLayout,
+    QApplication,
+    QDialog,
+    QGraphicsScene,
+    QGraphicsView,
+    QLabel,
+    QVBoxLayout,
 )
 
 # Tongue mask colour (SegmentationClass PNGs)
@@ -49,6 +53,7 @@ ROI_DEFAULT_PATH = Path("roi.json")
 
 
 # ── Shared helpers (used by dataset / train / infer too) ───────────────────────
+
 
 def load_roi(roi_path: Path = ROI_DEFAULT_PATH) -> Optional[dict]:
     """Return {'x', 'y', 'w', 'h'} or None if the file doesn't exist."""
@@ -64,6 +69,7 @@ def crop_to_roi(array: np.ndarray, roi: dict) -> np.ndarray:
 
 
 # ── PIL helpers ────────────────────────────────────────────────────────────────
+
 
 def _base_display(image_path: Path, mask_dir: Path, scale: float) -> Image.Image:
     """Load a frame, blend the tongue mask overlay, and resize for display.
@@ -87,7 +93,9 @@ def _base_display(image_path: Path, mask_dir: Path, scale: float) -> Image.Image
     )
 
 
-def _apply_confirmed_tint(base: Image.Image, roi: Optional[dict], scale: float) -> Image.Image:
+def _apply_confirmed_tint(
+    base: Image.Image, roi: Optional[dict], scale: float
+) -> Image.Image:
     """Composite a transparent red tint over the confirmed ROI region.
 
     Returns a PIL Image (caller converts to QPixmap inside a PySide6 context).
@@ -107,6 +115,7 @@ def _apply_confirmed_tint(base: Image.Image, roi: Optional[dict], scale: float) 
 
 
 # ── Interactive picker ─────────────────────────────────────────────────────────
+
 
 class ROIPickerDialog(QDialog):
     """PySide6 dialog for interactive ROI placement.
@@ -175,13 +184,9 @@ class ROIPickerDialog(QDialog):
         # Graphics items (created once, repositioned later)
         self._bg_item = self._scene.addPixmap(QPixmap())
         self._bg_item.setZValue(0)
-        self._rect_outer = self._scene.addRect(
-            0, 0, 1, 1, QPen(QColor("white"), 2)
-        )
+        self._rect_outer = self._scene.addRect(0, 0, 1, 1, QPen(QColor("white"), 2))
         self._rect_outer.setZValue(1)
-        self._rect_inner = self._scene.addRect(
-            0, 0, 1, 1, QPen(QColor("black"), 1)
-        )
+        self._rect_inner = self._scene.addRect(0, 0, 1, 1, QPen(QColor("black"), 1))
         self._rect_inner.setZValue(1)
 
         # Install event filter on the view to intercept mouse move
@@ -191,6 +196,7 @@ class ROIPickerDialog(QDialog):
 
     def _load_random(self) -> None:
         import random as _random
+
         self._current_path = _random.choice(self.image_paths)
         self._base = _base_display(self._current_path, self.mask_dir, self.scale)
         self.disp_w, self.disp_h = self._base.size  # PIL: (width, height)
@@ -203,8 +209,11 @@ class ROIPickerDialog(QDialog):
         tinted = _apply_confirmed_tint(self._base, self._confirmed_roi, self.scale)
         data = tinted.tobytes("raw", "RGB")
         qimg = QImage(
-            data, tinted.width, tinted.height,
-            tinted.width * 3, QImage.Format.Format_RGB888
+            data,
+            tinted.width,
+            tinted.height,
+            tinted.width * 3,
+            QImage.Format.Format_RGB888,
         )
         px = QPixmap.fromImage(qimg.copy())
         self._bg_item.setPixmap(px)
@@ -228,10 +237,15 @@ class ROIPickerDialog(QDialog):
 
     def eventFilter(self, obj, event) -> bool:
         from PySide6.QtCore import QEvent
+
         if obj is self._view and event.type() == QEvent.Type.MouseMove:
             scene_pos = self._view.mapToScene(event.position().toPoint())
-            bx = max(0, min(int(scene_pos.x()) - self.roi_dw // 2, self.disp_w - self.roi_dw))
-            by = max(0, min(int(scene_pos.y()) - self.roi_dh // 2, self.disp_h - self.roi_dh))
+            bx = max(
+                0, min(int(scene_pos.x()) - self.roi_dw // 2, self.disp_w - self.roi_dw)
+            )
+            by = max(
+                0, min(int(scene_pos.y()) - self.roi_dh // 2, self.disp_h - self.roi_dh)
+            )
             self._move_box(bx, by)
         return super().eventFilter(obj, event)
 
@@ -241,8 +255,10 @@ class ROIPickerDialog(QDialog):
             img_x = round(self.bx / self.scale)
             img_y = round(self.by / self.scale)
             self._confirmed_roi = {
-                "x": img_x, "y": img_y,
-                "w": self.roi_w, "h": self.roi_h,
+                "x": img_x,
+                "y": img_y,
+                "w": self.roi_w,
+                "h": self.roi_h,
             }
             self.result = self._confirmed_roi
             self._refresh_photo()
@@ -275,7 +291,9 @@ def select_roi(
     if not image_paths:
         raise FileNotFoundError(f"No JPEGImages found in {image_dir}")
 
-    picker = ROIPickerDialog(image_paths, mask_dir, roi_w, roi_h, display_scale, initial_roi)
+    picker = ROIPickerDialog(
+        image_paths, mask_dir, roi_w, roi_h, display_scale, initial_roi
+    )
     return picker.run()
 
 
@@ -290,7 +308,9 @@ class RoiSettings(BaseSettings):
     dataset: str = Field("labeled-data", description="Dataset directory")
     roi_width: int = Field(64, description="ROI width in pixels")
     roi_height: int = Field(64, description="ROI height in pixels")
-    roi_file: str = Field(str(ROI_DEFAULT_PATH), description="Path to write the ROI JSON")
+    roi_file: str = Field(
+        str(ROI_DEFAULT_PATH), description="Path to write the ROI JSON"
+    )
     scale: float = Field(1.5, description="Display scale factor")
 
     @classmethod
@@ -327,7 +347,9 @@ class RoiSettings(BaseSettings):
             roi_path.write_text(json.dumps(roi, indent=2))
             print(f"ROI saved → {roi_path}: {roi}")
             print(f"\nNext steps:")
-            print(f"  uv run tt-train   # img size auto-set to {roi_w}×{roi_h} from ROI")
+            print(
+                f"  uv run tt-train   # img size auto-set to {roi_w}×{roi_h} from ROI"
+            )
             print(f"  uv run tt-infer --video cropped.mp4")
         else:
             print("Cancelled — no ROI saved.")

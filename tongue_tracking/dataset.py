@@ -32,43 +32,49 @@ def build_transforms(train: bool, img_h: int = 384, img_w: int = 512) -> A.Compo
     if not train:
         return A.Compose([resize, normalise, to_tensor])
 
-    return A.Compose([
-        resize,
-        # ── Geometric ──────────────────────────────────────────────────────
-        A.HorizontalFlip(p=0.5),
-        A.Affine(
-            translate_percent={"x": (-0.08, 0.08), "y": (-0.08, 0.08)},
-            scale=(0.85, 1.15),
-            rotate=(-15, 15),
-            border_mode=0,  # cv2.BORDER_CONSTANT
-            p=0.7,
-        ),
-        A.ElasticTransform(alpha=40, sigma=5, p=0.3),
-        A.GridDistortion(num_steps=5, distort_limit=0.2, p=0.2),
-        # ── Colour / intensity ─────────────────────────────────────────────
-        A.RandomBrightnessContrast(brightness_limit=0.3, contrast_limit=0.3, p=0.7),
-        A.HueSaturationValue(
-            hue_shift_limit=8,
-            sat_shift_limit=25,
-            val_shift_limit=20,
-            p=0.5,
-        ),
-        A.GaussianBlur(blur_limit=(3, 7), p=0.3),
-        A.GaussNoise(std_range=(0.01, 0.06), p=0.4),
-        # ── Occlusion ──────────────────────────────────────────────────────
-        A.CoarseDropout(
-            num_holes_range=(1, 4),
-            # Scale hole size to crop: ~1/8 to ~1/4 of the shorter side
-            hole_height_range=(max(4, min(img_h, img_w) // 8),
-                               max(8, min(img_h, img_w) // 4)),
-            hole_width_range=(max(4, min(img_h, img_w) // 8),
-                              max(8, min(img_h, img_w) // 4)),
-            fill=0,
-            p=0.2,
-        ),
-        normalise,
-        to_tensor,
-    ])
+    return A.Compose(
+        [
+            resize,
+            # ── Geometric ──────────────────────────────────────────────────────
+            A.HorizontalFlip(p=0.5),
+            A.Affine(
+                translate_percent={"x": (-0.08, 0.08), "y": (-0.08, 0.08)},
+                scale=(0.85, 1.15),
+                rotate=(-15, 15),
+                border_mode=0,  # cv2.BORDER_CONSTANT
+                p=0.7,
+            ),
+            A.ElasticTransform(alpha=40, sigma=5, p=0.3),
+            A.GridDistortion(num_steps=5, distort_limit=0.2, p=0.2),
+            # ── Colour / intensity ─────────────────────────────────────────────
+            A.RandomBrightnessContrast(brightness_limit=0.3, contrast_limit=0.3, p=0.7),
+            A.HueSaturationValue(
+                hue_shift_limit=8,
+                sat_shift_limit=25,
+                val_shift_limit=20,
+                p=0.5,
+            ),
+            A.GaussianBlur(blur_limit=(3, 7), p=0.3),
+            A.GaussNoise(std_range=(0.01, 0.06), p=0.4),
+            # ── Occlusion ──────────────────────────────────────────────────────
+            A.CoarseDropout(
+                num_holes_range=(1, 4),
+                # Scale hole size to crop: ~1/8 to ~1/4 of the shorter side
+                hole_height_range=(
+                    max(4, min(img_h, img_w) // 8),
+                    max(8, min(img_h, img_w) // 4),
+                ),
+                hole_width_range=(
+                    max(4, min(img_h, img_w) // 8),
+                    max(8, min(img_h, img_w) // 4),
+                ),
+                fill=0,
+                p=0.2,
+            ),
+            normalise,
+            to_tensor,
+        ]
+    )
 
 
 def _find_pairs(dataset_dir: Path) -> list[tuple[Path, Path]]:
@@ -128,7 +134,9 @@ class TongueSegDataset(Dataset):
         self.image_paths, self.mask_paths = zip(*selected)
 
         # ROI: caller can pass it explicitly or we auto-load roi.json
-        self.roi: Optional[dict] = roi if roi is not None else load_roi(ROI_DEFAULT_PATH)
+        self.roi: Optional[dict] = (
+            roi if roi is not None else load_roi(ROI_DEFAULT_PATH)
+        )
 
         self.transforms = build_transforms(train, img_h, img_w)
 

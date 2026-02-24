@@ -41,7 +41,7 @@ API_GATEWAY_HOST = "api.allenneuraldynamics.org"
 MAX_CONCURRENT_DOWNLOADS = 4
 
 # Excluded from the base sync when lickometer_path is falsy (None or []).
-_DEFAULT_LICKOMETER_EXCLUDES: list[str] = ["behavior/HarpLickometer"]
+_DEFAULT_LICKOMETER_EXCLUDES: list[str] = ["behavior/Lickometer.harp"]
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +58,7 @@ class DownloadConfig(BaseModel):
         description="Camera names under behavior-videos/. Null downloads all cameras.",
     )
     lickometer_path: list[str] | None = Field(
-        default=["behavior/HarpLickometer"],
+        default=["behavior/Lickometer.harp"],
         description="Sub-paths to sync for lickometer data. Null or [] skips lickometer.",
     )
 
@@ -85,7 +85,7 @@ class DownloadSettings(BaseSettings):
         description="Camera names under behavior-videos/. Null downloads all cameras.",
     )
     lickometer_path: list[str] | None = Field(
-        default=["behavior/HarpLickometer"],
+        default=["behavior/Lickometer.harp"],
         description="Sub-paths to sync for lickometer data. Null or [] skips lickometer.",
     )
 
@@ -98,7 +98,9 @@ class DownloadSettings(BaseSettings):
         MAX_CONCURRENT_DOWNLOADS,
         description="Maximum number of concurrent aws s3 sync processes.",
     )
-    interactive: bool = Field(True, description="Prompt for confirmation before downloading.")
+    interactive: bool = Field(
+        True, description="Prompt for confirmation before downloading."
+    )
     verbose: bool = Field(False, description="Enable verbose logging.")
 
     @property
@@ -126,7 +128,6 @@ class DownloadSettings(BaseSettings):
 
     def cli_cmd(self) -> None:
         logging.basicConfig(level=logging.DEBUG if self.verbose else logging.INFO)
-
         if not self.sessions:
             raise SystemExit(
                 "No sessions specified. Add them to tt-download.toml "
@@ -201,7 +202,12 @@ def _run_s3_sync(src: str, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     cmd = ["aws", "s3", "sync", src, str(dest), "--no-progress", "--only-show-errors"]
     logger.info("Syncing %s -> %s", src, dest)
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Keep stderr visible to see any errors or warnings
+    result = subprocess.run(
+        cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+    )
+    if result.stderr:
+        logger.warning("AWS S3 sync stderr: %s", result.stderr)
 
 
 def _download_s3_asset(
@@ -232,20 +238,40 @@ def _download_s3_asset(
 
     # Always exclude lickometer paths from the base sync so they are handled
     # exclusively by the explicit lickometer step (or skipped entirely).
+    # When lickometer_path is specified, exclude the entire behavior/ folder
+    # to prevent downloading unwanted behavior data.
     # When lickometer_path is falsy we still exclude the hardcoded defaults.
-    lickometer_excludes = lickometer_path if lickometer_path else _DEFAULT_LICKOMETER_EXCLUDES
+    lickometer_excludes = (
+        lickometer_path if lickometer_path else _DEFAULT_LICKOMETER_EXCLUDES
+    )
 
     # 1. Base sync ─────────────────────────────────────────────────────────────
     cmd = [
-        "aws", "s3", "sync", s3_uri, str(dest_dir),
-        "--exclude", "behavior-videos/*",
-        "--no-progress", "--only-show-errors",
+        "aws",
+        "s3",
+        "sync",
+        s3_uri,
+        str(dest_dir),
+        "--exclude",
+        "behavior-videos/*",
+        "--no-progress",
+        "--only-show-errors",
     ]
-    for lp in lickometer_excludes:
-        cmd += ["--exclude", f"{lp}/*"]
+
+    # If lickometer paths are specified, exclude the entire behavior/ folder
+    # to prevent downloading other behavior data. The lickometer sync will
+    # handle downloading only the requested paths.
+    if lickometer_path:
+        cmd += ["--exclude", "behavior/*"]
+    else:
+        # When lickometer is skipped, still exclude the default lickometer paths
+        for lp in lickometer_excludes:
+            cmd += ["--exclude", f"{lp}/*"]
 
     logger.info("Base sync: %s -> %s", s3_uri, dest_dir)
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
 
     # 2. Camera (behavior-videos) sync ─────────────────────────────────────────
     if cameras is None:
@@ -260,7 +286,10 @@ def _download_s3_asset(
     # 3. Lickometer sync ───────────────────────────────────────────────────────
     if lickometer_path:  # falsy (None or []) → skip
         for lp in lickometer_path:
-            _run_s3_sync(f"{base_s3}/{lp}/", dest_dir / Path(lp))
+            lick_src = f"{base_s3}/{lp}/"
+            lick_dest = dest_dir / Path(lp)
+            logger.info("Lickometer sync: %s -> %s", lick_src, lick_dest)
+            _run_s3_sync(lick_src, lick_dest)
 
 
 # ---------------------------------------------------------------------------
@@ -287,14 +316,16 @@ def download_sessions(
     output_root = Path(output_dir)
     output_root.mkdir(parents=True, exist_ok=True)
 
-    client = MetadataDbClient(host=API_GATEWAY_HOST)
+    client = MetadataDbClient(host=API_GATEWAY_HOST, version="v2")
     records = client.retrieve_docdb_records(
         filter_query={"name": {"$in": config.sessions}},
         projection={"name": 1, "location": 1, "subject.subject_id": 1},
     )
 
     logger.info("Retrieved %d records from DocDB", len(records))
-    logger.debug("Records: %s", json.dumps(records, indent=4, sort_keys=True, default=str))
+    logger.debug(
+        "Records: %s", json.dumps(records, indent=4, sort_keys=True, default=str)
+    )
 
     uris: list[str] = []
     for record in records:
@@ -306,7 +337,9 @@ def download_sessions(
 
     console = Console()
     if interactive:
-        if not Confirm.ask(f"About to download {len(uris)} sessions. Proceed?", default=False):
+        if not Confirm.ask(
+            f"About to download {len(uris)} sessions. Proceed?", default=False
+        ):
             logger.info("Download cancelled by user.")
             return
 
@@ -323,7 +356,12 @@ def download_sessions(
         table = Table(show_header=True, header_style="bold")
         table.add_column("Asset")
         table.add_column("Status")
-        style_map = {"Not started": "dim", "Downloading": "cyan", "Done": "green", "Error": "red"}
+        style_map = {
+            "Not started": "dim",
+            "Downloading": "cyan",
+            "Done": "green",
+            "Error": "red",
+        }
         for uri in uris:
             status = statuses.get(uri, "Not started")
             style = style_map.get(status, "white")
@@ -335,11 +373,19 @@ def download_sessions(
         for uri in uris:
             statuses[uri] = "Downloading"
             future = executor.submit(
-                _download_s3_asset, uri, output_root, config.cameras, config.lickometer_path
+                _download_s3_asset,
+                uri,
+                output_root,
+                config.cameras,
+                config.lickometer_path,
             )
             futures[future] = uri
 
-        with Live(Group(progress, _render_status_table()), console=console, refresh_per_second=4) as live:
+        with Live(
+            Group(progress, _render_status_table()),
+            console=console,
+            refresh_per_second=4,
+        ) as live:
             for future in as_completed(futures):
                 uri = futures[future]
                 try:

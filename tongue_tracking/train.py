@@ -40,7 +40,10 @@ from .unet import build_model, count_parameters
 
 # ── Loss functions ─────────────────────────────────────────────────────────────
 
-def dice_loss(logits: torch.Tensor, targets: torch.Tensor, smooth: float = 1.0) -> torch.Tensor:
+
+def dice_loss(
+    logits: torch.Tensor, targets: torch.Tensor, smooth: float = 1.0
+) -> torch.Tensor:
     probs = torch.sigmoid(logits).view(-1)
     targets = targets.view(-1)
     inter = (probs * targets).sum()
@@ -53,7 +56,9 @@ def combined_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def iou_score(logits: torch.Tensor, targets: torch.Tensor, threshold: float = 0.5) -> float:
+def iou_score(
+    logits: torch.Tensor, targets: torch.Tensor, threshold: float = 0.5
+) -> float:
     pred = (torch.sigmoid(logits) > threshold).float()
     inter = (pred * targets).sum()
     union = pred.sum() + targets.sum() - inter
@@ -61,6 +66,7 @@ def iou_score(logits: torch.Tensor, targets: torch.Tensor, threshold: float = 0.
 
 
 # ── Train / eval loops ─────────────────────────────────────────────────────────
+
 
 def train_one_epoch(
     model: nn.Module,
@@ -106,19 +112,26 @@ def eval_one_epoch(
 
 # ── Checkpoint helpers ─────────────────────────────────────────────────────────
 
-def save_checkpoint(path: Path, model, optimizer, scheduler, scaler, epoch, best_val_loss, cfg):
-    torch.save({
-        "epoch": epoch,
-        "model": model.state_dict(),
-        "optimizer": optimizer.state_dict(),
-        "scheduler": scheduler.state_dict(),
-        "scaler": scaler.state_dict(),
-        "best_val_loss": best_val_loss,
-        "cfg": cfg,
-    }, path)
+
+def save_checkpoint(
+    path: Path, model, optimizer, scheduler, scaler, epoch, best_val_loss, cfg
+):
+    torch.save(
+        {
+            "epoch": epoch,
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
+            "best_val_loss": best_val_loss,
+            "cfg": cfg,
+        },
+        path,
+    )
 
 
 # ── Settings ───────────────────────────────────────────────────────────────────
+
 
 class TrainSettings(BaseSettings):
     """Settings for tt-train. Can be stored in ``tt-train.toml``."""
@@ -154,7 +167,9 @@ class TrainSettings(BaseSettings):
         description="Input width (divisible by 32; default: ROI width or 512)",
     )
     val_fraction: float = Field(0.2)
-    workers: int = Field(4, description="Parallel data-loading workers (0 = synchronous)")
+    workers: int = Field(
+        4, description="Parallel data-loading workers (0 = synchronous)"
+    )
     seed: int = Field(42, description="Seed for train/val split")
 
     @classmethod
@@ -181,7 +196,9 @@ class TrainSettings(BaseSettings):
         if roi is not None:
             img_h = self.img_h or roi["h"]
             img_w = self.img_w or roi["w"]
-            print(f"ROI active: x={roi['x']} y={roi['y']} {roi['w']}x{roi['h']} px  →  training on {img_w}x{img_h}")
+            print(
+                f"ROI active: x={roi['x']} y={roi['y']} {roi['w']}x{roi['h']} px  →  training on {img_w}x{img_h}"
+            )
         else:
             img_h = self.img_h or 384
             img_w = self.img_w or 512
@@ -207,14 +224,20 @@ class TrainSettings(BaseSettings):
         print(f"Train: {len(train_ds)} samples   Val: {len(val_ds)} samples")
 
         train_loader = DataLoader(
-            train_ds, batch_size=self.batch_size, shuffle=True,
-            num_workers=self.workers, pin_memory=(device.type == "cuda"),
+            train_ds,
+            batch_size=self.batch_size,
+            shuffle=True,
+            num_workers=self.workers,
+            pin_memory=(device.type == "cuda"),
             persistent_workers=self.workers > 0,
             prefetch_factor=4,
         )
         val_loader = DataLoader(
-            val_ds, batch_size=self.batch_size, shuffle=False,
-            num_workers=self.workers, pin_memory=(device.type == "cuda"),
+            val_ds,
+            batch_size=self.batch_size,
+            shuffle=False,
+            num_workers=self.workers,
+            pin_memory=(device.type == "cuda"),
             persistent_workers=self.workers > 0,
             prefetch_factor=4,
         )
@@ -238,8 +261,10 @@ class TrainSettings(BaseSettings):
 
             saved_model = ckpt.get("cfg", {}).get("model", "unet")
             if saved_model != arch:
-                print(f"WARNING: checkpoint was trained with --model {saved_model!r}, "
-                      f"switching to match (ignoring --model {arch!r})")
+                print(
+                    f"WARNING: checkpoint was trained with --model {saved_model!r}, "
+                    f"switching to match (ignoring --model {arch!r})"
+                )
                 arch = saved_model
                 cfg["model"] = arch
                 model = build_model(arch).to(device)
@@ -249,7 +274,7 @@ class TrainSettings(BaseSettings):
 
             if self.new_labels:
                 print(
-                    f"Loaded weights from epoch {ckpt['epoch']+1}. "
+                    f"Loaded weights from epoch {ckpt['epoch'] + 1}. "
                     f"Starting fresh schedule for {self.epochs} epochs "
                     f"(new-labels mode, lr={self.lr * 0.1:.2e})."
                 )
@@ -271,7 +296,9 @@ class TrainSettings(BaseSettings):
 
         for epoch in range(start_epoch, self.epochs):
             lr_now = optimizer.param_groups[0]["lr"]
-            train_loss = train_one_epoch(model, train_loader, optimizer, scaler, device, use_amp)
+            train_loss = train_one_epoch(
+                model, train_loader, optimizer, scaler, device, use_amp
+            )
             val_loss, val_iou = eval_one_epoch(model, val_loader, device, use_amp)
             scheduler.step()
 
@@ -280,24 +307,42 @@ class TrainSettings(BaseSettings):
                 best_val_loss = val_loss
                 save_checkpoint(
                     ckpt_dir / "best.pth",
-                    model, optimizer, scheduler, scaler, epoch, best_val_loss, cfg,
+                    model,
+                    optimizer,
+                    scheduler,
+                    scaler,
+                    epoch,
+                    best_val_loss,
+                    cfg,
                 )
 
             save_checkpoint(
                 ckpt_dir / "last.pth",
-                model, optimizer, scheduler, scaler, epoch, best_val_loss, cfg,
+                model,
+                optimizer,
+                scheduler,
+                scaler,
+                epoch,
+                best_val_loss,
+                cfg,
             )
 
             with open(log_path, "a") as f:
-                json.dump({
-                    "epoch": epoch, "train_loss": train_loss,
-                    "val_loss": val_loss, "val_iou": val_iou, "lr": lr_now,
-                }, f)
+                json.dump(
+                    {
+                        "epoch": epoch,
+                        "train_loss": train_loss,
+                        "val_loss": val_loss,
+                        "val_iou": val_iou,
+                        "lr": lr_now,
+                    },
+                    f,
+                )
                 f.write("\n")
 
             marker = " *" if improved else ""
             print(
-                f"Epoch {epoch+1:4d}/{self.epochs}  "
+                f"Epoch {epoch + 1:4d}/{self.epochs}  "
                 f"lr={lr_now:.2e}  train={train_loss:.4f}  "
                 f"val={val_loss:.4f}  iou={val_iou:.4f}{marker}"
             )
@@ -308,6 +353,7 @@ class TrainSettings(BaseSettings):
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
+
 
 def main():
     CliApp.run(TrainSettings)

@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 # ── Shared building block ──────────────────────────────────────────────────────
 
+
 class DoubleConv(nn.Module):
     def __init__(self, in_ch: int, out_ch: int) -> None:
         super().__init__()
@@ -24,6 +25,7 @@ class DoubleConv(nn.Module):
 
 
 # ── U-Net ─────────────────────────────────────────────────────────────────────
+
 
 class UNet(nn.Module):
     """Standard U-Net with configurable depth.
@@ -79,13 +81,16 @@ class UNet(nn.Module):
             x = up(x)
             # Handle odd spatial dims from non-power-of-2 inputs
             if x.shape != skip.shape:
-                x = F.interpolate(x, size=skip.shape[2:], mode="bilinear", align_corners=False)
+                x = F.interpolate(
+                    x, size=skip.shape[2:], mode="bilinear", align_corners=False
+                )
             x = dec(torch.cat([skip, x], dim=1))
 
         return self.head(x)
 
 
 # ── U-Net++ ───────────────────────────────────────────────────────────────────
+
 
 class UNetPP(nn.Module):
     """U-Net++ with nested dense skip connections.
@@ -143,7 +148,7 @@ class UNetPP(nn.Module):
 
         # ── Nested nodes: X[i][j] for i ∈ [0,D-1], j ∈ [1, D-i] ─────────────
         # Indexed by string key "i_j" inside ModuleDicts.
-        self.upconvs   = nn.ModuleDict()
+        self.upconvs = nn.ModuleDict()
         self.dense_convs = nn.ModuleDict()
 
         for i in range(D):
@@ -194,7 +199,9 @@ class UNetPP(nn.Module):
                 # Align spatial dims for non-power-of-2 inputs
                 ref = nodes[i][0]
                 if up.shape[2:] != ref.shape[2:]:
-                    up = F.interpolate(up, size=ref.shape[2:], mode="bilinear", align_corners=False)
+                    up = F.interpolate(
+                        up, size=ref.shape[2:], mode="bilinear", align_corners=False
+                    )
 
                 # Concatenate all j previous same-level nodes + upsampled
                 x_ij = self.dense_convs[key](torch.cat(nodes[i][:j] + [up], dim=1))
@@ -210,6 +217,7 @@ class UNetPP(nn.Module):
 
 
 # ── Factory ───────────────────────────────────────────────────────────────────
+
 
 def build_model(name: str) -> nn.Module:
     """Instantiate a segmentation model by name.

@@ -7,6 +7,7 @@ Config file search:
   2. ./tt-label.toml
   3. ~/.tt-label.toml
 """
+
 from __future__ import annotations
 
 import argparse
@@ -49,7 +50,9 @@ class LabelConfig:
     @classmethod
     def from_args(cls, argv: Optional[list[str]] = None) -> "LabelConfig":
         """Build config from CLI args + env vars + TOML file."""
-        p = argparse.ArgumentParser(description="tt-label annotation tool", add_help=False)
+        p = argparse.ArgumentParser(
+            description="tt-label annotation tool", add_help=False
+        )
         p.add_argument("--config-file", default=None)
         p.add_argument("--every-n-frames", type=int, default=None)
         p.add_argument("--video-root", default=None)
@@ -124,4 +127,5 @@ class LabelConfig:
         tmp = path.with_suffix(".tmp")
         tmp.write_bytes(tomli_w.dumps(data).encode())
         import os as _os
+
         _os.replace(tmp, path)
