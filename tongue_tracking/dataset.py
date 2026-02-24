@@ -22,9 +22,26 @@ _STD = (0.229, 0.224, 0.225)
 
 
 def load_roi(roi_path: Path = Path("roi.json")) -> dict | None:
-    """Load ROI from JSON file. Returns {'x', 'y', 'w', 'h'} or None."""
-    if roi_path.exists():
-        return json.loads(roi_path.read_text())
+    """Load ROI from JSON file. Returns {'x', 'y', 'w', 'h'} or None.
+    
+    Handles both legacy format (single ROI) and new format (per-video ROI).
+    For new format with multiple videos, uses the first ROI found.
+    """
+    if not roi_path.exists():
+        return None
+    
+    raw = json.loads(roi_path.read_text())
+    
+    # Legacy format: direct {x, y, w, h}
+    if "x" in raw and "y" in raw and "w" in raw and "h" in raw:
+        return raw
+    
+    # New format: {video_path: {x, y, w, h}, ...}
+    # Use the first ROI found
+    if raw:
+        first_video_path = next(iter(raw))
+        return raw[first_video_path]
+    
     return None
 
 

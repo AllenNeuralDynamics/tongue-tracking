@@ -403,6 +403,9 @@ uv run tt-infer --frames
 # Both at once:
 uv run tt-infer --video cropped.mp4 --frames
 
+# Save compressed binary masks for offline analysis:
+uv run tt-infer --video video.mp4 --save-masks masks.npz
+
 # Use a specific checkpoint or threshold:
 uv run tt-infer --checkpoint checkpoints/last.pth --threshold 0.4
 
@@ -416,8 +419,37 @@ uv run tt-infer --video cropped.mp4 --no-roi
 |-----------------------------|------------------------------------------------|
 | `predictions/overlay.mp4`   | Full frame with red tongue overlay (ROI region marked with a border if active) |
 | `predictions/masks/*.png`   | Binary mask PNGs at ROI size (0 = background, 255 = tongue) |
+| `*.npz` (if `--save-masks`) | Compressed binary masks for all frames — optimized for offline analysis |
 
 The image size used at inference is read from the checkpoint so it always matches training.
+
+### Working with compressed masks
+
+When using `--save-masks`, tt-infer saves all binary masks in a highly compressed format:
+
+```python
+# Load masks
+import numpy as np
+data = np.load('masks.npz')
+packed = data['packed_masks']
+shape = tuple(data['shape'])
+masks = np.unpackbits(packed).reshape(shape)  # (frames, h, w) uint8
+
+# Get mask for frame i
+frame_mask = masks[i]  # Binary mask (0 or 1)
+
+# Metadata
+roi = data['roi'].item() if data['roi'].size > 0 else None
+fps = float(data['fps'])
+```
+
+**Compression details:**
+- Uses `np.packbits` (8 pixels per byte) + zlib compression
+- Typical compression: 50-200× smaller than raw binary arrays
+- Completely lossless — perfect reconstruction
+- Fast random access to any frame
+
+**Example script:** See `examples/load_masks.py` for a complete working example.
 
 ---
 

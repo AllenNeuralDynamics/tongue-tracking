@@ -9,6 +9,22 @@ Modes
   uv run tt-infer --video cropped.mp4      # overlay video
   uv run tt-infer --frames                 # masks for labeled frames
   uv run tt-infer --video cropped.mp4 --frames  # both
+  uv run tt-infer --video video.mp4 --save-masks masks.npz  # save compressed masks
+
+Loading saved masks
+-------------------
+  import numpy as np
+  data = np.load('masks.npz')
+  packed = data['packed_masks']
+  shape = tuple(data['shape'])
+  masks = np.unpackbits(packed).reshape(shape)  # (frames, h, w) uint8
+  
+  # Get mask for frame i
+  frame_mask = masks[i]  # Binary mask (0 or 1)
+  
+  # Metadata
+  roi = data['roi'].item() if data['roi'].size > 0 else None
+  fps = float(data['fps'])
 """
 
 import json
@@ -43,9 +59,26 @@ _STD = (0.229, 0.224, 0.225)
 
 
 def load_roi(roi_path: Path = Path("roi.json")) -> dict | None:
-    """Load ROI from JSON file. Returns {'x', 'y', 'w', 'h'} or None."""
-    if roi_path.exists():
-        return json.loads(roi_path.read_text())
+    """Load ROI from JSON file. Returns {'x', 'y', 'w', 'h'} or None.
+    
+    Handles both legacy format (single ROI) and new format (per-video ROI).
+    For new format with multiple videos, uses the first ROI found.
+    """
+    if not roi_path.exists():
+        return None
+    
+    raw = json.loads(roi_path.read_text())
+    
+    # Legacy format: direct {x, y, w, h}
+    if "x" in raw and "y" in raw and "w" in raw and "h" in raw:
+        return raw
+    
+    # New format: {video_path: {x, y, w, h}, ...}
+    # Use the first ROI found
+    if raw:
+        first_video_path = next(iter(raw))
+        return raw[first_video_path]
+    
     return None
 
 
@@ -147,6 +180,7 @@ def infer_video(
     device: torch.device,
     threshold: float,
     roi: Optional[dict],
+    masks_output: Optional[Path] = None,
 ) -> None:
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -158,12 +192,19 @@ def infer_video(
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(output_path), fourcc, fps, (vid_w, vid_h))
 
+    # Collect masks if requested
+    masks_list = [] if masks_output else None
+
     for _ in tqdm(range(total), desc="Video inference"):
         ret, frame = cap.read()
         if not ret:
             break
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         crop_rgb, mask, _ = predict(model, rgb, transform, device, threshold, roi)
+
+        # Store mask for export (ROI-sized)
+        if masks_list is not None:
+            masks_list.append(mask)
 
         if roi is not None:
             crop_bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
@@ -175,6 +216,32 @@ def infer_video(
     cap.release()
     writer.release()
     print(f"Saved overlay video → {output_path}")
+
+    # Save compressed binary masks
+    if masks_output and masks_list:
+        masks_output.parent.mkdir(parents=True, exist_ok=True)
+        masks_array = np.array(masks_list, dtype=np.uint8)  # Shape: (frames, h, w)
+        
+        # Pack bits for 8x compression (8 pixels per byte)
+        packed = np.packbits(masks_array, axis=None)
+        
+        # Save with metadata to reconstruct
+        np.savez_compressed(
+            masks_output,
+            packed_masks=packed,
+            shape=masks_array.shape,
+            roi=roi if roi else {},
+            fps=fps,
+        )
+        
+        original_mb = masks_array.nbytes / (1024 * 1024)
+        compressed_mb = masks_output.stat().st_size / (1024 * 1024)
+        ratio = original_mb / compressed_mb if compressed_mb > 0 else 0
+        print(
+            f"Saved binary masks → {masks_output}  "
+            f"({masks_array.shape[0]} frames, {masks_array.shape[1]}×{masks_array.shape[2]}px)\n"
+            f"Compression: {original_mb:.1f} MB → {compressed_mb:.2f} MB ({ratio:.1f}x)"
+        )
 
 
 def infer_frames(
@@ -247,6 +314,10 @@ class InferSettings(BaseSettings):
     roi: bool = Field(
         True, description="Use roi.json if it exists (--no-roi to run on full frame)"
     )
+    save_masks: str | None = Field(
+        None,
+        description="Save binary masks to compressed .npz file (e.g., 'masks.npz')",
+    )
 
     @classmethod
     def settings_customise_sources(
@@ -287,6 +358,7 @@ class InferSettings(BaseSettings):
                 device,
                 self.threshold,
                 active_roi,
+                masks_output=Path(self.save_masks) if self.save_masks else None,
             )
 
         if self.frames:

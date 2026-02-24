@@ -958,7 +958,7 @@ class MainWindow(QMainWindow):
                     if fi not in label_stack:
                         label_stack.append(fi)
                         label_stack.sort()
-                        self._refresh_label_stack_list()
+                        self._refresh_stack_list()
                         self.statusBar().showMessage(f"Added frame {fi} to label stack", 2000)
 
                     self._sam2_predict()
@@ -1013,6 +1013,12 @@ class MainWindow(QMainWindow):
 
         # Get SAM2 frame state
         sam2_fs = self._get_sam2_frame_state()
+        
+        # Load mask from dataset if not in memory
+        if sam2_fs and sam2_fs.current_mask is None:
+            loaded_mask = self._load_mask_from_dataset(fi)
+            if loaded_mask is not None:
+                sam2_fs.current_mask = loaded_mask
 
         self.canvas.refresh_annotations(
             sam2_frame_state=sam2_fs,
@@ -1037,20 +1043,95 @@ class MainWindow(QMainWindow):
 
         return frame_states[fi]
 
-    def _get_workspace_mask_dir(self) -> Path:
-        """Get directory for storing SAM2 mask PNGs."""
-        workspace_path = self._get_workspace_path()
-        mask_dir = workspace_path.parent / "masks"
-        mask_dir.mkdir(parents=True, exist_ok=True)
-        return mask_dir
+    def _get_dataset_root(self) -> Path:
+        """Get root directory for dataset export."""
+        return Path("labeled-data")
 
-    def _get_mask_path(self, video_path: str, frame_idx: int) -> Path:
-        """Get path for a specific mask PNG file."""
-        mask_dir = self._get_workspace_mask_dir()
-        # Use hash of video path to create unique but stable filename
-        import hashlib
-        video_hash = hashlib.md5(video_path.encode()).hexdigest()[:8]
-        return mask_dir / f"{video_hash}_{frame_idx:06d}.png"
+    def _load_mask_from_dataset(self, frame_idx: int) -> Optional[np.ndarray]:
+        """Load mask for a frame from the exported dataset."""
+        dataset_root = self._get_dataset_root()
+        seg_class_dir = dataset_root / "SegmentationClass"
+        frame_id = f"{frame_idx:06d}"
+        mask_path = seg_class_dir / f"{frame_id}.png"
+        
+        if not mask_path.exists():
+            return None
+        
+        try:
+            # Load RGB mask and convert to binary
+            mask_rgb = np.array(Image.open(mask_path))
+            # Check if any non-black pixels exist
+            mask_binary = np.any(mask_rgb > 0, axis=-1).astype(np.float32)
+            return mask_binary
+        except Exception as e:
+            print(f"Failed to load mask from {mask_path}: {e}")
+            return None
+
+    def _export_single_frame(self, frame_idx: int, mask: np.ndarray) -> bool:
+        """Export a single frame and its mask to VOC format.
+        
+        Returns True if successful, False otherwise.
+        """
+        if self._vm is None:
+            return False
+        
+        vs = self._active_video()
+        if vs is None:
+            return False
+        
+        try:
+            dataset_root = self._get_dataset_root()
+            jpeg_dir = dataset_root / "JPEGImages"
+            seg_class_dir = dataset_root / "SegmentationClass"
+            seg_obj_dir = dataset_root / "SegmentationObject"
+            imageset_dir = dataset_root / "ImageSets" / "Segmentation"
+            default_file = imageset_dir / "default.txt"
+
+            for d in [jpeg_dir, seg_class_dir, seg_obj_dir, imageset_dir]:
+                d.mkdir(parents=True, exist_ok=True)
+
+            frame_id = f"{frame_idx:06d}"
+            
+            # Get and save frame
+            frame = self._vm.get_frame(frame_idx)
+            if frame is None:
+                return False
+            
+            jpeg_path = jpeg_dir / f"{frame_id}.jpg"
+            cv2.imwrite(str(jpeg_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+            # Convert mask to RGB
+            h, w = frame.shape[:2]
+            TONGUE_COLOR = (250, 50, 83)
+            mask_rgb = np.zeros((h, w, 3), dtype=np.uint8)
+            if mask is not None and mask.shape == (h, w):
+                mask_binary = (mask > 0).astype(np.uint8)
+                mask_rgb[mask_binary == 1] = TONGUE_COLOR
+
+            # Save masks
+            seg_class_path = seg_class_dir / f"{frame_id}.png"
+            Image.fromarray(mask_rgb).save(seg_class_path)
+
+            seg_obj_path = seg_obj_dir / f"{frame_id}.png"
+            shutil.copy(seg_class_path, seg_obj_path)
+
+            # Update default.txt
+            existing_ids = set()
+            if default_file.exists():
+                with open(default_file, "r", encoding="utf-8") as f:
+                    existing_ids = {line.strip() for line in f if line.strip()}
+            
+            existing_ids.add(frame_id)
+            with open(default_file, "w", encoding="utf-8") as f:
+                for fid in sorted(existing_ids):
+                    f.write(f"{fid}\n")
+            
+            return True
+            
+        except Exception as e:
+            print(f"Failed to export frame {frame_idx}: {e}")
+            traceback.print_exc()
+            return False
 
     def _toggle_sam2(self) -> None:
         if self.state.sam2_predictor is not None:
@@ -1107,6 +1188,11 @@ class MainWindow(QMainWindow):
                 neg_points=neg_points,
             )
             fs.current_mask = mask
+            
+            # Immediately export to dataset
+            if self._export_single_frame(fi, mask):
+                self.statusBar().showMessage(f"Saved mask for frame {fi}", 1000)
+            
             self._refresh_canvas()
         except Exception as e:
             self.statusBar().showMessage(f"SAM2 prediction failed: {e}", 5000)
@@ -1235,9 +1321,9 @@ class MainWindow(QMainWindow):
                 if next_fi not in frame_states:
                     frame_states[next_fi] = SAM2FrameState()
                 frame_states[next_fi].current_mask = mask
-                frame_states[next_fi].box = fs.box
-                frame_states[next_fi].pos_points = list(fs.pos_points)
-                frame_states[next_fi].neg_points = list(fs.neg_points)
+                
+                # Export to dataset immediately
+                self._export_single_frame(next_fi, mask)
 
             progress.close()
             self._refresh_sam2_prop_list()
@@ -1297,7 +1383,11 @@ class MainWindow(QMainWindow):
     # ======================================================================
 
     def _export_dataset(self) -> None:
-        """Export all label-stack frames to VOC format."""
+        """Export all label-stack frames to VOC format.
+        
+        Note: Frames are also auto-exported when SAM2 masks are created.
+        This function is useful for batch exports or re-exports.
+        """
         vs = self._active_video()
         if vs is None or self._vm is None:
             return
@@ -1315,23 +1405,8 @@ class MainWindow(QMainWindow):
         QApplication.processEvents()
 
         try:
-            dataset_root = Path("labeled-data")
-            jpeg_dir = dataset_root / "JPEGImages"
-            seg_class_dir = dataset_root / "SegmentationClass"
-            seg_obj_dir = dataset_root / "SegmentationObject"
-            imageset_dir = dataset_root / "ImageSets" / "Segmentation"
-            default_file = imageset_dir / "default.txt"
-
-            for d in [jpeg_dir, seg_class_dir, seg_obj_dir, imageset_dir]:
-                d.mkdir(parents=True, exist_ok=True)
-
-            existing_ids = set()
-            if default_file.exists():
-                with open(default_file, "r") as f:
-                    existing_ids = {line.strip() for line in f if line.strip()}
-
             frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
-            created_ids = []
+            exported_count = 0
 
             for i, fi in enumerate(stack):
                 if progress.wasCanceled():
@@ -1341,61 +1416,41 @@ class MainWindow(QMainWindow):
                 progress.setLabelText(f"Exporting frame {fi}...")
                 QApplication.processEvents()
 
-                frame_id = f"{fi:06d}"
-                if frame_id in existing_ids:
-                    continue
+                # Get or load mask
+                mask = None
+                if fi in frame_states:
+                    fs = frame_states[fi]
+                    if fs.current_mask is not None:
+                        mask = fs.current_mask
+                    else:
+                        # Try loading from dataset
+                        mask = self._load_mask_from_dataset(fi)
+                        if mask is not None:
+                            fs.current_mask = mask
 
-                # Get full frame
-                frame = self._vm.get_frame(fi)
-                if frame is None:
-                    continue
-
-                # Save frame
-                jpeg_path = jpeg_dir / f"{frame_id}.jpg"
-                cv2.imwrite(str(jpeg_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-
-                # Create mask
-                h, w = frame.shape[:2]
-                mask = np.zeros((h, w), dtype=np.uint8)
-
-                # Get SAM2 mask if available
-                if fi in frame_states and frame_states[fi].current_mask is not None:
-                    sam_mask = frame_states[fi].current_mask
-                    if sam_mask.shape == (h, w):
-                        mask = (sam_mask > 0).astype(np.uint8)
-
-                # Convert to RGB
-                TONGUE_COLOR = (250, 50, 83)
-                mask_rgb = np.zeros((h, w, 3), dtype=np.uint8)
-                mask_rgb[mask == 1] = TONGUE_COLOR
-
-                # Save masks
-                seg_class_path = seg_class_dir / f"{frame_id}.png"
-                Image.fromarray(mask_rgb).save(seg_class_path)
-
-                seg_obj_path = seg_obj_dir / f"{frame_id}.png"
-                shutil.copy(seg_class_path, seg_obj_path)
-
-                created_ids.append(frame_id)
-                existing_ids.add(frame_id)
-
-            # Update default.txt
-            if created_ids:
-                with open(default_file, "w") as f:
-                    for frame_id in sorted(existing_ids):
-                        f.write(f"{frame_id}\\n")
+                # Export using helper function
+                if self._export_single_frame(fi, mask):
+                    exported_count += 1
 
             progress.close()
 
+            # Count total frames in dataset
+            dataset_root = self._get_dataset_root()
+            default_file = dataset_root / "ImageSets" / "Segmentation" / "default.txt"
+            total_count = 0
+            if default_file.exists():
+                with open(default_file, "r", encoding="utf-8") as f:
+                    total_count = sum(1 for line in f if line.strip())
+
             self.statusBar().showMessage(
-                f"Exported {len(created_ids)} frames to {dataset_root}/", 5000
+                f"Exported {exported_count} frames to {dataset_root}/", 5000
             )
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"Exported dataset to: {dataset_root}/\\n\\n"
-                f"- {len(created_ids)} new frames\\n"
-                f"- Total frames in dataset: {len(existing_ids)}",
+                f"Exported dataset to: {dataset_root}/\n\n"
+                f"- Processed: {exported_count} frames\n"
+                f"- Total frames in dataset: {total_count}",
             )
 
         except Exception as e:
@@ -1413,34 +1468,24 @@ class MainWindow(QMainWindow):
     def _save_workspace(self) -> None:
         try:
             workspace_path = self._get_workspace_path()
-            mask_dir = self._get_workspace_mask_dir()
 
             data = {
-                "version": "1.1",  # Bump version to indicate mask support
+                "version": "1.2",  # Bump version - masks now in dataset
                 "videos": [vs.video_path for vs in self.state.open_videos],
                 "active_video_index": self.state.active_video_index,
                 "label_stack": self.state.label_stack,
                 "sam2_prompts": {},
             }
 
-            # Save prompts and masks
+            # Save only prompts (masks are in dataset)
             for video_path, frame_states in self.state.sam2_frame_states.items():
                 data["sam2_prompts"][video_path] = {}
                 for frame_idx, fs in frame_states.items():
-                    prompt_data = {
+                    data["sam2_prompts"][video_path][str(frame_idx)] = {
                         "box": fs.box,
                         "pos_points": fs.pos_points,
                         "neg_points": fs.neg_points,
                     }
-                    
-                    # Save mask as PNG if it exists
-                    if fs.current_mask is not None:
-                        mask_path = self._get_mask_path(video_path, frame_idx)
-                        mask_uint8 = (fs.current_mask > 0).astype(np.uint8) * 255
-                        cv2.imwrite(str(mask_path), mask_uint8)
-                        prompt_data["mask_file"] = mask_path.name
-                    
-                    data["sam2_prompts"][video_path][str(frame_idx)] = prompt_data
 
             tmp_path = workspace_path.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -1459,7 +1504,6 @@ class MainWindow(QMainWindow):
                 return
 
             data = json.loads(workspace_path.read_text(encoding="utf-8"))
-            mask_dir = self._get_workspace_mask_dir()
 
             # Load videos (avoid duplicates)
             existing_paths = {vs.video_path for vs in self.state.open_videos}
@@ -1472,27 +1516,17 @@ class MainWindow(QMainWindow):
             # Restore label stack
             self.state.label_stack = data.get("label_stack", {})
 
-            # Restore SAM2 prompts and masks
+            # Restore SAM2 prompts (masks will be loaded from dataset on demand)
             for video_path, prompts in data.get("sam2_prompts", {}).items():
                 frame_states = {}
                 for frame_idx_str, prompt_dict in prompts.items():
-                    frame_idx = int(frame_idx_str)
                     fs = SAM2FrameState(
                         box=prompt_dict.get("box"),
                         pos_points=prompt_dict.get("pos_points", []),
                         neg_points=prompt_dict.get("neg_points", []),
                     )
-                    
-                    # Load mask from PNG if available
-                    mask_file = prompt_dict.get("mask_file")
-                    if mask_file:
-                        mask_path = mask_dir / mask_file
-                        if mask_path.exists():
-                            mask_uint8 = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
-                            if mask_uint8 is not None:
-                                fs.current_mask = (mask_uint8 > 0).astype(np.float32)
-                    
-                    frame_states[frame_idx] = fs
+                    # Don't load masks - they'll be loaded from dataset on demand
+                    frame_states[int(frame_idx_str)] = fs
                 self.state.sam2_frame_states[video_path] = frame_states
 
             # Restore active video
