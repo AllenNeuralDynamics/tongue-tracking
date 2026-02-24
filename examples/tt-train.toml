@@ -1,0 +1,18 @@
+# tt-train.toml — place in your working directory
+# CLI flags override any value here.
+# Run: uv run tt-train
+
+model          = "unet"       # "unet" or "unetpp"
+dataset        = "labeled-data"
+epochs         = 300
+batch_size     = 4
+lr             = 1e-3
+val_fraction   = 0.2
+workers        = 4
+seed           = 42
+
+# checkpoint_dir = "checkpoints/unet"   # default: checkpoints/<model>
+# resume         = "checkpoints/unet/last.pth"
+# new_labels     = false
+# img_h          = 64    # default: inferred from roi.json, else 384
+# img_w          = 64    # default: inferred from roi.json, else 512

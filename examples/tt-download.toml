@@ -1,0 +1,30 @@
+# tt-download.toml — place in your working directory
+# CLI flags override any value here.
+# Run: uv run tt-download
+
+# ── What to download ──────────────────────────────────────────────────────────
+
+sessions = [
+    # subject 745305
+    "behavior_745305_2024-12-12_10-58-57",
+    "behavior_745305_2024-12-13_11-24-51",
+    "behavior_745305_2024-12-16_11-29-05",
+    # subject 754560
+    "behavior_754560_2024-11-23_10-41-27",
+    "behavior_754560_2024-11-25_09-36-29",
+]
+
+# cameras: which behavior-videos sub-folders to sync.
+# Comment out (or remove) to download ALL cameras.
+cameras = ["BehaviorVideos"]
+
+# lickometer_path: asset sub-paths to sync for lickometer data.
+# Set to [] (empty list) to skip lickometer entirely.
+lickometer_path = ["behavior/HarpLickometer"]
+
+# ── Where / how to download ───────────────────────────────────────────────────
+
+output_dir = "../data/vr_foraging"
+max_workers = 4
+interactive = true
+verbose = false

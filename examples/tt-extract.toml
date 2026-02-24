@@ -1,0 +1,7 @@
+# tt-extract.toml — place in your working directory
+# CLI flags override any value here.
+# Run: uv run tt-extract
+
+video   = "cropped.mp4"
+dataset = "labeled-data"
+split   = "default"
