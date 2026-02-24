@@ -45,13 +45,9 @@ from PySide6.QtWidgets import (
 )
 
 from .canvas import AnnotationCanvas
-from .config import LabelConfig
 from .io import load_roi_json, save_roi_json
 from .models import AppState, CropROI, SAM2FrameState, VideoSettings
 from .video import VideoManager
-
-
-_VIDEO_EXTS = {".mp4", ".avi", ".mkv", ".mov"}
 
 
 def _dist(x0: float, y0: float, x1: float, y1: float) -> float:
@@ -79,15 +75,6 @@ class FrameListItem(QWidget):
         delete_btn.setStyleSheet("QPushButton { font-size: 14px; padding: 0; }")
         delete_btn.clicked.connect(lambda: self.delete_clicked.emit(self.frame_index))
         layout.addWidget(delete_btn)
-
-
-def _scan_videos(root: Path) -> list[Path]:
-    """Find all video files directly inside *root*."""
-    results: list[Path] = []
-    for p in sorted(root.glob("*")):
-        if p.is_file() and p.suffix.lower() in _VIDEO_EXTS:
-            results.append(p)
-    return results
 
 
 class _Worker(QThread):
@@ -191,9 +178,6 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("tt-label (SAM2-only)")
 
-        # Configuration
-        self.config = LabelConfig.from_args()
-
         # State
         self.state = AppState()
         self._vm: Optional[VideoManager] = None
@@ -213,12 +197,6 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._connect_signals()
         self._apply_shortcuts()
-
-        # Load videos from video_root if configured
-        if self.config.video_root:
-            for vp in _scan_videos(self.config.video_root):
-                self._add_video(str(vp))
-            self._refresh_video_list()
 
         # Load workspace
         self._load_workspace()
@@ -975,6 +953,14 @@ class MainWindow(QMainWindow):
                         fs.pos_points.append((x, y))
                         self.statusBar().showMessage("Added positive point (green)", 2000)
 
+                    # Auto-add this frame to label stack
+                    label_stack = self.state.label_stack.setdefault(vs.video_path, [])
+                    if fi not in label_stack:
+                        label_stack.append(fi)
+                        label_stack.sort()
+                        self._refresh_label_stack_list()
+                        self.statusBar().showMessage(f"Added frame {fi} to label stack", 2000)
+
                     self._sam2_predict()
 
     def _on_mouse_release(self, x: float, y: float, button: Qt.MouseButton) -> None:
@@ -1050,6 +1036,21 @@ class MainWindow(QMainWindow):
             frame_states[fi] = SAM2FrameState()
 
         return frame_states[fi]
+
+    def _get_workspace_mask_dir(self) -> Path:
+        """Get directory for storing SAM2 mask PNGs."""
+        workspace_path = self._get_workspace_path()
+        mask_dir = workspace_path.parent / "masks"
+        mask_dir.mkdir(parents=True, exist_ok=True)
+        return mask_dir
+
+    def _get_mask_path(self, video_path: str, frame_idx: int) -> Path:
+        """Get path for a specific mask PNG file."""
+        mask_dir = self._get_workspace_mask_dir()
+        # Use hash of video path to create unique but stable filename
+        import hashlib
+        video_hash = hashlib.md5(video_path.encode()).hexdigest()[:8]
+        return mask_dir / f"{video_hash}_{frame_idx:06d}.png"
 
     def _toggle_sam2(self) -> None:
         if self.state.sam2_predictor is not None:
@@ -1215,16 +1216,22 @@ class MainWindow(QMainWindow):
                 if prev_mask is None:
                     break
 
-                # Convert prompts to numpy arrays
-                box = np.array(fs.box) if fs.box is not None else None
-                pos_points = np.array(fs.pos_points) if fs.pos_points else None
-                neg_points = np.array(fs.neg_points) if fs.neg_points else None
+                # For first prediction, use seed frame prompts
+                # For subsequent frames, propagate without prompts (mask-only)
+                if i == 0:
+                    box = np.array(fs.box) if fs.box is not None else None
+                    pos_points = np.array(fs.pos_points) if fs.pos_points else None
+                    neg_points = np.array(fs.neg_points) if fs.neg_points else None
+                else:
+                    box = None
+                    pos_points = None
+                    neg_points = None
 
                 mask = self.state.sam2_predictor.predict_frame(
                     next_fi, box=box, pos_points=pos_points, neg_points=neg_points
                 )
 
-                # Store mask
+                # Store mask only (no prompts for propagated frames)
                 if next_fi not in frame_states:
                     frame_states[next_fi] = SAM2FrameState()
                 frame_states[next_fi].current_mask = mask
@@ -1406,24 +1413,34 @@ class MainWindow(QMainWindow):
     def _save_workspace(self) -> None:
         try:
             workspace_path = self._get_workspace_path()
+            mask_dir = self._get_workspace_mask_dir()
 
             data = {
-                "version": "1.0",
+                "version": "1.1",  # Bump version to indicate mask support
                 "videos": [vs.video_path for vs in self.state.open_videos],
                 "active_video_index": self.state.active_video_index,
                 "label_stack": self.state.label_stack,
                 "sam2_prompts": {},
             }
 
-            # Save only prompts (not masks)
+            # Save prompts and masks
             for video_path, frame_states in self.state.sam2_frame_states.items():
                 data["sam2_prompts"][video_path] = {}
                 for frame_idx, fs in frame_states.items():
-                    data["sam2_prompts"][video_path][str(frame_idx)] = {
+                    prompt_data = {
                         "box": fs.box,
                         "pos_points": fs.pos_points,
                         "neg_points": fs.neg_points,
                     }
+                    
+                    # Save mask as PNG if it exists
+                    if fs.current_mask is not None:
+                        mask_path = self._get_mask_path(video_path, frame_idx)
+                        mask_uint8 = (fs.current_mask > 0).astype(np.uint8) * 255
+                        cv2.imwrite(str(mask_path), mask_uint8)
+                        prompt_data["mask_file"] = mask_path.name
+                    
+                    data["sam2_prompts"][video_path][str(frame_idx)] = prompt_data
 
             tmp_path = workspace_path.with_suffix(".tmp")
             tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -1442,6 +1459,7 @@ class MainWindow(QMainWindow):
                 return
 
             data = json.loads(workspace_path.read_text(encoding="utf-8"))
+            mask_dir = self._get_workspace_mask_dir()
 
             # Load videos (avoid duplicates)
             existing_paths = {vs.video_path for vs in self.state.open_videos}
@@ -1454,16 +1472,27 @@ class MainWindow(QMainWindow):
             # Restore label stack
             self.state.label_stack = data.get("label_stack", {})
 
-            # Restore SAM2 prompts
+            # Restore SAM2 prompts and masks
             for video_path, prompts in data.get("sam2_prompts", {}).items():
                 frame_states = {}
                 for frame_idx_str, prompt_dict in prompts.items():
+                    frame_idx = int(frame_idx_str)
                     fs = SAM2FrameState(
                         box=prompt_dict.get("box"),
                         pos_points=prompt_dict.get("pos_points", []),
                         neg_points=prompt_dict.get("neg_points", []),
                     )
-                    frame_states[int(frame_idx_str)] = fs
+                    
+                    # Load mask from PNG if available
+                    mask_file = prompt_dict.get("mask_file")
+                    if mask_file:
+                        mask_path = mask_dir / mask_file
+                        if mask_path.exists():
+                            mask_uint8 = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+                            if mask_uint8 is not None:
+                                fs.current_mask = (mask_uint8 > 0).astype(np.float32)
+                    
+                    frame_states[frame_idx] = fs
                 self.state.sam2_frame_states[video_path] = frame_states
 
             # Restore active video
