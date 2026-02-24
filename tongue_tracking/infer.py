@@ -11,6 +11,7 @@ Modes
   uv run tt-infer --video cropped.mp4 --frames  # both
 """
 
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -32,11 +33,26 @@ from pydantic_settings import (
 )
 from tqdm import tqdm
 
-from .roi import load_roi, crop_to_roi, ROI_DEFAULT_PATH
 from .unet import build_model
 
 _MEAN = (0.485, 0.456, 0.406)
 _STD = (0.229, 0.224, 0.225)
+
+
+# ── ROI utilities ──────────────────────────────────────────────────────────────
+
+
+def load_roi(roi_path: Path = Path("roi.json")) -> dict | None:
+    """Load ROI from JSON file. Returns {'x', 'y', 'w', 'h'} or None."""
+    if roi_path.exists():
+        return json.loads(roi_path.read_text())
+    return None
+
+
+def crop_to_roi(array: np.ndarray, roi: dict) -> np.ndarray:
+    """Crop a HxW or HxWxC numpy array to the ROI bounds."""
+    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
+    return array[y : y + h, x : x + w]
 
 
 # ── Model loading ──────────────────────────────────────────────────────────────
@@ -252,7 +268,7 @@ class InferSettings(BaseSettings):
 
         model, cfg = load_model(Path(self.checkpoint), device)
 
-        active_roi = None if not self.roi else load_roi(ROI_DEFAULT_PATH)
+        active_roi = None if not self.roi else load_roi()
         if active_roi is not None:
             print(
                 f"ROI active: x={active_roi['x']} y={active_roi['y']} {active_roi['w']}x{active_roi['h']} px"

@@ -28,7 +28,6 @@ dependencies = [
 tt-download = "tongue_tracking.download:main"
 tt-extract  = "tongue_tracking.extract:main"
 tt-label    = "tongue_tracking.label.app:main"
-tt-roi      = "tongue_tracking.roi:main"
 tt-train    = "tongue_tracking.train:main"
 tt-infer    = "tongue_tracking.infer:main"
 

@@ -1,5 +1,6 @@
 """Dataset and augmentation pipeline for tongue segmentation."""
 
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -9,14 +10,28 @@ from albumentations.pytorch import ToTensorV2
 from PIL import Image
 from torch.utils.data import Dataset
 
-from .roi import load_roi, crop_to_roi, ROI_DEFAULT_PATH
-
 # Tongue class color as defined in labelmap.txt
 TONGUE_RGB = np.array([250, 50, 83], dtype=np.uint8)
 
 # ImageNet stats for normalisation (reasonable starting point for fine-tuning)
 _MEAN = (0.485, 0.456, 0.406)
 _STD = (0.229, 0.224, 0.225)
+
+
+# ── ROI utilities ──────────────────────────────────────────────────────────────
+
+
+def load_roi(roi_path: Path = Path("roi.json")) -> dict | None:
+    """Load ROI from JSON file. Returns {'x', 'y', 'w', 'h'} or None."""
+    if roi_path.exists():
+        return json.loads(roi_path.read_text())
+    return None
+
+
+def crop_to_roi(array: np.ndarray, roi: dict) -> np.ndarray:
+    """Crop a HxW or HxWxC numpy array to the ROI bounds."""
+    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
+    return array[y : y + h, x : x + w]
 
 
 def build_transforms(train: bool, img_h: int = 384, img_w: int = 512) -> A.Compose:
@@ -134,9 +149,7 @@ class TongueSegDataset(Dataset):
         self.image_paths, self.mask_paths = zip(*selected)
 
         # ROI: caller can pass it explicitly or we auto-load roi.json
-        self.roi: Optional[dict] = (
-            roi if roi is not None else load_roi(ROI_DEFAULT_PATH)
-        )
+        self.roi: Optional[dict] = roi if roi is not None else load_roi()
 
         self.transforms = build_transforms(train, img_h, img_w)
 

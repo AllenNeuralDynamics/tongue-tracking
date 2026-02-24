@@ -34,8 +34,17 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from .dataset import TongueSegDataset
-from .roi import load_roi, ROI_DEFAULT_PATH
 from .unet import build_model, count_parameters
+
+
+# ── ROI utilities ──────────────────────────────────────────────────────────────
+
+
+def load_roi(roi_path: Path = Path("roi.json")) -> dict | None:
+    """Load ROI from JSON file. Returns {'x', 'y', 'w', 'h'} or None."""
+    if roi_path.exists():
+        return json.loads(roi_path.read_text())
+    return None
 
 
 # ── Loss functions ─────────────────────────────────────────────────────────────
@@ -192,7 +201,7 @@ class TrainSettings(BaseSettings):
         print(f"Device: {device}  AMP: {use_amp}")
 
         # ── ROI: resolve img size ──────────────────────────────────────────────
-        roi = load_roi(ROI_DEFAULT_PATH)
+        roi = load_roi()
         if roi is not None:
             img_h = self.img_h or roi["h"]
             img_w = self.img_w or roi["w"]

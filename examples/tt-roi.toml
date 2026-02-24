@@ -1,9 +1,0 @@
-# tt-roi.toml — place in your working directory
-# CLI flags override any value here.
-# Run: uv run tt-roi
-
-dataset    = "labeled-data"
-roi_width  = 64
-roi_height = 64
-roi_file   = "roi.json"
-scale      = 1.5

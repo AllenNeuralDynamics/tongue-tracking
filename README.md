@@ -12,6 +12,212 @@ This installs all dependencies including PyTorch with CUDA 12.6 support (require
 
 ---
 
+## Complete Workflow: Building a Labeled Dataset and Running Inference
+
+This section walks through the complete process from raw data to trained model and predictions.
+
+### Step 1: Download behavior sessions (Optional)
+
+If you're working with AIND data infrastructure, you can download behavior sessions that include lickometer data and video:
+
+```bash
+# Configure sessions in tt-download.toml
+uv run tt-download
+```
+
+The download tool will fetch:
+- Video data from `behavior-videos/` (filtered by camera names)
+- Lickometer data from `behavior/Lickometer.harp/`
+
+**Example configuration** (`tt-download.toml`):
+
+```toml
+sessions = ["818151_2026-02-09_21-09-07", "818152_2026-02-17_21-00-25"]
+cameras = ["SideCamera"]
+lickometer_path = ["behavior/Lickometer.harp"]
+output_dir = "C:\\Data\\lickometer_benchmark"
+max_workers = 4
+```
+
+### Step 2: Select Region of Interest (ROI)
+
+The tongue typically occupies a small part of the frame. Selecting a ROI significantly improves training efficiency and model performance.
+
+ROI selection is now integrated into the labeling tool (`tt-label`), which you'll use in the next step. The labeling tool allows you to define a crop region while viewing your video, and it automatically saves the ROI to `roi.json` for use by training and inference.
+
+### Step 3: Create initial labeled frames
+
+You have two options for creating the initial labeled dataset:
+
+#### Option A: SAM2-Assisted Labeling (Recommended)
+
+Use SAM2 to quickly segment and propagate masks across video frames:
+
+```bash
+uv run tt-label
+```
+
+**Workflow in the annotation tool:**
+
+1. **Open your video** (automatically loads from `video_root` configured in `tt-label.toml`)
+2. **Navigate to a clear frame** where the tongue is fully visible
+3. **Click "SAM2"** button in the toolbar to enable SAM2 mode
+4. **Add prompts** to segment the tongue:
+   - First drag creates a bounding box
+   - Click to add positive points (green) on the tongue
+   - Ctrl+Click to add negative points (red) on background
+   - SAM2 segments automatically after each prompt
+5. **Refine** the segmentation by adding/removing points
+6. **Click "Propagate Forward"** to track across frames:
+   - Set max frames (e.g., 100)
+   - Set quality threshold (e.g., 0.75) — tracking stops when quality drops
+7. **Review** the propagated masks in the SAM2 tab
+8. **Click "Export All to labeled-data/"** to save masks in VOC format
+
+**Tips:**
+- Start with a clear frame where the tongue is well-lit
+- Use box + 2-3 positive points for best results
+- Lower quality threshold (0.6-0.7) to propagate through challenging frames
+- Higher quality threshold (0.85+) for only high-confidence masks
+
+#### Option B: Manual Labeling
+
+If you prefer manual annotation:
+
+1. Use your preferred annotation tool to create RGB mask PNGs:
+   - Tongue: `#FA3253` (250, 50, 83)
+   - Background: `#000000` (0, 0, 0)
+2. Save masks to `labeled-data/SegmentationClass/`
+3. Save instance masks to `labeled-data/SegmentationObject/`
+4. Add frame names to `labeled-data/ImageSets/Segmentation/default.txt`
+
+### Step 4: Extract labeled frames from video
+
+Before training, extract the actual video frames that correspond to your labels:
+
+```bash
+uv run tt-extract
+```
+
+This reads `labeled-data/ImageSets/Segmentation/default.txt` and extracts the listed frames from your video into `labeled-data/JPEGImages/`. Already-extracted frames are skipped automatically.
+
+**Configuration** (`tt-extract.toml`):
+
+```toml
+video   = "cropped.mp4"      # or path to your video
+dataset = "labeled-data"
+split   = "default"
+```
+
+### Step 5: Train the model
+
+Train a U-Net on your labeled dataset:
+
+```bash
+uv run tt-train --epochs 300
+```
+
+The model will automatically:
+- Use the ROI size from `roi.json` as the network input size
+- Split data into 80% train / 20% validation (seeded for reproducibility)
+- Apply data augmentation to training images
+- Save checkpoints to `checkpoints/` directory
+
+**Key outputs:**
+- `checkpoints/best.pth` — Lowest validation loss
+- `checkpoints/last.pth` — Latest epoch (for resuming)
+- `checkpoints/train_log.jsonl` — Per-epoch metrics
+
+**Configuration** (`tt-train.toml`):
+
+```toml
+model        = "unet"        # or "unetpp" for deeper architecture
+dataset      = "labeled-data"
+epochs       = 300
+batch_size   = 4             # increase if VRAM allows
+lr           = 1e-3
+val_fraction = 0.2
+seed         = 42
+```
+
+**Monitor training:**
+Training progress is displayed in the terminal with loss and IoU metrics for both train and validation sets.
+
+### Step 6: Run inference
+
+Generate predictions on your video:
+
+```bash
+# Overlay video with segmentation masks
+uv run tt-infer --video cropped.mp4
+
+# Export per-frame binary masks
+uv run tt-infer --frames
+
+# Both at once
+uv run tt-infer --video cropped.mp4 --frames
+```
+
+**Outputs:**
+- `predictions/overlay.mp4` — Video with red tongue overlay (ROI border shown if active)
+- `predictions/masks/` — Binary mask PNGs (0 = background, 255 = tongue)
+
+**Configuration** (`tt-infer.toml`):
+
+```toml
+checkpoint   = "checkpoints/best.pth"
+dataset      = "labeled-data"
+output_video = "predictions/overlay.mp4"
+output_dir   = "predictions/masks"
+threshold    = 0.5           # binarization threshold
+roi          = true          # use ROI from roi.json
+```
+
+**Advanced options:**
+
+```bash
+# Use a specific checkpoint
+uv run tt-infer --checkpoint checkpoints/last.pth --video cropped.mp4
+
+# Adjust binarization threshold
+uv run tt-infer --video cropped.mp4 --threshold 0.4
+
+# Ignore ROI and run on full frame
+uv run tt-infer --video cropped.mp4 --no-roi
+```
+
+### Step 7: Iterative refinement (Optional)
+
+If predictions aren't satisfactory:
+
+1. **Add more labels** using SAM2:
+   ```bash
+   uv run tt-label
+   # Label additional challenging frames, export to labeled-data/
+   ```
+
+2. **Extract new frames:**
+   ```bash
+   uv run tt-extract  # Skips already-extracted frames
+   ```
+
+3. **Fine-tune the model:**
+   ```bash
+   uv run tt-train --resume checkpoints/best.pth --new-labels --epochs 200
+   ```
+   
+   The `--new-labels` flag:
+   - Rescans the dataset to include new annotations
+   - Reduces learning rate by 10× to avoid catastrophic forgetting
+   - Preserves the train/val split seed
+
+4. **Re-run inference** to check improvements:
+   ```bash
+   uv run tt-infer --video cropped.mp4 --frames
+   ```
+
+---
+
 ## Dataset
 
 The labeled dataset lives in `labeled-data/` and follows the [VOC Segmentation 1.1](http://host.robots.ox.ac.uk/pascal/VOC/) layout:
@@ -45,31 +251,17 @@ uv run tt-extract --video path/to/video.mp4 --dataset path/to/dataset
 
 ---
 
-## ROI selection (recommended before training)
+## ROI Selection (Integrated in Labeling Tool)
 
-When the tongue occupies only a small part of the frame, training and inference on the full 720×540 image wastes compute and makes learning harder. `tt-roi` lets you draw a fixed-size crop window over a random labeled frame and saves it to `roi.json`. Every subsequent step — training and inference — picks that file up automatically.
-
-```bash
-uv run tt-roi                  # opens a window, default 64×64 crop
-uv run tt-roi --size 128 96    # custom width × height
-```
-
-**Controls in the selection window:**
-
-| Key / action | Effect |
-|---|---|
-| Mouse move | Positions the candidate crop box (white outline) |
-| `Enter` / `Space` | Saves the current position to `roi.json` and updates the red tint — window stays open so you can keep refining |
-| `R` | Loads a different random labeled image (confirmed ROI tint persists) |
-| `Q` / `Esc` | Closes the window — the last confirmed ROI remains saved |
-
-The existing mask is shown as a coloured overlay so you can center the box precisely on the tongue.
+ROI selection is integrated into the labeling tool (`tt-label`). When the tongue occupies only a small part of the frame, training and inference on the full 720×540 image wastes compute and makes learning harder. The labeling tool includes ROI selection functionality that lets you define a fixed-size crop window while viewing and annotating your video.
 
 Once `roi.json` exists:
 
 - `tt-train` reads the ROI dimensions and uses them as the network input size (no manual `--img-h/--img-w` needed).
 - `tt-infer` crops every frame to the ROI before running the model, and — for video output — composites the prediction back into the full frame with a border marking the region.
 - Delete `roi.json` to revert to full-frame mode.
+
+See the "SAM2-Assisted Labeling" section below for how to use the ROI selection within the labeling tool.
 
 ---
 
@@ -234,8 +426,8 @@ The image size used at inference is read from the checkpoint so it always matche
 ```
 tongue_tracking/
 ├── __init__.py
+├── download.py     # tt-download: fetch sessions from AIND data infrastructure
 ├── extract.py      # tt-extract: dump labeled frames from video to disk
-├── roi.py          # tt-roi: interactive ROI picker; load_roi/crop_to_roi utilities
 ├── unet.py         # U-Net architecture (~31 M parameters)
 ├── dataset.py      # TongueSegDataset + albumentations pipeline
 ├── train.py        # tt-train: training loop with resume support
@@ -250,7 +442,7 @@ tongue_tracking/
     ├── models.py
     └── video.py
 
-roi.json            # saved ROI (created by tt-roi, auto-read by train + infer)
+roi.json            # saved ROI (created by tt-label, auto-read by train + infer)
 labeled-data/       # VOC 1.1 dataset (see above)
 checkpoints/        # saved model weights + training log
   ├── unet/         # U-Net checkpoints
@@ -266,10 +458,7 @@ predictions/        # inference outputs
 **Quick start with SAM2:**
 
 ```bash
-# 1. Pick a ROI centered on the tongue
-uv run tt-roi --size 64 64
-
-# 2. Label frames interactively with SAM2
+# 1. Label frames interactively with SAM2 (includes ROI selection)
 uv run tt-label
 # - Click SAM2 button, provide prompts, propagate across frames
 # - Export to labeled-data/
@@ -291,8 +480,8 @@ uv run tt-train --resume checkpoints/best.pth --new-labels --epochs 200
 # 1. Extract frames (once)
 uv run tt-extract
 
-# 2. Pick a ROI centered on the tongue
-uv run tt-roi --size 64 64
+# 2. Define ROI and create labels (use tt-label for ROI selection)
+uv run tt-label
 
 # 3. Train
 uv run tt-train --epochs 300
