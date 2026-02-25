@@ -404,7 +404,7 @@ uv run tt-infer --frames
 uv run tt-infer --video cropped.mp4 --frames
 
 # Save compressed binary masks for offline analysis:
-uv run tt-infer --video video.mp4 --save-masks masks.npz
+uv run tt-infer --video video.mp4 --save_masks masks.npz
 
 # Use a specific checkpoint or threshold:
 uv run tt-infer --checkpoint checkpoints/last.pth --threshold 0.4
@@ -419,13 +419,13 @@ uv run tt-infer --video cropped.mp4 --no-roi
 |-----------------------------|------------------------------------------------|
 | `predictions/overlay.mp4`   | Full frame with red tongue overlay (ROI region marked with a border if active) |
 | `predictions/masks/*.png`   | Binary mask PNGs at ROI size (0 = background, 255 = tongue) |
-| `*.npz` (if `--save-masks`) | Compressed binary masks for all frames — optimized for offline analysis |
+| `*.npz` (if `--save_masks`) | Compressed binary masks for all frames — optimized for offline analysis |
 
 The image size used at inference is read from the checkpoint so it always matches training.
 
 ### Working with compressed masks
 
-When using `--save-masks`, tt-infer saves all binary masks in a highly compressed format:
+When using `--save_masks`, tt-infer saves all binary masks in a highly compressed format:
 
 ```python
 # Load masks

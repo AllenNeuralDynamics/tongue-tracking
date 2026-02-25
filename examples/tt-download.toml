@@ -6,25 +6,21 @@
 
 sessions = [
     # subject 745305
-    "behavior_745305_2024-12-12_10-58-57",
-    "behavior_745305_2024-12-13_11-24-51",
-    "behavior_745305_2024-12-16_11-29-05",
-    # subject 754560
-    "behavior_754560_2024-11-23_10-41-27",
-    "behavior_754560_2024-11-25_09-36-29",
+    "818151_2026-02-09_21-09-07",
+    "818152_2026-02-17_21-00-25",
 ]
 
 # cameras: which behavior-videos sub-folders to sync.
 # Comment out (or remove) to download ALL cameras.
-cameras = ["BehaviorVideos"]
+cameras = ["SideCamera"]
 
 # lickometer_path: asset sub-paths to sync for lickometer data.
 # Set to [] (empty list) to skip lickometer entirely.
-lickometer_path = ["behavior/HarpLickometer"]
+lickometer_path = ["behavior/Lickometer.harp"]
 
 # ── Where / how to download ───────────────────────────────────────────────────
 
-output_dir = "../data/vr_foraging"
+output_dir = "C:\\Data\\lickometer_benchmark"
 max_workers = 4
 interactive = true
-verbose = false
+verbose = true
