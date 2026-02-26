@@ -24,3 +24,6 @@ checkpoints/
 
 # Inference outputs
 predictions/
+
+# Scratch
+scratch/
