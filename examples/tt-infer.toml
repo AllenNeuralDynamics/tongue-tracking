@@ -1,15 +1,12 @@
 # tt-infer.toml — place in your working directory
 # CLI flags override any value here.
-# Run: uv run tt-infer --video cropped.mp4
+# Run: uv run tt-infer video.mp4
 
-checkpoint   = "checkpoints/unet/best.pth"
-dataset      = "labeled-data"
-output_video = "predictions/overlay.mp4"
-output_dir   = "predictions/masks"
-threshold    = 0.5
-roi          = true    # set to false to run on the full frame (same as --no-roi)
+checkpoint = "checkpoints/unet/best.pth"
+threshold  = 0.5
+roi        = true    # set to false to run on the full frame (same as --no-roi)
 
-video  = "inferred.mp4"   # or pass --video on the CLI
-# frames = false            # set to true to also export per-frame masks
-# img_h  = 64              # override inference size (default: from checkpoint)
-# img_w  = 64
+# overlay    = "predictions/overlay.mp4"  # uncomment to always save an overlay video
+# save_masks = "masks.npz"                # uncomment to always save compressed masks
+# img_h = 64                              # override inference size (default: from checkpoint)
+# img_w = 64

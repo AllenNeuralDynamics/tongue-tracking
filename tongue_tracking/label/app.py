@@ -1661,7 +1661,16 @@ class MainWindow(QMainWindow):
                 tmp.write_text(json.dumps(ann_data, indent=2), encoding="utf-8")
                 os.replace(tmp, ann_path)
 
+            # Export roi.json
+            if self.state.crop_rois:
+                roi_path = dataset_root / "roi.json"
+                roi_data = {vp: roi.model_dump() for vp, roi in self.state.crop_rois.items()}
+                tmp = roi_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(roi_data, indent=2), encoding="utf-8")
+                os.replace(tmp, roi_path)
+
             ann_count = sum(len(v) for v in self.state.annotations.values())
+            roi_count = len(self.state.crop_rois)
 
             self.statusBar().showMessage(
                 f"Exported {exported_count} frames to {dataset_root}/", 5000
@@ -1672,7 +1681,8 @@ class MainWindow(QMainWindow):
                 f"Exported dataset to: {dataset_root}/\n\n"
                 f"- Processed: {exported_count} frames\n"
                 f"- Total frames in dataset: {total_count}\n"
-                f"- Annotations exported: {ann_count}",
+                f"- Annotations exported: {ann_count}\n"
+                f"- ROIs exported: {roi_count}",
             )
 
         except Exception as e:

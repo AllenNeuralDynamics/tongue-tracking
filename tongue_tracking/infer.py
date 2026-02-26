@@ -4,12 +4,12 @@ Run inference with a trained U-Net.
 All settings can be stored in ``tt-infer.toml`` in the working directory.
 CLI arguments always take priority over the TOML file.
 
-Modes
+Usage
 -----
-  uv run tt-infer --video cropped.mp4      # overlay video
-  uv run tt-infer --frames                 # masks for labeled frames
-  uv run tt-infer --video cropped.mp4 --frames  # both
-  uv run tt-infer --video video.mp4 --save-masks masks.npz  # save compressed masks
+  uv run tt-infer video.mp4
+  uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
+  uv run tt-infer video.mp4 --save_masks masks.npz
+  uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save_masks masks.npz
 
 Loading saved masks
 -------------------
@@ -18,10 +18,10 @@ Loading saved masks
   packed = data['packed_masks']
   shape = tuple(data['shape'])
   masks = np.unpackbits(packed).reshape(shape)  # (frames, h, w) uint8
-  
+
   # Get mask for frame i
   frame_mask = masks[i]  # Binary mask (0 or 1)
-  
+
   # Metadata
   roi = data['roi'].item() if data['roi'].size > 0 else None
   fps = float(data['fps'])
@@ -42,6 +42,7 @@ from pydantic import Field
 from pydantic_settings import (
     BaseSettings,
     CliApp,
+    CliPositionalArg,
     CliSettingsSource,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
@@ -175,7 +176,7 @@ def _embed_roi(
 def infer_video(
     model: nn.Module,
     video_path: Path,
-    output_path: Path,
+    output_path: Optional[Path],
     transform: A.Compose,
     device: torch.device,
     threshold: float,
@@ -188,9 +189,11 @@ def infer_video(
     vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(output_path), fourcc, fps, (vid_w, vid_h))
+    writer = None
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(str(output_path), fourcc, fps, (vid_w, vid_h))
 
     # Collect masks if requested
     masks_list = [] if masks_output else None
@@ -206,16 +209,18 @@ def infer_video(
         if masks_list is not None:
             masks_list.append(mask)
 
-        if roi is not None:
-            crop_bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
-            vis_crop = overlay(crop_bgr, mask)
-            writer.write(_embed_roi(frame, vis_crop, roi))
-        else:
-            writer.write(overlay(frame, mask))
+        if writer is not None:
+            if roi is not None:
+                crop_bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
+                vis_crop = overlay(crop_bgr, mask)
+                writer.write(_embed_roi(frame, vis_crop, roi))
+            else:
+                writer.write(overlay(frame, mask))
 
     cap.release()
-    writer.release()
-    print(f"Saved overlay video → {output_path}")
+    if writer is not None:
+        writer.release()
+        print(f"Saved overlay video → {output_path}")
 
     # Save compressed binary masks
     if masks_output and masks_list:
@@ -288,21 +293,15 @@ class InferSettings(BaseSettings):
 
     model_config = SettingsConfigDict(toml_file="tt-infer.toml")
 
+    video: CliPositionalArg[str]
     checkpoint: str = Field(
         "checkpoints/best.pth", description="Checkpoint file to load"
     )
-    video: str | None = Field(None, description="Input video path for overlay output")
-    output_video: str = Field(
-        "predictions/overlay.mp4", description="Overlay video output path"
+    overlay: str | None = Field(
+        None, description="Save overlay video to this path (e.g. predictions/overlay.mp4)"
     )
-    frames: bool = Field(
-        False, description="Run on all frames in labeled-data/JPEGImages/"
-    )
-    dataset: str = Field(
-        "labeled-data", description="Dataset directory for --frames mode"
-    )
-    output_dir: str = Field(
-        "predictions/masks", description="Output directory for frame masks"
+    save_masks: str | None = Field(
+        None, description="Save binary masks to compressed .npz file (e.g. masks.npz)"
     )
     threshold: float = Field(0.5, description="Sigmoid threshold for binary mask")
     img_h: int | None = Field(
@@ -313,10 +312,6 @@ class InferSettings(BaseSettings):
     )
     roi: bool = Field(
         True, description="Use roi.json if it exists (--no-roi to run on full frame)"
-    )
-    save_masks: str | None = Field(
-        None,
-        description="Save binary masks to compressed .npz file (e.g., 'masks.npz')",
     )
 
     @classmethod
@@ -349,31 +344,24 @@ class InferSettings(BaseSettings):
         img_w = self.img_w or cfg.get("img_w", 512)
         transform = get_transform(img_h, img_w)
 
-        if self.video:
-            infer_video(
-                model,
-                Path(self.video),
-                Path(self.output_video),
-                transform,
-                device,
-                self.threshold,
-                active_roi,
-                masks_output=Path(self.save_masks) if self.save_masks else None,
-            )
+        video_path = Path(self.video)
+        overlay_path = Path(self.overlay) if self.overlay else None
+        masks_path = Path(self.save_masks) if self.save_masks else None
 
-        if self.frames:
-            infer_frames(
-                model,
-                Path(self.dataset),
-                Path(self.output_dir),
-                transform,
-                device,
-                self.threshold,
-                active_roi,
-            )
+        if overlay_path is None and masks_path is None:
+            print("No output requested. Use --overlay and/or --save_masks. Run with -h for help.")
+            return
 
-        if not self.video and not self.frames:
-            print("Nothing to do. Use --video and/or --frames. Run with -h for help.")
+        infer_video(
+            model,
+            video_path,
+            overlay_path,
+            transform,
+            device,
+            self.threshold,
+            active_roi,
+            masks_output=masks_path,
+        )
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
