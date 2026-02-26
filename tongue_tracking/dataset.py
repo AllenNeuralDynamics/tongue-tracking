@@ -1,8 +1,6 @@
 """Dataset and augmentation pipeline for tongue segmentation."""
 
-import json
 from pathlib import Path
-from typing import Optional
 
 import albumentations as A
 import numpy as np
@@ -16,39 +14,6 @@ TONGUE_RGB = np.array([250, 50, 83], dtype=np.uint8)
 # ImageNet stats for normalisation (reasonable starting point for fine-tuning)
 _MEAN = (0.485, 0.456, 0.406)
 _STD = (0.229, 0.224, 0.225)
-
-
-# ── ROI utilities ──────────────────────────────────────────────────────────────
-
-
-def load_roi(roi_path: Path = Path("roi.json")) -> dict | None:
-    """Load ROI from JSON file. Returns {'x', 'y', 'w', 'h'} or None.
-    
-    Handles both legacy format (single ROI) and new format (per-video ROI).
-    For new format with multiple videos, uses the first ROI found.
-    """
-    if not roi_path.exists():
-        return None
-    
-    raw = json.loads(roi_path.read_text())
-    
-    # Legacy format: direct {x, y, w, h}
-    if "x" in raw and "y" in raw and "w" in raw and "h" in raw:
-        return raw
-    
-    # New format: {video_path: {x, y, w, h}, ...}
-    # Use the first ROI found
-    if raw:
-        first_video_path = next(iter(raw))
-        return raw[first_video_path]
-    
-    return None
-
-
-def crop_to_roi(array: np.ndarray, roi: dict) -> np.ndarray:
-    """Crop a HxW or HxWxC numpy array to the ROI bounds."""
-    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
-    return array[y : y + h, x : x + w]
 
 
 def build_transforms(train: bool, img_h: int = 384, img_w: int = 512) -> A.Compose:
@@ -113,10 +78,21 @@ def _find_pairs(dataset_dir: Path) -> list[tuple[Path, Path]]:
     """Return sorted list of (image_path, mask_path) for all labeled frames."""
     image_dir = dataset_dir / "JPEGImages"
     mask_dir = dataset_dir / "SegmentationClass"
+
+    def _readable(path: Path) -> bool:
+        try:
+            Image.open(path).verify()
+            return True
+        except Exception:
+            print(f"WARNING: skipping unreadable file: {path}")
+            return False
+
     pairs = sorted(
         (image_dir / f"{m.stem}.jpg", m)
         for m in mask_dir.glob("*.png")
         if (image_dir / f"{m.stem}.jpg").exists()
+        and _readable(m)
+        and _readable(image_dir / f"{m.stem}.jpg")
     )
     return pairs
 
@@ -128,16 +104,13 @@ class TongueSegDataset(Dataset):
     additional labels always assigns the same frames to the same split.
     New frames are appended to the pool; they do NOT reshuffle existing pairs.
 
-    If roi.json exists (or roi is passed explicitly), every image and mask is
-    cropped to that region before any other processing.
-
     Args:
         dataset_dir: Root of the VOC-style dataset (contains JPEGImages/, SegmentationClass/).
+            Frames must already be cropped to the ROI region at export time.
         train: If True, return the training split; otherwise the validation split.
         val_fraction: Fraction of samples held out for validation.
         img_h, img_w: Spatial size fed to the network (must be divisible by 32).
         seed: Fixed seed for the train/val split.
-        roi: Optional {'x','y','w','h'} dict. If None, roi.json is checked automatically.
     """
 
     def __init__(
@@ -148,7 +121,6 @@ class TongueSegDataset(Dataset):
         img_h: int = 384,
         img_w: int = 512,
         seed: int = 42,
-        roi: Optional[dict] = None,
     ) -> None:
         pairs = _find_pairs(dataset_dir)
         if not pairs:
@@ -165,9 +137,6 @@ class TongueSegDataset(Dataset):
         selected = [pairs[i] for i in (idx[n_val:] if train else idx[:n_val])]
         self.image_paths, self.mask_paths = zip(*selected)
 
-        # ROI: caller can pass it explicitly or we auto-load roi.json
-        self.roi: Optional[dict] = roi if roi is not None else load_roi()
-
         self.transforms = build_transforms(train, img_h, img_w)
 
     def __len__(self) -> int:
@@ -176,11 +145,6 @@ class TongueSegDataset(Dataset):
     def __getitem__(self, idx: int):
         image = np.array(Image.open(self.image_paths[idx]).convert("RGB"))
         mask_rgb = np.array(Image.open(self.mask_paths[idx]).convert("RGB"))
-
-        # ── ROI crop (first, before any transform) ────────────────────────────
-        if self.roi is not None:
-            image = crop_to_roi(image, self.roi)
-            mask_rgb = crop_to_roi(mask_rgb, self.roi)
 
         # Binary mask: 1 where the pixel matches the tongue colour
         mask = np.all(mask_rgb == TONGUE_RGB, axis=-1).astype(np.float32)

@@ -33,37 +33,26 @@ from pydantic_settings import (
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from PIL import Image as _PILImage
+
 from .dataset import TongueSegDataset
 from .unet import build_model, count_parameters
 
 
-# ── ROI utilities ──────────────────────────────────────────────────────────────
+# ── Image size inference ───────────────────────────────────────────────────────
 
 
-def load_roi(roi_path: Path = Path("roi.json")) -> dict | None:
-    """Load ROI from JSON file. Returns {'x', 'y', 'w', 'h'} or None.
-    
-    Handles both legacy format (single ROI) and new format (per-video ROI).
-    For new format with multiple videos, uses the first ROI found.
-    """
-    if not roi_path.exists():
+def _infer_image_size(dataset_dir: Path) -> tuple[int, int] | None:
+    """Read the first JPEG in JPEGImages/ and return (height, width), or None."""
+    img_dir = dataset_dir / "JPEGImages"
+    jpegs = sorted(img_dir.glob("*.jpg"))
+    if not jpegs:
         return None
-    
-    raw = json.loads(roi_path.read_text())
-    
-    # Legacy format: direct {x, y, w, h}
-    if "x" in raw and "y" in raw and "w" in raw and "h" in raw:
-        return raw
-    
-    # New format: {video_path: {x, y, w, h}, ...}
-    # Use the first ROI found
-    if raw:
-        first_video_path = next(iter(raw))
-        roi = raw[first_video_path]
-        print(f"Using ROI from: {first_video_path}")
-        return roi
-    
-    return None
+    try:
+        w, h = _PILImage.open(jpegs[0]).size
+        return h, w
+    except Exception:
+        return None
 
 
 # ── Loss functions ─────────────────────────────────────────────────────────────
@@ -188,11 +177,11 @@ class TrainSettings(BaseSettings):
     lr: float = Field(1e-3)
     img_h: int | None = Field(
         None,
-        description="Input height (divisible by 32; default: ROI height or 384)",
+        description="Input height (divisible by 32; default: infer from first image or 384)",
     )
     img_w: int | None = Field(
         None,
-        description="Input width (divisible by 32; default: ROI width or 512)",
+        description="Input width (divisible by 32; default: infer from first image or 512)",
     )
     val_fraction: float = Field(0.2)
     workers: int = Field(
@@ -219,17 +208,19 @@ class TrainSettings(BaseSettings):
         use_amp = device.type == "cuda"
         print(f"Device: {device}  AMP: {use_amp}")
 
-        # ── ROI: resolve img size ──────────────────────────────────────────────
-        roi = load_roi()
-        if roi is not None:
-            img_h = self.img_h or roi["h"]
-            img_w = self.img_w or roi["w"]
-            print(
-                f"ROI active: x={roi['x']} y={roi['y']} {roi['w']}x{roi['h']} px  →  training on {img_w}x{img_h}"
-            )
+        # ── Resolve img size (from first JPEG if not specified) ────────────────
+        dataset_dir = Path(self.dataset)
+        if self.img_h and self.img_w:
+            img_h, img_w = self.img_h, self.img_w
         else:
-            img_h = self.img_h or 384
-            img_w = self.img_w or 512
+            inferred = _infer_image_size(dataset_dir)
+            if inferred is not None:
+                img_h = self.img_h or inferred[0]
+                img_w = self.img_w or inferred[1]
+                print(f"Image size inferred from dataset: {img_w}x{img_h}")
+            else:
+                img_h = self.img_h or 384
+                img_w = self.img_w or 512
 
         arch = self.model
 
@@ -239,13 +230,11 @@ class TrainSettings(BaseSettings):
         cfg = {**self.model_dump(), "img_h": img_h, "img_w": img_w, "model": arch}
 
         # ── Dataset ────────────────────────────────────────────────────────────
-        dataset_dir = Path(self.dataset)
         shared_kwargs = dict(
             val_fraction=self.val_fraction,
             img_h=img_h,
             img_w=img_w,
             seed=self.seed,
-            roi=roi,
         )
         train_ds = TongueSegDataset(dataset_dir, train=True, **shared_kwargs)
         val_ds = TongueSegDataset(dataset_dir, train=False, **shared_kwargs)

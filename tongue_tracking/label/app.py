@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -475,6 +476,13 @@ class MainWindow(QMainWindow):
             QPushButton(
                 "Add Propagated to Labeled",
                 clicked=self._sam2_add_propagated_to_labeled,
+            )
+        )
+        layout.addWidget(
+            QPushButton(
+                "Refresh All Predictions",
+                clicked=self._sam2_refresh_all_predictions,
+                toolTip="Re-run SAM2 on every label-stack frame that has stored prompts and re-export to dataset.",
             )
         )
 
@@ -1192,8 +1200,8 @@ class MainWindow(QMainWindow):
         sam2_fs = self._get_sam2_frame_state()
         
         # Load mask from dataset if not in memory
-        if sam2_fs and sam2_fs.current_mask is None:
-            loaded_mask = self._load_mask_from_dataset(fi)
+        if sam2_fs and sam2_fs.current_mask is None and vs is not None:
+            loaded_mask = self._load_mask_from_dataset(fi, vs.video_path)
             if loaded_mask is not None:
                 sam2_fs.current_mask = loaded_mask
 
@@ -1227,21 +1235,40 @@ class MainWindow(QMainWindow):
         """Get root directory for dataset export."""
         return Path("labeled-data")
 
-    def _load_mask_from_dataset(self, frame_idx: int) -> Optional[np.ndarray]:
-        """Load mask for a frame from the exported dataset."""
+    @staticmethod
+    def _make_frame_id(frame_idx: int, video_path: str) -> str:
+        """Return a collision-safe frame ID: {idx:06d}_{sha256(video_path)[:8].hex()}."""
+        digest = hashlib.sha256(video_path.encode()).digest()[:8].hex()
+        return f"{frame_idx:06d}_{digest}"
+
+    def _load_mask_from_dataset(self, frame_idx: int, video_path: str) -> Optional[np.ndarray]:
+        """Load mask for a frame from the exported dataset.
+
+        The mask on disk is cropped to the ROI (if one exists).  We embed it
+        back into a full-frame zero canvas so that the canvas overlay is
+        positioned correctly in scene (full-frame) coordinates.
+        """
         dataset_root = self._get_dataset_root()
         seg_class_dir = dataset_root / "SegmentationClass"
-        frame_id = f"{frame_idx:06d}"
+        frame_id = self._make_frame_id(frame_idx, video_path)
         mask_path = seg_class_dir / f"{frame_id}.png"
-        
+
         if not mask_path.exists():
             return None
-        
+
         try:
-            # Load RGB mask and convert to binary
             mask_rgb = np.array(Image.open(mask_path))
-            # Check if any non-black pixels exist
             mask_binary = np.any(mask_rgb > 0, axis=-1).astype(np.float32)
+
+            # If a ROI was applied at export time the saved mask is cropped.
+            # Expand it back to full-frame so canvas coordinates are correct.
+            roi = self.state.crop_rois.get(video_path)
+            if roi is not None and self._vm is not None:
+                full_mask = np.zeros((self._vm.height, self._vm.width), dtype=np.float32)
+                mh, mw = mask_binary.shape[:2]
+                full_mask[roi.y : roi.y + mh, roi.x : roi.x + mw] = mask_binary
+                return full_mask
+
             return mask_binary
         except Exception as e:
             print(f"Failed to load mask from {mask_path}: {e}")
@@ -1270,23 +1297,41 @@ class MainWindow(QMainWindow):
             for d in [jpeg_dir, seg_class_dir, seg_obj_dir, imageset_dir]:
                 d.mkdir(parents=True, exist_ok=True)
 
-            frame_id = f"{frame_idx:06d}"
-            
-            # Get and save frame
+            # Compute collision-safe frame ID
+            frame_id = self._make_frame_id(frame_idx, vs.video_path)
+
+            # Get raw frame
             frame = self._vm.get_frame(frame_idx)
             if frame is None:
                 return False
-            
+
+            # Apply ROI crop if available for this video
+            roi = self.state.crop_rois.get(vs.video_path)
+            if roi is not None:
+                x, y, w, h = roi.x, roi.y, roi.w, roi.h
+                frame_h, frame_w = frame.shape[:2]
+                x = max(0, min(x, frame_w - 1))
+                y = max(0, min(y, frame_h - 1))
+                w = min(w, frame_w - x)
+                h = min(h, frame_h - y)
+                frame = frame[y : y + h, x : x + w]
+
+            # Save cropped frame
             jpeg_path = jpeg_dir / f"{frame_id}.jpg"
             cv2.imwrite(str(jpeg_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
 
-            # Convert mask to RGB
-            h, w = frame.shape[:2]
+            # Build and crop mask
             TONGUE_COLOR = (250, 50, 83)
-            mask_rgb = np.zeros((h, w, 3), dtype=np.uint8)
-            if mask is not None and mask.shape == (h, w):
-                mask_binary = (mask > 0).astype(np.uint8)
+            if mask is not None:
+                if roi is not None:
+                    cropped_mask = mask[y : y + h, x : x + w]
+                else:
+                    cropped_mask = mask
+                mask_rgb = np.zeros((cropped_mask.shape[0], cropped_mask.shape[1], 3), dtype=np.uint8)
+                mask_binary = (cropped_mask > 0).astype(np.uint8)
                 mask_rgb[mask_binary == 1] = TONGUE_COLOR
+            else:
+                mask_rgb = np.zeros((frame.shape[0], frame.shape[1], 3), dtype=np.uint8)
 
             # Save masks
             seg_class_path = seg_class_dir / f"{frame_id}.png"
@@ -1300,12 +1345,33 @@ class MainWindow(QMainWindow):
             if default_file.exists():
                 with open(default_file, "r", encoding="utf-8") as f:
                     existing_ids = {line.strip() for line in f if line.strip()}
-            
+
             existing_ids.add(frame_id)
             with open(default_file, "w", encoding="utf-8") as f:
                 for fid in sorted(existing_ids):
                     f.write(f"{fid}\n")
-            
+
+            # Update export.json (frames + rois sections)
+            export_path = dataset_root / "export.json"
+            export_data: dict = {"frames": {}, "rois": {}, "annotations": {}}
+            if export_path.exists():
+                try:
+                    export_data = json.loads(export_path.read_text(encoding="utf-8"))
+                    export_data.setdefault("frames", {})
+                    export_data.setdefault("rois", {})
+                    export_data.setdefault("annotations", {})
+                except Exception:
+                    pass
+            export_data["frames"][frame_id] = {
+                "video": vs.video_path,
+                "frame_index": frame_idx,
+            }
+            if roi is not None:
+                export_data["rois"][vs.video_path] = roi.model_dump()
+            tmp = export_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(export_data, indent=2), encoding="utf-8")
+            os.replace(tmp, export_path)
+
             return True
             
         except Exception as e:
@@ -1541,6 +1607,95 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "SAM2 Propagation Error", str(e))
             traceback.print_exc()
 
+    def _sam2_refresh_all_predictions(self) -> None:
+        """Re-run SAM2 inference on all label-stack frames that have stored prompts.
+
+        Useful for regenerating the dataset after mask files have been deleted,
+        as long as the prompts are still in the workspace.
+        """
+        if self.state.sam2_predictor is None:
+            QMessageBox.warning(self, "SAM2", "Enable SAM2 first.")
+            return
+
+        vs = self._active_video()
+        if vs is None or self._vm is None:
+            return
+
+        stack = sorted(self.state.label_stack.get(vs.video_path, []))
+        if not stack:
+            QMessageBox.information(self, "SAM2", "Label stack is empty.")
+            return
+
+        # Collect frames that have at least one prompt
+        frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
+        frames_with_prompts = [
+            fi for fi in stack
+            if fi in frame_states and (
+                frame_states[fi].pos_points
+                or frame_states[fi].neg_points
+                or frame_states[fi].box is not None
+            )
+        ]
+
+        if not frames_with_prompts:
+            QMessageBox.information(
+                self,
+                "SAM2",
+                "No label-stack frames have stored SAM2 prompts.",
+            )
+            return
+
+        progress = QProgressDialog(
+            f"Refreshing {len(frames_with_prompts)} predictions...",
+            "Cancel",
+            0,
+            len(frames_with_prompts),
+            self,
+        )
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.show()
+        QApplication.processEvents()
+
+        exported_count = 0
+        try:
+            for i, fi in enumerate(frames_with_prompts):
+                if progress.wasCanceled():
+                    break
+
+                progress.setValue(i)
+                progress.setLabelText(f"Frame {fi} ({i + 1}/{len(frames_with_prompts)})...")
+                QApplication.processEvents()
+
+                fs = frame_states[fi]
+                box = np.array(fs.box) if fs.box is not None else None
+                pos_points = np.array(fs.pos_points) if fs.pos_points else None
+                neg_points = np.array(fs.neg_points) if fs.neg_points else None
+
+                try:
+                    mask = self.state.sam2_predictor.predict_frame(
+                        fi,
+                        box=box,
+                        pos_points=pos_points,
+                        neg_points=neg_points,
+                    )
+                    fs.current_mask = mask
+                    if self._export_single_frame(fi, mask):
+                        exported_count += 1
+                except Exception as e:
+                    print(f"Failed prediction for frame {fi}: {e}")
+
+        finally:
+            progress.close()
+
+        # Refresh canvas if the current frame was in the batch
+        fi_now = self._current_frame_index()
+        if fi_now in frames_with_prompts:
+            self._refresh_canvas()
+
+        self.statusBar().showMessage(
+            f"Refreshed {exported_count}/{len(frames_with_prompts)} predictions", 5000
+        )
+
     def _refresh_sam2_prop_list(self) -> None:
         self.sam2_prop_list.clear()
         vs = self._active_video()
@@ -1631,7 +1786,7 @@ class MainWindow(QMainWindow):
                         mask = fs.current_mask
                     else:
                         # Try loading from dataset
-                        mask = self._load_mask_from_dataset(fi)
+                        mask = self._load_mask_from_dataset(fi, vs.video_path)
                         if mask is not None:
                             fs.current_mask = mask
 
@@ -1649,25 +1804,29 @@ class MainWindow(QMainWindow):
                 with open(default_file, "r", encoding="utf-8") as f:
                     total_count = sum(1 for line in f if line.strip())
 
-            # Export annotations.json (all videos, not just active)
-            if self.state.annotations:
-                ann_path = dataset_root / "annotations.json"
-                ann_data = {
-                    vp: [a.model_dump() for a in anns]
-                    for vp, anns in self.state.annotations.items()
-                    if anns
-                }
-                tmp = ann_path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(ann_data, indent=2), encoding="utf-8")
-                os.replace(tmp, ann_path)
+            # Merge annotations + rois into export.json
+            export_path = dataset_root / "export.json"
+            export_data: dict = {"frames": {}, "rois": {}, "annotations": {}}
+            if export_path.exists():
+                try:
+                    export_data = json.loads(export_path.read_text(encoding="utf-8"))
+                    export_data.setdefault("frames", {})
+                    export_data.setdefault("rois", {})
+                    export_data.setdefault("annotations", {})
+                except Exception:
+                    pass
 
-            # Export roi.json
+            if self.state.annotations:
+                for vp, anns in self.state.annotations.items():
+                    if anns:
+                        export_data["annotations"][vp] = [a.model_dump() for a in anns]
             if self.state.crop_rois:
-                roi_path = dataset_root / "roi.json"
-                roi_data = {vp: roi.model_dump() for vp, roi in self.state.crop_rois.items()}
-                tmp = roi_path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(roi_data, indent=2), encoding="utf-8")
-                os.replace(tmp, roi_path)
+                for vp, roi in self.state.crop_rois.items():
+                    export_data["rois"][vp] = roi.model_dump()
+
+            tmp = export_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(export_data, indent=2), encoding="utf-8")
+            os.replace(tmp, export_path)
 
             ann_count = sum(len(v) for v in self.state.annotations.values())
             roi_count = len(self.state.crop_rois)
