@@ -59,27 +59,28 @@ _STD = (0.229, 0.224, 0.225)
 # ── ROI utilities ──────────────────────────────────────────────────────────────
 
 
-def load_roi(roi_path: Path = Path("roi.json")) -> dict | None:
-    """Load ROI from JSON file. Returns {'x', 'y', 'w', 'h'} or None.
-    
-    Handles both legacy format (single ROI) and new format (per-video ROI).
-    For new format with multiple videos, uses the first ROI found.
+def load_roi(video_path: Path, roi_path: Path = Path("roi.json")) -> dict | None:
+    """Load the ROI for a specific video from roi.json.
+
+    The JSON file is expected to be in the format::
+
+        {"<video_path>": {"x": int, "y": int, "w": int, "h": int}, ...}
+
+    Path separators are normalised before matching (both \\ and / are accepted).
+    Returns a dict with keys 'x', 'y', 'w', 'h', or None if not found.
     """
     if not roi_path.exists():
         return None
-    
+
     raw = json.loads(roi_path.read_text())
-    
-    # Legacy format: direct {x, y, w, h}
-    if "x" in raw and "y" in raw and "w" in raw and "h" in raw:
-        return raw
-    
-    # New format: {video_path: {x, y, w, h}, ...}
-    # Use the first ROI found
-    if raw:
-        first_video_path = next(iter(raw))
-        return raw[first_video_path]
-    
+
+    # Normalise path separators for robust matching
+    needle = str(video_path).replace("\\", "/")
+    for key, roi in raw.items():
+        if key.replace("\\", "/") == needle:
+            return roi
+
+    print(f"Warning: no ROI found in {roi_path} for video: {video_path}")
     return None
 
 
@@ -334,17 +335,17 @@ class InferSettings(BaseSettings):
 
         model, cfg = load_model(Path(self.checkpoint), device)
 
-        active_roi = None if not self.roi else load_roi()
+        video_path = Path(self.video)
+        active_roi = None if not self.roi else load_roi(video_path)
         if active_roi is not None:
             print(
-                f"ROI active: x={active_roi['x']} y={active_roi['y']} {active_roi['w']}x{active_roi['h']} px"
+                f"ROI active: x={active_roi['x']} y={active_roi['y']} "
+                f"{active_roi['w']}x{active_roi['h']} px"
             )
 
         img_h = self.img_h or cfg.get("img_h", 384)
         img_w = self.img_w or cfg.get("img_w", 512)
         transform = get_transform(img_h, img_w)
-
-        video_path = Path(self.video)
         overlay_path = Path(self.overlay) if self.overlay else None
         masks_path = Path(self.save_masks) if self.save_masks else None
 
