@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QTabWidget,
+    QLineEdit,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -46,7 +47,7 @@ from PySide6.QtWidgets import (
 
 from .canvas import AnnotationCanvas
 from .io import load_roi_json, save_roi_json
-from .models import AppState, CropROI, SAM2FrameState, VideoSettings
+from .models import Annotation, AppState, CropROI, SAM2FrameState, VideoSettings
 from .video import VideoManager
 
 
@@ -189,6 +190,14 @@ class MainWindow(QMainWindow):
             False  # Whether to hide ROI visualization (but keep the record)
         )
         self._crop_rect_item = None  # Visual feedback rectangle during crop selection
+
+        # Annotation pick state
+        self._annotation_mode: Optional[str] = None  # "point" | "polygon" | None
+        self._polygon_in_progress: list[list[float]] = []
+
+        # SAM2 loading worker / dialog (kept alive during async load)
+        self._sam2_worker: Optional[_Worker] = None
+        self._sam2_loading_dialog = None
 
         # Load ROIs from roi.json
         self.state.crop_rois = load_roi_json()
@@ -336,6 +345,10 @@ class MainWindow(QMainWindow):
         sam2_tab = self._build_sam2_tab()
         self.tab_widget.addTab(sam2_tab, "SAM2")
 
+        # Annotations tab
+        ann_tab = self._build_annotations_tab()
+        self.tab_widget.addTab(ann_tab, "Annotations")
+
         return w
 
     def _build_stack_tab(self) -> QWidget:
@@ -471,6 +484,51 @@ class MainWindow(QMainWindow):
 
         return w
 
+    def _build_annotations_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(6)
+
+        # Label input
+        lbl_row = QHBoxLayout()
+        lbl_row.addWidget(QLabel("Label:"))
+        self.ann_label_edit = QLineEdit()
+        self.ann_label_edit.setPlaceholderText("e.g. spout, eye …")
+        lbl_row.addWidget(self.ann_label_edit)
+        layout.addLayout(lbl_row)
+
+        # Pick buttons
+        pick_row = QHBoxLayout()
+        self.btn_pick_point = QPushButton("Pick Point")
+        self.btn_pick_point.setCheckable(True)
+        self.btn_pick_point.clicked.connect(lambda: self._set_annotation_mode("point"))
+        pick_row.addWidget(self.btn_pick_point)
+
+        self.btn_pick_polygon = QPushButton("Pick Polygon")
+        self.btn_pick_polygon.setCheckable(True)
+        self.btn_pick_polygon.clicked.connect(lambda: self._set_annotation_mode("polygon"))
+        pick_row.addWidget(self.btn_pick_polygon)
+        layout.addLayout(pick_row)
+
+        # Polygon hint / finalize row (only relevant in polygon mode)
+        poly_row = QHBoxLayout()
+        self.ann_polygon_hint = QLabel("Right-click to finish polygon")
+        self.ann_polygon_hint.setStyleSheet("color: #888; font-size: 10px;")
+        self.ann_polygon_hint.setVisible(False)
+        poly_row.addWidget(self.ann_polygon_hint)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setFixedWidth(54)
+        cancel_btn.clicked.connect(self._cancel_annotation_mode)
+        poly_row.addWidget(cancel_btn)
+        layout.addLayout(poly_row)
+
+        layout.addWidget(QLabel("Annotations:"))
+        self.ann_list = QListWidget()
+        layout.addWidget(self.ann_list, stretch=1)
+
+        return w
+
     def _build_timeline(self) -> QWidget:
         w = QWidget()
         w.setFixedHeight(44)
@@ -594,6 +652,9 @@ class MainWindow(QMainWindow):
 
         # Refresh stack list
         self._refresh_stack_list()
+
+        # Refresh annotations list
+        self._refresh_annotations_list()
 
         # Decode first frame
         self._decode_current_frame()
@@ -878,6 +939,99 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("No ROI set for current video", 2000)
 
     # ======================================================================
+    # Annotations
+    # ======================================================================
+
+    def _canvas_offset(self) -> tuple[float, float]:
+        """Return (roi.x, roi.y) when a crop-ROI is active, else (0, 0)."""
+        vs = self._active_video()
+        if vs and vs.video_path in self.state.crop_rois and not self._roi_hidden:
+            roi = self.state.crop_rois[vs.video_path]
+            return float(roi.x), float(roi.y)
+        return 0.0, 0.0
+
+    def _canvas_to_fullframe(self, x: float, y: float) -> tuple[float, float]:
+        ox, oy = self._canvas_offset()
+        return x + ox, y + oy
+
+    def _set_annotation_mode(self, mode: str) -> None:
+        """Toggle into *mode* (``"point"`` or ``"polygon"``), or cancel if already active."""
+        if self._annotation_mode == mode:
+            self._cancel_annotation_mode()
+            return
+        self._annotation_mode = mode
+        self._polygon_in_progress = []
+        self.btn_pick_point.setChecked(mode == "point")
+        self.btn_pick_polygon.setChecked(mode == "polygon")
+        self.ann_polygon_hint.setVisible(mode == "polygon")
+        hint = "Click canvas to place point" if mode == "point" else "Click to add vertices; right-click to finish"
+        self.statusBar().showMessage(hint, 0)
+
+    def _cancel_annotation_mode(self) -> None:
+        self._annotation_mode = None
+        self._polygon_in_progress = []
+        self.btn_pick_point.setChecked(False)
+        self.btn_pick_polygon.setChecked(False)
+        self.ann_polygon_hint.setVisible(False)
+        self.statusBar().showMessage("Annotation mode cancelled", 2000)
+        self._refresh_canvas()
+
+    def _finalize_polygon(self) -> None:
+        if len(self._polygon_in_progress) < 3:
+            self.statusBar().showMessage("Need at least 3 points for a polygon", 2000)
+            return
+        label = self.ann_label_edit.text().strip() or "annotation"
+        self._store_annotation(label, "polygon", list(self._polygon_in_progress))
+        self._polygon_in_progress = []
+        self._annotation_mode = None
+        self.btn_pick_polygon.setChecked(False)
+        self.ann_polygon_hint.setVisible(False)
+        self.statusBar().showMessage(f"Saved polygon annotation '{label}'", 3000)
+        self._refresh_canvas()
+
+    def _store_annotation(self, label: str, kind: str, pts: list[list[float]]) -> None:
+        vs = self._active_video()
+        if vs is None:
+            return
+        ann = Annotation(label=label, kind=kind, data=pts)
+        self.state.annotations.setdefault(vs.video_path, []).append(ann)
+        self._refresh_annotations_list()
+        self._refresh_canvas()
+
+    def _refresh_annotations_list(self) -> None:
+        self.ann_list.clear()
+        vs = self._active_video()
+        if vs is None:
+            return
+        for i, ann in enumerate(self.state.annotations.get(vs.video_path, [])):
+            label_text = f"[{ann.kind[0].upper()}] {ann.label}  ({len(ann.data)} pt{'s' if len(ann.data) != 1 else ''})"
+            item = QListWidgetItem(self.ann_list)
+            row_w = QWidget()
+            row_l = QHBoxLayout(row_w)
+            row_l.setContentsMargins(4, 1, 4, 1)
+            row_l.setSpacing(6)
+            row_l.addWidget(QLabel(label_text), stretch=1)
+            del_btn = QPushButton("🗑")
+            del_btn.setFixedSize(24, 22)
+            del_btn.setStyleSheet("QPushButton { font-size: 13px; padding: 0; }")
+            del_btn.clicked.connect(lambda _=False, idx=i: self._delete_annotation(idx))
+            row_l.addWidget(del_btn)
+            item.setSizeHint(row_w.sizeHint())
+            self.ann_list.addItem(item)
+            self.ann_list.setItemWidget(item, row_w)
+
+    def _delete_annotation(self, idx: int) -> None:
+        vs = self._active_video()
+        if vs is None:
+            return
+        anns = self.state.annotations.get(vs.video_path, [])
+        if 0 <= idx < len(anns):
+            removed = anns.pop(idx)
+            self.statusBar().showMessage(f"Deleted annotation '{removed.label}'", 2000)
+            self._refresh_annotations_list()
+            self._refresh_canvas()
+
+    # ======================================================================
     # Mouse handlers
     # ======================================================================
 
@@ -888,6 +1042,29 @@ class MainWindow(QMainWindow):
         button: Qt.MouseButton,
         modifiers: Qt.KeyboardModifiers,
     ) -> None:
+        # ── Annotation picking ────────────────────────────────────────────
+        if self._annotation_mode == "point" and button == Qt.MouseButton.LeftButton:
+            label = self.ann_label_edit.text().strip() or "annotation"
+            fx, fy = self._canvas_to_fullframe(x, y)
+            self._store_annotation(label, "point", [[fx, fy]])
+            self._annotation_mode = None
+            self.btn_pick_point.setChecked(False)
+            self.statusBar().showMessage(f"Saved point annotation '{label}'", 3000)
+            return
+
+        if self._annotation_mode == "polygon":
+            if button == Qt.MouseButton.LeftButton:
+                fx, fy = self._canvas_to_fullframe(x, y)
+                self._polygon_in_progress.append([fx, fy])
+                self._refresh_canvas()
+                self.statusBar().showMessage(
+                    f"Polygon: {len(self._polygon_in_progress)} vertices — right-click to finish", 0
+                )
+                return
+            if button == Qt.MouseButton.RightButton:
+                self._finalize_polygon()
+                return
+
         if self._crop_mode:
             # Place ROI with configured dimensions
             roi_w = self.roi_width_spin.value()
@@ -1025,6 +1202,9 @@ class MainWindow(QMainWindow):
             show_sam_points=self.state.show_sam_points,
             show_sam_masks=self.state.show_sam_masks,
             sam_mask_alpha=self.state.sam_mask_alpha,
+            annotations=self.state.annotations.get(vs.video_path, []),
+            polygon_in_progress=self._polygon_in_progress or None,
+            canvas_offset=self._canvas_offset(),
         )
 
     # ======================================================================
@@ -1140,23 +1320,50 @@ class MainWindow(QMainWindow):
             self.btn_sam2.setText("Enable SAM2")
             self.statusBar().showMessage("SAM2 disabled", 2000)
         else:
-            # Enable SAM2
-            try:
+            # Show non-cancellable progress dialog while model loads
+            dlg = QProgressDialog("Loading SAM2 model…", None, 0, 0, self)
+            dlg.setWindowTitle("Please wait")
+            dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+            dlg.setCancelButton(None)
+            dlg.setMinimumDuration(0)
+            dlg.show()
+            QApplication.processEvents()
+            self._sam2_loading_dialog = dlg
+
+            vs = self._active_video()
+            video_path = vs.video_path if vs is not None else None
+
+            def _load():
                 from ..sam2_model import SAM2Predictor
 
                 pred = SAM2Predictor(model_size="small")
+                if video_path is not None:
+                    pred.init_video(Path(video_path))
+                return pred
 
-                # Initialize with current video if one is open
-                vs = self._active_video()
-                if vs is not None:
-                    pred.init_video(Path(vs.video_path))
+            self._sam2_worker = _Worker(_load)
+            self._sam2_worker.finished.connect(self._on_sam2_loaded)
+            self._sam2_worker.error.connect(self._on_sam2_load_error)
+            self._sam2_worker.start()
+            # Disable button while loading
+            self.btn_sam2.setEnabled(False)
 
-                self.state.sam2_predictor = pred
-                self.btn_sam2.setText("Disable SAM2")
-                self.statusBar().showMessage("SAM2 enabled", 2000)
-            except Exception as e:
-                QMessageBox.warning(self, "SAM2 Error", f"Failed to load SAM2: {e}")
-                traceback.print_exc()
+    def _on_sam2_loaded(self, pred) -> None:
+        if self._sam2_loading_dialog is not None:
+            self._sam2_loading_dialog.close()
+            self._sam2_loading_dialog = None
+        self.state.sam2_predictor = pred
+        self.btn_sam2.setText("Disable SAM2")
+        self.btn_sam2.setEnabled(True)
+        self.statusBar().showMessage("SAM2 ready", 3000)
+
+    def _on_sam2_load_error(self, err: str) -> None:
+        if self._sam2_loading_dialog is not None:
+            self._sam2_loading_dialog.close()
+            self._sam2_loading_dialog = None
+        self.btn_sam2.setEnabled(True)
+        QMessageBox.warning(self, "SAM2 Error", f"Failed to load SAM2:\n{err}")
+        traceback.print_exc()
 
     def _sam2_toggle_draw_box(self) -> None:
         self.state.sam2_draw_box_mode = self.btn_sam2_draw_box.isChecked()
@@ -1442,6 +1649,20 @@ class MainWindow(QMainWindow):
                 with open(default_file, "r", encoding="utf-8") as f:
                     total_count = sum(1 for line in f if line.strip())
 
+            # Export annotations.json (all videos, not just active)
+            if self.state.annotations:
+                ann_path = dataset_root / "annotations.json"
+                ann_data = {
+                    vp: [a.model_dump() for a in anns]
+                    for vp, anns in self.state.annotations.items()
+                    if anns
+                }
+                tmp = ann_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(ann_data, indent=2), encoding="utf-8")
+                os.replace(tmp, ann_path)
+
+            ann_count = sum(len(v) for v in self.state.annotations.values())
+
             self.statusBar().showMessage(
                 f"Exported {exported_count} frames to {dataset_root}/", 5000
             )
@@ -1450,7 +1671,8 @@ class MainWindow(QMainWindow):
                 "Export Complete",
                 f"Exported dataset to: {dataset_root}/\n\n"
                 f"- Processed: {exported_count} frames\n"
-                f"- Total frames in dataset: {total_count}",
+                f"- Total frames in dataset: {total_count}\n"
+                f"- Annotations exported: {ann_count}",
             )
 
         except Exception as e:
@@ -1470,11 +1692,16 @@ class MainWindow(QMainWindow):
             workspace_path = self._get_workspace_path()
 
             data = {
-                "version": "1.2",  # Bump version - masks now in dataset
+                "version": "1.3",
                 "videos": [vs.video_path for vs in self.state.open_videos],
                 "active_video_index": self.state.active_video_index,
                 "label_stack": self.state.label_stack,
                 "sam2_prompts": {},
+                "annotations": {
+                    vp: [a.model_dump() for a in anns]
+                    for vp, anns in self.state.annotations.items()
+                    if anns
+                },
             }
 
             # Save only prompts (masks are in dataset)
@@ -1528,6 +1755,12 @@ class MainWindow(QMainWindow):
                     # Don't load masks - they'll be loaded from dataset on demand
                     frame_states[int(frame_idx_str)] = fs
                 self.state.sam2_frame_states[video_path] = frame_states
+
+            # Restore annotations
+            for video_path, ann_list in data.get("annotations", {}).items():
+                self.state.annotations[video_path] = [
+                    Annotation(**a) for a in ann_list
+                ]
 
             # Restore active video
             active_idx = data.get("active_video_index")

@@ -5,13 +5,38 @@ from __future__ import annotations
 import cv2
 import numpy as np
 from PySide6.QtCore import Qt, QPointF, QRectF
-from PySide6.QtGui import QBrush, QColor, QPen, QPixmap, QPolygonF, QImage
-from PySide6.QtWidgets import QGraphicsScene, QGraphicsPixmapItem, QGraphicsItem
+from PySide6.QtGui import QBrush, QColor, QPen, QPixmap, QPolygonF, QImage, QFont
+from PySide6.QtWidgets import (
+    QGraphicsScene,
+    QGraphicsPixmapItem,
+    QGraphicsItem,
+    QGraphicsTextItem,
+)
 
 
 _Z_FRAME = 0.0
 _Z_MASK_OVERLAY = 1.5
 _Z_PROMPTS = 2.5
+_Z_ANNOTATIONS = 3.5
+
+
+# Deterministic palette: maps label names to distinct colours
+_LABEL_PALETTE = [
+    "#FF6B35",  # orange
+    "#00D9FF",  # cyan
+    "#FFE033",  # yellow
+    "#B14FFF",  # purple
+    "#33FF99",  # mint
+    "#FF3399",  # hot-pink
+    "#66AAFF",  # sky-blue
+    "#FF9933",  # amber
+]
+
+
+def _label_color(label: str) -> QColor:
+    """Return a stable QColor for *label* based on its string hash."""
+    idx = hash(label) % len(_LABEL_PALETTE)
+    return QColor(_LABEL_PALETTE[idx])
 
 
 def _make_pen(color: QColor, width: float = 1.5, dashed: bool = False) -> QPen:
@@ -60,8 +85,22 @@ class AnnotationCanvas(QGraphicsScene):
         show_sam_points: bool = True,
         show_sam_masks: bool = True,
         sam_mask_alpha: float = 0.4,
+        annotations: list | None = None,
+        polygon_in_progress: list | None = None,
+        canvas_offset: tuple[float, float] = (0.0, 0.0),
     ) -> None:
-        """Rebuild SAM2 overlays."""
+        """Rebuild SAM2 overlays and user annotations.
+
+        Parameters
+        ----------
+        annotations:
+            list of ``Annotation`` objects to draw (full-frame coords).
+        polygon_in_progress:
+            list of ``[x, y]`` full-frame points currently being placed.
+        canvas_offset:
+            ``(ox, oy)`` to subtract from full-frame coords before drawing
+            (equals ``roi.x, roi.y`` when a crop-ROI is active).
+        """
         self._clear_overlays()
 
         if sam2_frame_state is not None:
@@ -71,6 +110,12 @@ class AnnotationCanvas(QGraphicsScene):
                 show_sam_masks,
                 sam_mask_alpha,
             )
+
+        if annotations:
+            self._draw_annotations(annotations, canvas_offset)
+
+        if polygon_in_progress:
+            self._draw_polygon_in_progress(polygon_in_progress, canvas_offset)
 
     def _clear_overlays(self) -> None:
         for item in self._overlay_items:
@@ -150,3 +195,86 @@ class AnnotationCanvas(QGraphicsScene):
             fill_color = QColor(color.red(), color.green(), color.blue(), color.alpha())
             item = self.addPolygon(poly, pen, QBrush(fill_color))
             self._add(item, _Z_MASK_OVERLAY)
+
+    # ------------------------------------------------------------------ #
+    # Annotations                                                          #
+    # ------------------------------------------------------------------ #
+
+    def _draw_annotations(
+        self, annotations: list, canvas_offset: tuple[float, float]
+    ) -> None:
+        """Draw all saved annotations offset by *canvas_offset*."""
+        ox, oy = canvas_offset
+        for ann in annotations:
+            color = _label_color(ann.label)
+            pts_canvas = [[p[0] - ox, p[1] - oy] for p in ann.data]
+            if ann.kind == "point" and pts_canvas:
+                self._draw_ann_point(pts_canvas[0][0], pts_canvas[0][1], ann.label, color)
+            elif ann.kind == "polygon" and len(pts_canvas) >= 2:
+                self._draw_ann_polygon(pts_canvas, ann.label, color)
+
+    def _draw_polygon_in_progress(
+        self, pts_fullframe: list, canvas_offset: tuple[float, float]
+    ) -> None:
+        """Draw an unfinished polygon while the user is still placing vertices."""
+        if not pts_fullframe:
+            return
+        ox, oy = canvas_offset
+        pts = [[p[0] - ox, p[1] - oy] for p in pts_fullframe]
+        color = QColor("#FFFF00")
+
+        pen = _make_pen(color, 1.5, dashed=True)
+        # Draw edges
+        for i in range(len(pts) - 1):
+            line = self.addLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], pen)
+            self._add(line, _Z_ANNOTATIONS)
+        # Draw vertex dots
+        for p in pts:
+            dot = self.addEllipse(-4, -4, 8, 8, _make_pen(color, 1), QBrush(color))
+            dot.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            dot.setPos(p[0], p[1])
+            self._add(dot, _Z_ANNOTATIONS)
+
+    def _draw_ann_point(
+        self, x: float, y: float, label: str, color: QColor
+    ) -> None:
+        outer = self.addEllipse(-6, -6, 12, 12, _make_pen(color, 2), QBrush(Qt.BrushStyle.NoBrush))
+        outer.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        outer.setPos(x, y)
+        self._add(outer, _Z_ANNOTATIONS)
+
+        inner = self.addEllipse(-3, -3, 6, 6, _make_pen(color, 1), QBrush(color))
+        inner.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        inner.setPos(x, y)
+        self._add(inner, _Z_ANNOTATIONS)
+
+        self._add_ann_label(x, y, label, color, offset_y=-12)
+
+    def _draw_ann_polygon(
+        self, pts_canvas: list[list[float]], label: str, color: QColor
+    ) -> None:
+        q_pts = [QPointF(p[0], p[1]) for p in pts_canvas]
+        fill = QColor(color.red(), color.green(), color.blue(), 50)
+        item = self.addPolygon(
+            QPolygonF(q_pts), _make_pen(color, 1.8), QBrush(fill)
+        )
+        self._add(item, _Z_ANNOTATIONS)
+
+        # Label at centroid
+        cx = sum(p[0] for p in pts_canvas) / len(pts_canvas)
+        cy = sum(p[1] for p in pts_canvas) / len(pts_canvas)
+        self._add_ann_label(cx, cy, label, color, offset_y=0)
+
+    def _add_ann_label(
+        self, x: float, y: float, text: str, color: QColor, offset_y: float = 0
+    ) -> None:
+        t: QGraphicsTextItem = self.addText(text)
+        font = QFont()
+        font.setPointSize(7)
+        font.setBold(True)
+        t.setFont(font)
+        t.setDefaultTextColor(color)
+        t.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        t.setPos(x + 6, y + offset_y)
+        t.setZValue(_Z_ANNOTATIONS)
+        self._overlay_items.append(t)

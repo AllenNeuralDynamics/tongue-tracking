@@ -30,6 +30,19 @@ class SAM2FrameState(BaseModel):
     current_mask: object | None = None  # Current mask (numpy array)
 
 
+class Annotation(BaseModel):
+    """A user-placed annotation (point or polygon) with a label.
+
+    Coordinates are stored in full-frame pixels (independent of any crop ROI).
+    ``kind`` is either ``"point"`` (single vertex) or ``"polygon"`` (ordered list of vertices).
+    ``data`` is a list of ``[x, y]`` pairs.
+    """
+
+    label: str
+    kind: str  # "point" or "polygon"
+    data: list[list[float]]  # [[x, y], ...]  full-frame coordinates
+
+
 class AppState(BaseModel):
     """Simplified application state - SAM2 only."""
 
@@ -43,6 +56,7 @@ class AppState(BaseModel):
         str, list[int]
     ] = {}  # video_path → frame indices marked for export
     crop_rois: dict[str, CropROI] = {}  # video_path → crop ROI (visualization only)
+    annotations: dict[str, list[Annotation]] = {}  # video_path → list of annotations
 
     # SAM2 state
     sam2_frame_states: dict[
