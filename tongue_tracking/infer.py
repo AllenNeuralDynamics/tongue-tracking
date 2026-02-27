@@ -28,6 +28,8 @@ Loading saved masks
 """
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -195,6 +197,31 @@ def _embed_roi(
     return out
 
 
+# ── Video encoding ─────────────────────────────────────────────────────────────
+
+
+def _open_ffmpeg_writer(
+    output_path: Path, width: int, height: int, fps: float
+) -> subprocess.Popen:
+    """Open an ffmpeg process that accepts raw BGR24 frames on stdin."""
+    use_nvenc = shutil.which("nvidia-smi") is not None
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "rawvideo",
+        "-pix_fmt", "bgr24",
+        "-s", f"{width}x{height}",
+        "-r", str(fps),
+        "-i", "pipe:0",
+    ]
+    if use_nvenc:
+        cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll",
+                "-rc", "constqp", "-qp", "23"]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"]
+    cmd += ["-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path)]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
 # ── Inference modes ────────────────────────────────────────────────────────────
 
 
@@ -214,11 +241,10 @@ def infer_video(
     vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    writer = None
+    proc = None
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        fourcc = cv2.VideoWriter_fourcc(*"avc1")
-        writer = cv2.VideoWriter(str(output_path), fourcc, fps, (vid_w, vid_h))
+        proc = _open_ffmpeg_writer(output_path, vid_w, vid_h, fps)
 
     # Collect masks if requested
     masks_list = [] if masks_output else None
@@ -234,27 +260,28 @@ def infer_video(
         if masks_list is not None:
             masks_list.append(mask)
 
-        if writer is not None:
+        if proc is not None:
             if roi is not None:
                 crop_bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
                 vis_crop = overlay(crop_bgr, mask)
-                writer.write(_embed_roi(frame, vis_crop, roi))
+                proc.stdin.write(_embed_roi(frame, vis_crop, roi).tobytes())  # type: ignore[union-attr]
             else:
-                writer.write(overlay(frame, mask))
+                proc.stdin.write(overlay(frame, mask).tobytes())  # type: ignore[union-attr]
 
     cap.release()
-    if writer is not None:
-        writer.release()
+    if proc is not None:
+        proc.stdin.close()  # type: ignore[union-attr]
+        proc.wait()
         print(f"Saved overlay video → {output_path}")
 
     # Save compressed binary masks
     if masks_output and masks_list:
         masks_output.parent.mkdir(parents=True, exist_ok=True)
         masks_array = np.array(masks_list, dtype=np.uint8)  # Shape: (frames, h, w)
-        
+
         # Pack bits for 8x compression (8 pixels per byte)
         packed = np.packbits(masks_array, axis=None)
-        
+
         # Save with metadata to reconstruct
         np.savez_compressed(
             masks_output,
@@ -263,7 +290,7 @@ def infer_video(
             roi=roi if roi else {},
             fps=fps,
         )
-        
+
         original_mb = masks_array.nbytes / (1024 * 1024)
         compressed_mb = masks_output.stat().st_size / (1024 * 1024)
         ratio = original_mb / compressed_mb if compressed_mb > 0 else 0
