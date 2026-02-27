@@ -39,6 +39,35 @@ from .dataset import TongueSegDataset
 from .unet import build_model, count_parameters
 
 
+# ── ROI check ─────────────────────────────────────────────────────────────────
+
+
+def _check_rois(dataset_dir: Path) -> None:
+    """Read export.json and report ROI status for every referenced video."""
+    export_json = dataset_dir / "export.json"
+    if not export_json.exists():
+        print(f"ROI check: {export_json} not found — no ROI info available")
+        return
+
+    data = json.loads(export_json.read_text(encoding="utf-8"))
+    rois: dict = data.get("rois", {})
+    frames: dict = data.get("frames", {})
+
+    # Unique videos referenced by the labeled frames
+    videos = {v["video"] for v in frames.values() if "video" in v}
+
+    print("ROI check:")
+    for video in sorted(videos):
+        roi = rois.get(video)
+        if roi:
+            print(
+                f"  [OK]  {video}\n"
+                f"        x={roi['x']} y={roi['y']} {roi['w']}x{roi['h']} px"
+            )
+        else:
+            print(f"  [MISSING]  {video}")
+
+
 # ── Image size inference ───────────────────────────────────────────────────────
 
 
@@ -239,6 +268,7 @@ class TrainSettings(BaseSettings):
         train_ds = TongueSegDataset(dataset_dir, train=True, **shared_kwargs)
         val_ds = TongueSegDataset(dataset_dir, train=False, **shared_kwargs)
         print(f"Train: {len(train_ds)} samples   Val: {len(val_ds)} samples")
+        _check_rois(dataset_dir)
 
         train_loader = DataLoader(
             train_ds,
