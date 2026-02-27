@@ -88,8 +88,9 @@ class AnnotationCanvas(QGraphicsScene):
         annotations: list | None = None,
         polygon_in_progress: list | None = None,
         canvas_offset: tuple[float, float] = (0.0, 0.0),
+        crop_roi=None,
     ) -> None:
-        """Rebuild SAM2 overlays and user annotations.
+        """Rebuild SAM2 overlays, crop ROI, and user annotations.
 
         Parameters
         ----------
@@ -98,10 +99,14 @@ class AnnotationCanvas(QGraphicsScene):
         polygon_in_progress:
             list of ``[x, y]`` full-frame points currently being placed.
         canvas_offset:
-            ``(ox, oy)`` to subtract from full-frame coords before drawing
-            (equals ``roi.x, roi.y`` when a crop-ROI is active).
+            ``(ox, oy)`` to subtract from full-frame coords before drawing.
+        crop_roi:
+            optional ``CropROI`` to draw as a thin overlay rectangle.
         """
         self._clear_overlays()
+
+        if crop_roi is not None:
+            self._draw_crop_roi(crop_roi)
 
         if sam2_frame_state is not None:
             self._draw_sam2_overlays(
@@ -172,6 +177,14 @@ class AnnotationCanvas(QGraphicsScene):
         if show_masks and fs.current_mask is not None:
             alpha = int(mask_alpha * 255)
             self._draw_mask_overlay(fs.current_mask, QColor(255, 0, 0, alpha))
+
+    def _draw_crop_roi(self, roi) -> None:
+        """Draw the crop ROI as a thin yellow rectangle overlay."""
+        pen = _make_pen(QColor("#FFFF00"), 1.0)
+        item = self.addRect(
+            QRectF(roi.x, roi.y, roi.w, roi.h), pen, QBrush(Qt.BrushStyle.NoBrush)
+        )
+        self._add(item, _Z_PROMPTS)
 
     def _draw_mask_overlay(self, mask: np.ndarray, color: QColor) -> None:
         """Render mask as colored polygon contours without outline."""

@@ -2,19 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import math
 import os
-import shutil
 import sys
 import traceback
 from pathlib import Path
 from typing import Optional
 
-import cv2
 import numpy as np
-from PIL import Image
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -47,13 +42,18 @@ from PySide6.QtWidgets import (
 )
 
 from .canvas import AnnotationCanvas
+from .dataset import DatasetStore
 from .io import load_roi_json, save_roi_json
-from .models import Annotation, AppState, CropROI, SAM2FrameState, VideoSettings
+from .models import Annotation, AppState, SAM2FrameState, VideoSettings
+from .tools import (
+    AnnotationPointTool,
+    AnnotationPolygonTool,
+    CropTool,
+    SAM2BoxTool,
+    SAM2PointTool,
+    Tool,
+)
 from .video import VideoManager
-
-
-def _dist(x0: float, y0: float, x1: float, y1: float) -> float:
-    return math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
 
 
 class FrameListItem(QWidget):
@@ -72,7 +72,7 @@ class FrameListItem(QWidget):
         label = QLabel(f"Frame {frame_index}")
         layout.addWidget(label, stretch=1)
 
-        delete_btn = QPushButton("🗑")
+        delete_btn = QPushButton("X")
         delete_btn.setFixedSize(24, 24)
         delete_btn.setStyleSheet("QPushButton { font-size: 14px; padding: 0; }")
         delete_btn.clicked.connect(lambda: self.delete_clicked.emit(self.frame_index))
@@ -185,23 +185,26 @@ class MainWindow(QMainWindow):
         self._vm: Optional[VideoManager] = None
         self._img_w = 0
         self._img_h = 0
-        self._crop_mode = False  # Whether we're in crop ROI selection mode
-        self._crop_start: Optional[tuple[float, float]] = None
         self._roi_hidden = (
             False  # Whether to hide ROI visualization (but keep the record)
         )
-        self._crop_rect_item = None  # Visual feedback rectangle during crop selection
 
-        # Annotation pick state
-        self._annotation_mode: Optional[str] = None  # "point" | "polygon" | None
-        self._polygon_in_progress: list[list[float]] = []
+        # Active mouse tool (Strategy pattern)
+        self._active_tool: Tool | None = None
 
         # SAM2 loading worker / dialog (kept alive during async load)
         self._sam2_worker: Optional[_Worker] = None
         self._sam2_loading_dialog = None
 
+        # Track currently displayed frame for save-on-leave
+        self._last_displayed_fi: Optional[int] = None
+
         # Load ROIs from roi.json
         self.state.crop_rois = load_roi_json()
+
+        # Dataset store
+        self.dataset = DatasetStore()
+        self.dataset.frame_removed.connect(self._on_dataset_frame_removed)
 
         # UI
         self._build_ui()
@@ -248,29 +251,10 @@ class MainWindow(QMainWindow):
 
     def _build_toolbar(self) -> None:
         """Simplified toolbar."""
-        # ROI Size Configuration
-        self.toolbar.addWidget(QLabel("ROI Size:"))
-
-        self.roi_width_spin = QSpinBox()
-        self.roi_width_spin.setRange(16, 2048)
-        self.roi_width_spin.setValue(64)
-        self.roi_width_spin.setPrefix("W: ")
-        self.roi_width_spin.setToolTip("ROI width in pixels")
-        self.toolbar.addWidget(self.roi_width_spin)
-
-        self.roi_height_spin = QSpinBox()
-        self.roi_height_spin.setRange(16, 2048)
-        self.roi_height_spin.setValue(64)
-        self.roi_height_spin.setPrefix("H: ")
-        self.roi_height_spin.setToolTip("ROI height in pixels")
-        self.toolbar.addWidget(self.roi_height_spin)
-
-        self.toolbar.addSeparator()
-
         # ROI Controls
-        crop_btn = QPushButton("Set Crop ROI")
+        crop_btn = QPushButton("Draw ROI")
         crop_btn.setCheckable(True)
-        crop_btn.setToolTip("Click to place ROI at cursor position")
+        crop_btn.setToolTip("Drag to draw crop ROI rectangle")
         crop_btn.clicked.connect(self._toggle_crop_mode)
         self.toolbar.addWidget(crop_btn)
         self._crop_btn = crop_btn
@@ -416,7 +400,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.btn_sam2)
 
         hint = QLabel(
-            "Click: positive point\\nCtrl+click: negative point\\nShift+click: box mode"
+            "Click: positive point\nCtrl+click: negative point\nRight-click: remove point"
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -474,8 +458,9 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(
             QPushButton(
-                "Add Propagated to Labeled",
+                "Accept Propagated",
                 clicked=self._sam2_add_propagated_to_labeled,
+                toolTip="Export propagated masks to dataset and add frames to label stack",
             )
         )
         layout.addWidget(
@@ -488,6 +473,7 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(QLabel("Propagated frames:"))
         self.sam2_prop_list = QListWidget()
+        self.sam2_prop_list.itemClicked.connect(self._on_prop_item_clicked)
         layout.addWidget(self.sam2_prop_list)
 
         return w
@@ -716,9 +702,34 @@ class MainWindow(QMainWindow):
             self.frame_slider.setValue(value)
             self._decode_current_frame()
 
+    def _save_prompted_frame(self, fi: Optional[int] = None) -> None:
+        """Export a frame to dataset if it has user prompts and a mask."""
+        vs = self._active_video()
+        if vs is None or self._vm is None:
+            return
+        if fi is None:
+            fi = self._last_displayed_fi
+        if fi is None:
+            return
+        frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
+        fs = frame_states.get(fi)
+        if fs is None or fs.current_mask is None:
+            return
+        # Only save frames the user actively prompted (not propagated)
+        if not fs.pos_points and not fs.neg_points and fs.box is None:
+            return
+        frame = self._vm.get_frame(fi)
+        if frame is None:
+            return
+        roi = self.state.crop_rois.get(vs.video_path)
+        self.dataset.save_frame(fi, vs.video_path, frame, fs.current_mask, roi)
+
     def _decode_current_frame(self) -> None:
         if self._vm is None:
             return
+
+        # Save the frame we're leaving (if it has prompts)
+        self._save_prompted_frame()
 
         fi = self._current_frame_index()
         if fi is None:
@@ -728,14 +739,9 @@ class MainWindow(QMainWindow):
         if frame is None:
             return
 
-        # Apply crop ROI for visualization if configured (unless hidden)
-        vs = self._active_video()
-        if vs and vs.video_path in self.state.crop_rois and not self._roi_hidden:
-            roi = self.state.crop_rois[vs.video_path]
-            frame = frame[roi.y : roi.y + roi.h, roi.x : roi.x + roi.w].copy()
-
         self.canvas.set_image(frame)
         self._refresh_canvas()
+        self._last_displayed_fi = fi
 
         # Update spinbox
         self.frame_spinbox.blockSignals(True)
@@ -916,22 +922,23 @@ class MainWindow(QMainWindow):
     # ======================================================================
 
     def _toggle_crop_mode(self) -> None:
-        self._crop_mode = self._crop_btn.isChecked()
-        if self._crop_mode:
-            roi_w = self.roi_width_spin.value()
-            roi_h = self.roi_height_spin.value()
-            self.statusBar().showMessage(
-                f"Crop ROI mode: Click to place {roi_w}×{roi_h} region", 0
-            )
+        if self._crop_btn.isChecked():
+            if self._active_tool:
+                self._active_tool.deactivate()
+            self._active_tool = CropTool(self)
+            self._active_tool.activate()
+            # Uncheck annotation buttons
+            self.btn_pick_point.setChecked(False)
+            self.btn_pick_polygon.setChecked(False)
+            self.ann_polygon_hint.setVisible(False)
         else:
-            self.statusBar().showMessage("Crop ROI mode disabled", 2000)
-            self._clear_crop_preview()
+            self.restore_default_tool()
 
     def _toggle_hide_roi(self) -> None:
         self._roi_hidden = self._hide_roi_btn.isChecked()
-        self._decode_current_frame()
-        status = "hidden (full frame)" if self._roi_hidden else "visible (cropped)"
-        self.statusBar().showMessage(f"ROI visualization {status}", 2000)
+        self._refresh_canvas()
+        status = "hidden" if self._roi_hidden else "visible"
+        self.statusBar().showMessage(f"ROI overlay {status}", 2000)
 
     def _clear_roi(self) -> None:
         vs = self._active_video()
@@ -941,7 +948,7 @@ class MainWindow(QMainWindow):
         if vs.video_path in self.state.crop_rois:
             del self.state.crop_rois[vs.video_path]
             save_roi_json(self.state.crop_rois)
-            self._decode_current_frame()
+            self._refresh_canvas()
             self.statusBar().showMessage(f"Cleared ROI for {vs.video_path}", 3000)
         else:
             self.statusBar().showMessage("No ROI set for current video", 2000)
@@ -951,11 +958,7 @@ class MainWindow(QMainWindow):
     # ======================================================================
 
     def _canvas_offset(self) -> tuple[float, float]:
-        """Return (roi.x, roi.y) when a crop-ROI is active, else (0, 0)."""
-        vs = self._active_video()
-        if vs and vs.video_path in self.state.crop_rois and not self._roi_hidden:
-            roi = self.state.crop_rois[vs.video_path]
-            return float(roi.x), float(roi.y)
+        """Canvas offset — always (0, 0) since we show the full frame."""
         return 0.0, 0.0
 
     def _canvas_to_fullframe(self, x: float, y: float) -> tuple[float, float]:
@@ -964,38 +967,33 @@ class MainWindow(QMainWindow):
 
     def _set_annotation_mode(self, mode: str) -> None:
         """Toggle into *mode* (``"point"`` or ``"polygon"``), or cancel if already active."""
-        if self._annotation_mode == mode:
-            self._cancel_annotation_mode()
+        # Toggle off if already in this mode
+        if (mode == "point" and isinstance(self._active_tool, AnnotationPointTool)) or (
+            mode == "polygon" and isinstance(self._active_tool, AnnotationPolygonTool)
+        ):
+            self.restore_default_tool()
             return
-        self._annotation_mode = mode
-        self._polygon_in_progress = []
+
+        # Deactivate current tool, activate new one
+        if self._active_tool:
+            self._active_tool.deactivate()
+
+        if mode == "point":
+            self._active_tool = AnnotationPointTool(self)
+        elif mode == "polygon":
+            self._active_tool = AnnotationPolygonTool(self)
+
+        if self._active_tool:
+            self._active_tool.activate()
+
+        # Update button states
+        self._crop_btn.setChecked(False)
         self.btn_pick_point.setChecked(mode == "point")
         self.btn_pick_polygon.setChecked(mode == "polygon")
         self.ann_polygon_hint.setVisible(mode == "polygon")
-        hint = "Click canvas to place point" if mode == "point" else "Click to add vertices; right-click to finish"
-        self.statusBar().showMessage(hint, 0)
 
     def _cancel_annotation_mode(self) -> None:
-        self._annotation_mode = None
-        self._polygon_in_progress = []
-        self.btn_pick_point.setChecked(False)
-        self.btn_pick_polygon.setChecked(False)
-        self.ann_polygon_hint.setVisible(False)
-        self.statusBar().showMessage("Annotation mode cancelled", 2000)
-        self._refresh_canvas()
-
-    def _finalize_polygon(self) -> None:
-        if len(self._polygon_in_progress) < 3:
-            self.statusBar().showMessage("Need at least 3 points for a polygon", 2000)
-            return
-        label = self.ann_label_edit.text().strip() or "annotation"
-        self._store_annotation(label, "polygon", list(self._polygon_in_progress))
-        self._polygon_in_progress = []
-        self._annotation_mode = None
-        self.btn_pick_polygon.setChecked(False)
-        self.ann_polygon_hint.setVisible(False)
-        self.statusBar().showMessage(f"Saved polygon annotation '{label}'", 3000)
-        self._refresh_canvas()
+        self.restore_default_tool()
 
     def _store_annotation(self, label: str, kind: str, pts: list[list[float]]) -> None:
         vs = self._active_video()
@@ -1019,7 +1017,7 @@ class MainWindow(QMainWindow):
             row_l.setContentsMargins(4, 1, 4, 1)
             row_l.setSpacing(6)
             row_l.addWidget(QLabel(label_text), stretch=1)
-            del_btn = QPushButton("🗑")
+            del_btn = QPushButton("X")
             del_btn.setFixedSize(24, 22)
             del_btn.setStyleSheet("QPushButton { font-size: 13px; padding: 0; }")
             del_btn.clicked.connect(lambda _=False, idx=i: self._delete_annotation(idx))
@@ -1040,6 +1038,79 @@ class MainWindow(QMainWindow):
             self._refresh_canvas()
 
     # ======================================================================
+    # ToolContext implementation
+    # ======================================================================
+
+    @property
+    def vm(self) -> Optional[VideoManager]:
+        return self._vm
+
+    def active_video(self) -> Optional[VideoSettings]:
+        return self._active_video()
+
+    def current_frame_index(self) -> Optional[int]:
+        return self._current_frame_index()
+
+    def canvas_to_fullframe(self, x: float, y: float) -> tuple[float, float]:
+        return self._canvas_to_fullframe(x, y)
+
+    def canvas_offset(self) -> tuple[float, float]:
+        return self._canvas_offset()
+
+    def get_sam2_frame_state(self) -> Optional[SAM2FrameState]:
+        return self._get_sam2_frame_state()
+
+    def sam2_predict(self) -> None:
+        self._sam2_predict()
+
+    def refresh_canvas(self) -> None:
+        self._refresh_canvas()
+
+    def refresh_stack_list(self) -> None:
+        self._refresh_stack_list()
+
+    def refresh_annotations_list(self) -> None:
+        self._refresh_annotations_list()
+
+    def decode_current_frame(self) -> None:
+        self._decode_current_frame()
+
+    def status(self, msg: str, timeout: int = 2000) -> None:
+        self.statusBar().showMessage(msg, timeout)
+
+    def ann_label_text(self) -> str:
+        return self.ann_label_edit.text().strip() or "annotation"
+
+    def store_annotation(self, label: str, kind: str, pts: list[list[float]]) -> None:
+        self._store_annotation(label, kind, pts)
+
+    def restore_default_tool(self) -> None:
+        """Deactivate the current tool and restore the default."""
+        if self._active_tool:
+            self._active_tool.deactivate()
+        if self.state.sam2_predictor is not None:
+            if self.state.sam2_draw_box_mode:
+                self._active_tool = SAM2BoxTool(self)
+            else:
+                self._active_tool = SAM2PointTool(self)
+        else:
+            self._active_tool = None
+        # Reset mode buttons
+        self._crop_btn.setChecked(False)
+        self.btn_pick_point.setChecked(False)
+        self.btn_pick_polygon.setChecked(False)
+        self.ann_polygon_hint.setVisible(False)
+
+    # ======================================================================
+    # Dataset signal handlers
+    # ======================================================================
+
+    def _on_dataset_frame_removed(self, frame_idx: int, video_path: str) -> None:
+        self._refresh_sam2_prop_list()
+        if self._current_frame_index() == frame_idx:
+            self._refresh_canvas()
+
+    # ======================================================================
     # Mouse handlers
     # ======================================================================
 
@@ -1050,141 +1121,16 @@ class MainWindow(QMainWindow):
         button: Qt.MouseButton,
         modifiers: Qt.KeyboardModifiers,
     ) -> None:
-        # ── Annotation picking ────────────────────────────────────────────
-        if self._annotation_mode == "point" and button == Qt.MouseButton.LeftButton:
-            label = self.ann_label_edit.text().strip() or "annotation"
-            fx, fy = self._canvas_to_fullframe(x, y)
-            self._store_annotation(label, "point", [[fx, fy]])
-            self._annotation_mode = None
-            self.btn_pick_point.setChecked(False)
-            self.statusBar().showMessage(f"Saved point annotation '{label}'", 3000)
-            return
-
-        if self._annotation_mode == "polygon":
-            if button == Qt.MouseButton.LeftButton:
-                fx, fy = self._canvas_to_fullframe(x, y)
-                self._polygon_in_progress.append([fx, fy])
-                self._refresh_canvas()
-                self.statusBar().showMessage(
-                    f"Polygon: {len(self._polygon_in_progress)} vertices — right-click to finish", 0
-                )
-                return
-            if button == Qt.MouseButton.RightButton:
-                self._finalize_polygon()
-                return
-
-        if self._crop_mode:
-            # Place ROI with configured dimensions
-            roi_w = self.roi_width_spin.value()
-            roi_h = self.roi_height_spin.value()
-
-            # Center ROI at click position
-            roi_x = int(x - roi_w / 2)
-            roi_y = int(y - roi_h / 2)
-
-            # Clamp to frame boundaries
-            if self._vm:
-                frame = self._vm.get_frame(self._current_frame_index())
-                if frame is not None:
-                    frame_h, frame_w = frame.shape[:2]
-                    roi_x = max(0, min(roi_x, frame_w - roi_w))
-                    roi_y = max(0, min(roi_y, frame_h - roi_h))
-
-            vs = self._active_video()
-            if vs:
-                roi = CropROI(x=roi_x, y=roi_y, w=roi_w, h=roi_h)
-                self.state.crop_rois[vs.video_path] = roi
-                save_roi_json(self.state.crop_rois)
-                self.statusBar().showMessage(
-                    f"Crop ROI set: {roi_w}×{roi_h} at ({roi_x}, {roi_y})", 5000
-                )
-
-                # Refresh display
-                self._decode_current_frame()
-
-            self._crop_btn.setChecked(False)
-            self._crop_mode = False
-            self._clear_crop_preview()
-            return
-
-        # SAM2 point prompting
-        if self.state.sam2_predictor is not None:
-            vs = self._active_video()
-            fi = self._current_frame_index()
-            if vs and fi is not None:
-                fs = self._get_sam2_frame_state()
-                if fs is None:
-                    return
-
-                # Right click: delete nearby point
-                if button == Qt.MouseButton.RightButton:
-                    for pts_list in [fs.pos_points, fs.neg_points]:
-                        for i, pt in enumerate(pts_list):
-                            if _dist(x, y, pt[0], pt[1]) < 15:  # Larger radius for easier deletion
-                                pts_list.pop(i)
-                                self._sam2_predict()
-                                self.statusBar().showMessage("Deleted point", 1000)
-                                return
-                    self.statusBar().showMessage("No point near click", 1000)
-                    return
-
-                # Left click: add new point
-                if button == Qt.MouseButton.LeftButton:
-                    is_negative = modifiers & Qt.KeyboardModifier.ControlModifier
-                    if is_negative:
-                        fs.neg_points.append((x, y))
-                        self.statusBar().showMessage("Added negative point (red)", 2000)
-                    else:
-                        fs.pos_points.append((x, y))
-                        self.statusBar().showMessage("Added positive point (green)", 2000)
-
-                    # Auto-add this frame to label stack
-                    label_stack = self.state.label_stack.setdefault(vs.video_path, [])
-                    if fi not in label_stack:
-                        label_stack.append(fi)
-                        label_stack.sort()
-                        self._refresh_stack_list()
-                        self.statusBar().showMessage(f"Added frame {fi} to label stack", 2000)
-
-                    self._sam2_predict()
+        if self._active_tool:
+            self._active_tool.on_press(x, y, button, modifiers)
 
     def _on_mouse_release(self, x: float, y: float, button: Qt.MouseButton) -> None:
-        pass  # ROI placement now happens on press
+        if self._active_tool:
+            self._active_tool.on_release(x, y, button)
 
     def _on_mouse_move(self, x: float, y: float) -> None:
-        # Show crop preview if in crop mode
-        if self._crop_mode:
-            self._draw_crop_preview(x, y)
-
-    def _draw_crop_preview(self, x: float, y: float) -> None:
-        """Draw ROI rectangle preview centered at cursor."""
-        from PySide6.QtCore import QRectF
-        from PySide6.QtGui import QPen, QColor
-        from PySide6.QtCore import Qt
-
-        # Remove old preview
-        self._clear_crop_preview()
-
-        roi_w = self.roi_width_spin.value()
-        roi_h = self.roi_height_spin.value()
-
-        # Center ROI at cursor
-        rect_x = x - roi_w / 2
-        rect_y = y - roi_h / 2
-
-        # Draw dashed yellow rectangle
-        pen = QPen(QColor("#FFFF00"), 2.0)
-        pen.setStyle(Qt.PenStyle.DashLine)
-        self._crop_rect_item = self.canvas.addRect(
-            QRectF(rect_x, rect_y, roi_w, roi_h), pen
-        )
-        self._crop_rect_item.setZValue(10.0)  # Draw on top
-
-    def _clear_crop_preview(self) -> None:
-        """Remove crop preview rectangle."""
-        if self._crop_rect_item is not None:
-            self.canvas.removeItem(self._crop_rect_item)
-            self._crop_rect_item = None
+        if self._active_tool:
+            self._active_tool.on_move(x, y)
 
     # ======================================================================
     # Canvas refresh
@@ -1201,18 +1147,23 @@ class MainWindow(QMainWindow):
         
         # Load mask from dataset if not in memory
         if sam2_fs and sam2_fs.current_mask is None and vs is not None:
-            loaded_mask = self._load_mask_from_dataset(fi, vs.video_path)
+            loaded_mask = self.dataset.load_mask(fi, vs.video_path)
             if loaded_mask is not None:
                 sam2_fs.current_mask = loaded_mask
 
+        polygon_verts = (
+            self._active_tool.polygon_in_progress if self._active_tool else None
+        )
+        roi = self.state.crop_rois.get(vs.video_path) if not self._roi_hidden else None
         self.canvas.refresh_annotations(
             sam2_frame_state=sam2_fs,
             show_sam_points=self.state.show_sam_points,
             show_sam_masks=self.state.show_sam_masks,
             sam_mask_alpha=self.state.sam_mask_alpha,
             annotations=self.state.annotations.get(vs.video_path, []),
-            polygon_in_progress=self._polygon_in_progress or None,
+            polygon_in_progress=polygon_verts,
             canvas_offset=self._canvas_offset(),
+            crop_roi=roi,
         )
 
     # ======================================================================
@@ -1231,159 +1182,14 @@ class MainWindow(QMainWindow):
 
         return frame_states[fi]
 
-    def _get_dataset_root(self) -> Path:
-        """Get root directory for dataset export."""
-        return Path("labeled-data")
-
-    @staticmethod
-    def _make_frame_id(frame_idx: int, video_path: str) -> str:
-        """Return a collision-safe frame ID: {idx:06d}_{sha256(video_path)[:8].hex()}."""
-        digest = hashlib.sha256(video_path.encode()).digest()[:8].hex()
-        return f"{frame_idx:06d}_{digest}"
-
-    def _load_mask_from_dataset(self, frame_idx: int, video_path: str) -> Optional[np.ndarray]:
-        """Load mask for a frame from the exported dataset.
-
-        The mask on disk is cropped to the ROI (if one exists).  We embed it
-        back into a full-frame zero canvas so that the canvas overlay is
-        positioned correctly in scene (full-frame) coordinates.
-        """
-        dataset_root = self._get_dataset_root()
-        seg_class_dir = dataset_root / "SegmentationClass"
-        frame_id = self._make_frame_id(frame_idx, video_path)
-        mask_path = seg_class_dir / f"{frame_id}.png"
-
-        if not mask_path.exists():
-            return None
-
-        try:
-            mask_rgb = np.array(Image.open(mask_path))
-            mask_binary = np.any(mask_rgb > 0, axis=-1).astype(np.float32)
-
-            # If a ROI was applied at export time the saved mask is cropped.
-            # Expand it back to full-frame so canvas coordinates are correct.
-            roi = self.state.crop_rois.get(video_path)
-            if roi is not None and self._vm is not None:
-                full_mask = np.zeros((self._vm.height, self._vm.width), dtype=np.float32)
-                mh, mw = mask_binary.shape[:2]
-                full_mask[roi.y : roi.y + mh, roi.x : roi.x + mw] = mask_binary
-                return full_mask
-
-            return mask_binary
-        except Exception as e:
-            print(f"Failed to load mask from {mask_path}: {e}")
-            return None
-
-    def _export_single_frame(self, frame_idx: int, mask: np.ndarray) -> bool:
-        """Export a single frame and its mask to VOC format.
-        
-        Returns True if successful, False otherwise.
-        """
-        if self._vm is None:
-            return False
-        
-        vs = self._active_video()
-        if vs is None:
-            return False
-        
-        try:
-            dataset_root = self._get_dataset_root()
-            jpeg_dir = dataset_root / "JPEGImages"
-            seg_class_dir = dataset_root / "SegmentationClass"
-            seg_obj_dir = dataset_root / "SegmentationObject"
-            imageset_dir = dataset_root / "ImageSets" / "Segmentation"
-            default_file = imageset_dir / "default.txt"
-
-            for d in [jpeg_dir, seg_class_dir, seg_obj_dir, imageset_dir]:
-                d.mkdir(parents=True, exist_ok=True)
-
-            # Compute collision-safe frame ID
-            frame_id = self._make_frame_id(frame_idx, vs.video_path)
-
-            # Get raw frame
-            frame = self._vm.get_frame(frame_idx)
-            if frame is None:
-                return False
-
-            # Apply ROI crop if available for this video
-            roi = self.state.crop_rois.get(vs.video_path)
-            if roi is not None:
-                x, y, w, h = roi.x, roi.y, roi.w, roi.h
-                frame_h, frame_w = frame.shape[:2]
-                x = max(0, min(x, frame_w - 1))
-                y = max(0, min(y, frame_h - 1))
-                w = min(w, frame_w - x)
-                h = min(h, frame_h - y)
-                frame = frame[y : y + h, x : x + w]
-
-            # Save cropped frame
-            jpeg_path = jpeg_dir / f"{frame_id}.jpg"
-            cv2.imwrite(str(jpeg_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-
-            # Build and crop mask
-            TONGUE_COLOR = (250, 50, 83)
-            if mask is not None:
-                if roi is not None:
-                    cropped_mask = mask[y : y + h, x : x + w]
-                else:
-                    cropped_mask = mask
-                mask_rgb = np.zeros((cropped_mask.shape[0], cropped_mask.shape[1], 3), dtype=np.uint8)
-                mask_binary = (cropped_mask > 0).astype(np.uint8)
-                mask_rgb[mask_binary == 1] = TONGUE_COLOR
-            else:
-                mask_rgb = np.zeros((frame.shape[0], frame.shape[1], 3), dtype=np.uint8)
-
-            # Save masks
-            seg_class_path = seg_class_dir / f"{frame_id}.png"
-            Image.fromarray(mask_rgb).save(seg_class_path)
-
-            seg_obj_path = seg_obj_dir / f"{frame_id}.png"
-            shutil.copy(seg_class_path, seg_obj_path)
-
-            # Update default.txt
-            existing_ids = set()
-            if default_file.exists():
-                with open(default_file, "r", encoding="utf-8") as f:
-                    existing_ids = {line.strip() for line in f if line.strip()}
-
-            existing_ids.add(frame_id)
-            with open(default_file, "w", encoding="utf-8") as f:
-                for fid in sorted(existing_ids):
-                    f.write(f"{fid}\n")
-
-            # Update export.json (frames + rois sections)
-            export_path = dataset_root / "export.json"
-            export_data: dict = {"frames": {}, "rois": {}, "annotations": {}}
-            if export_path.exists():
-                try:
-                    export_data = json.loads(export_path.read_text(encoding="utf-8"))
-                    export_data.setdefault("frames", {})
-                    export_data.setdefault("rois", {})
-                    export_data.setdefault("annotations", {})
-                except Exception:
-                    pass
-            export_data["frames"][frame_id] = {
-                "video": vs.video_path,
-                "frame_index": frame_idx,
-            }
-            if roi is not None:
-                export_data["rois"][vs.video_path] = roi.model_dump()
-            tmp = export_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(export_data, indent=2), encoding="utf-8")
-            os.replace(tmp, export_path)
-
-            return True
-            
-        except Exception as e:
-            print(f"Failed to export frame {frame_idx}: {e}")
-            traceback.print_exc()
-            return False
-
     def _toggle_sam2(self) -> None:
         if self.state.sam2_predictor is not None:
             # Disable SAM2
             self.state.sam2_predictor = None
             self.btn_sam2.setText("Enable SAM2")
+            if isinstance(self._active_tool, (SAM2PointTool, SAM2BoxTool)):
+                self._active_tool.deactivate()
+                self._active_tool = None
             self.statusBar().showMessage("SAM2 disabled", 2000)
         else:
             # Show non-cancellable progress dialog while model loads
@@ -1421,6 +1227,7 @@ class MainWindow(QMainWindow):
         self.state.sam2_predictor = pred
         self.btn_sam2.setText("Disable SAM2")
         self.btn_sam2.setEnabled(True)
+        self._active_tool = SAM2PointTool(self)
         self.statusBar().showMessage("SAM2 ready", 3000)
 
     def _on_sam2_load_error(self, err: str) -> None:
@@ -1433,6 +1240,12 @@ class MainWindow(QMainWindow):
 
     def _sam2_toggle_draw_box(self) -> None:
         self.state.sam2_draw_box_mode = self.btn_sam2_draw_box.isChecked()
+        # Switch tool if currently in SAM2 mode
+        if isinstance(self._active_tool, (SAM2PointTool, SAM2BoxTool)):
+            if self.state.sam2_draw_box_mode:
+                self._active_tool = SAM2BoxTool(self)
+            else:
+                self._active_tool = SAM2PointTool(self)
 
     def _sam2_predict(self) -> None:
         if self.state.sam2_predictor is None:
@@ -1461,11 +1274,6 @@ class MainWindow(QMainWindow):
                 neg_points=neg_points,
             )
             fs.current_mask = mask
-            
-            # Immediately export to dataset
-            if self._export_single_frame(fi, mask):
-                self.statusBar().showMessage(f"Saved mask for frame {fi}", 1000)
-            
             self._refresh_canvas()
         except Exception as e:
             self.statusBar().showMessage(f"SAM2 prediction failed: {e}", 5000)
@@ -1484,14 +1292,19 @@ class MainWindow(QMainWindow):
         vs = self._active_video()
         if vs:
             frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
-            for fs in frame_states.values():
-                fs.current_mask = None
+            self.dataset.blockSignals(True)
+            for fi, fs in list(frame_states.items()):
+                if fs.current_mask is not None:
+                    self.dataset.remove_frame(fi, vs.video_path)
+                    fs.current_mask = None
+            self.dataset.blockSignals(False)
             self._refresh_sam2_prop_list()
+            self._refresh_canvas()
 
     def _sam2_add_propagated_to_labeled(self) -> None:
-        """Add all propagated frames to the label stack and clear propagation."""
+        """Export propagated frames to dataset."""
         vs = self._active_video()
-        if vs is None:
+        if vs is None or self._vm is None:
             return
 
         frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
@@ -1500,31 +1313,20 @@ class MainWindow(QMainWindow):
         ]
 
         if not propagated_frames:
-            self.statusBar().showMessage("No propagated frames to add", 2000)
+            self.statusBar().showMessage("No propagated frames to accept", 2000)
             return
 
-        # Add to label stack
-        stack = self.state.label_stack.setdefault(vs.video_path, [])
-        new_frames = [fi for fi in propagated_frames if fi not in stack]
-        stack.extend(new_frames)
-
-        # Clear propagated frames
+        roi = self.state.crop_rois.get(vs.video_path)
+        exported = 0
         for fi in propagated_frames:
-            frame_states[fi].current_mask = None
-
-        # Refresh UI
-        self._refresh_stack_list()
-        self._refresh_sam2_prop_list()
-
-        # Update subsampled indices if in "only label frames" mode
-        if self.only_label_frames_cb.isChecked():
-            self.state.subsampled_indices = sorted(stack)
-            self.frame_slider.setMaximum(len(self.state.subsampled_indices) - 1)
-            self.frame_spinbox.setMaximum(len(self.state.subsampled_indices) - 1)
-            self.total_label.setText(f"/ {len(self.state.subsampled_indices)}")
+            mask = frame_states[fi].current_mask
+            if mask is not None:
+                frame = self._vm.get_frame(fi)
+                if frame is not None and self.dataset.save_frame(fi, vs.video_path, frame, mask, roi):
+                    exported += 1
 
         self.statusBar().showMessage(
-            f"Added {len(new_frames)} propagated frames to label stack", 3000
+            f"Exported {exported} frames to dataset", 3000
         )
 
     def _sam2_propagate(self) -> None:
@@ -1594,9 +1396,6 @@ class MainWindow(QMainWindow):
                 if next_fi not in frame_states:
                     frame_states[next_fi] = SAM2FrameState()
                 frame_states[next_fi].current_mask = mask
-                
-                # Export to dataset immediately
-                self._export_single_frame(next_fi, mask)
 
             progress.close()
             self._refresh_sam2_prop_list()
@@ -1656,6 +1455,7 @@ class MainWindow(QMainWindow):
         progress.show()
         QApplication.processEvents()
 
+        roi = self.state.crop_rois.get(vs.video_path)
         exported_count = 0
         try:
             for i, fi in enumerate(frames_with_prompts):
@@ -1679,7 +1479,8 @@ class MainWindow(QMainWindow):
                         neg_points=neg_points,
                     )
                     fs.current_mask = mask
-                    if self._export_single_frame(fi, mask):
+                    frame = self._vm.get_frame(fi) if self._vm else None
+                    if frame is not None and self.dataset.save_frame(fi, vs.video_path, frame, mask, roi):
                         exported_count += 1
                 except Exception as e:
                     print(f"Failed prediction for frame {fi}: {e}")
@@ -1712,8 +1513,21 @@ class MainWindow(QMainWindow):
                 self.sam2_prop_list.addItem(item)
                 self.sam2_prop_list.setItemWidget(item, widget)
 
+    def _on_prop_item_clicked(self, item: QListWidgetItem) -> None:
+        widget = self.sam2_prop_list.itemWidget(item)
+        if widget is None:
+            return
+        fi = widget.frame_index
+        try:
+            pos = self.state.subsampled_indices.index(fi)
+            self.state.current_frame_pos = pos
+            self.frame_slider.setValue(pos)
+            self._decode_current_frame()
+        except ValueError:
+            self.statusBar().showMessage(f"Frame {fi} not in current view mode", 2000)
+
     def _delete_from_sam2_frames(self, frame_index: int) -> None:
-        """Remove a frame from SAM2 propagated frames."""
+        """Remove a frame from SAM2 propagated frames and delete exported files."""
         vs = self._active_video()
         if vs is None:
             return
@@ -1721,10 +1535,7 @@ class MainWindow(QMainWindow):
         frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
         if frame_index in frame_states:
             del frame_states[frame_index]
-            self._refresh_sam2_prop_list()
-            # Also refresh canvas if we're currently viewing this frame
-            if self._current_frame_index() == frame_index:
-                self._refresh_canvas()
+            self.dataset.remove_frame(frame_index, vs.video_path)
             self.statusBar().showMessage(f"Removed SAM2 frame {frame_index}", 2000)
 
     def _on_sam_show_points_toggled(self, checked: bool) -> None:
@@ -1746,7 +1557,7 @@ class MainWindow(QMainWindow):
 
     def _export_dataset(self) -> None:
         """Export all label-stack frames to VOC format.
-        
+
         Note: Frames are also auto-exported when SAM2 masks are created.
         This function is useful for batch exports or re-exports.
         """
@@ -1768,6 +1579,7 @@ class MainWindow(QMainWindow):
 
         try:
             frame_states = self.state.sam2_frame_states.get(vs.video_path, {})
+            roi = self.state.crop_rois.get(vs.video_path)
             exported_count = 0
 
             for i, fi in enumerate(stack):
@@ -1785,59 +1597,30 @@ class MainWindow(QMainWindow):
                     if fs.current_mask is not None:
                         mask = fs.current_mask
                     else:
-                        # Try loading from dataset
-                        mask = self._load_mask_from_dataset(fi, vs.video_path)
-                        if mask is not None:
-                            fs.current_mask = mask
+                        loaded = self.dataset.load_mask(fi, vs.video_path)
+                        if loaded is not None:
+                            mask = loaded
 
-                # Export using helper function
-                if self._export_single_frame(fi, mask):
+                frame = self._vm.get_frame(fi)
+                if frame is not None and self.dataset.save_frame(fi, vs.video_path, frame, mask, roi):
                     exported_count += 1
 
             progress.close()
 
-            # Count total frames in dataset
-            dataset_root = self._get_dataset_root()
-            default_file = dataset_root / "ImageSets" / "Segmentation" / "default.txt"
-            total_count = 0
-            if default_file.exists():
-                with open(default_file, "r", encoding="utf-8") as f:
-                    total_count = sum(1 for line in f if line.strip())
-
             # Merge annotations + rois into export.json
-            export_path = dataset_root / "export.json"
-            export_data: dict = {"frames": {}, "rois": {}, "annotations": {}}
-            if export_path.exists():
-                try:
-                    export_data = json.loads(export_path.read_text(encoding="utf-8"))
-                    export_data.setdefault("frames", {})
-                    export_data.setdefault("rois", {})
-                    export_data.setdefault("annotations", {})
-                except Exception:
-                    pass
+            self.dataset.update_metadata(self.state.crop_rois, self.state.annotations)
 
-            if self.state.annotations:
-                for vp, anns in self.state.annotations.items():
-                    if anns:
-                        export_data["annotations"][vp] = [a.model_dump() for a in anns]
-            if self.state.crop_rois:
-                for vp, roi in self.state.crop_rois.items():
-                    export_data["rois"][vp] = roi.model_dump()
-
-            tmp = export_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(export_data, indent=2), encoding="utf-8")
-            os.replace(tmp, export_path)
-
+            total_count = self.dataset.frame_count()
             ann_count = sum(len(v) for v in self.state.annotations.values())
             roi_count = len(self.state.crop_rois)
 
             self.statusBar().showMessage(
-                f"Exported {exported_count} frames to {dataset_root}/", 5000
+                f"Exported {exported_count} frames to labeled-data/", 5000
             )
             QMessageBox.information(
                 self,
                 "Export Complete",
-                f"Exported dataset to: {dataset_root}/\n\n"
+                f"Exported dataset to: labeled-data/\n\n"
                 f"- Processed: {exported_count} frames\n"
                 f"- Total frames in dataset: {total_count}\n"
                 f"- Annotations exported: {ann_count}\n"
@@ -1945,6 +1728,7 @@ class MainWindow(QMainWindow):
             traceback.print_exc()
 
     def closeEvent(self, event) -> None:
+        self._save_prompted_frame()
         self._save_workspace()
         save_roi_json(self.state.crop_rois)
         if self._vm:

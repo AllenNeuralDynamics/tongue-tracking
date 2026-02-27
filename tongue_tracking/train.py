@@ -72,7 +72,26 @@ def _check_rois(dataset_dir: Path) -> None:
 
 
 def _infer_image_size(dataset_dir: Path) -> tuple[int, int] | None:
-    """Read the first JPEG in JPEGImages/ and return (height, width), or None."""
+    """Return (height, width) for training, preferring ROI dims from export.json.
+
+    If export.json contains ROI metadata, return the ROI dimensions since
+    the dataloader crops to the ROI at load time.  Otherwise fall back to
+    the first JPEG's pixel dimensions.
+    """
+    # Check export.json for ROI dimensions first
+    export_json = dataset_dir / "export.json"
+    if export_json.exists():
+        try:
+            data = json.loads(export_json.read_text(encoding="utf-8"))
+            rois = data.get("rois", {})
+            if rois:
+                # All ROIs should have the same dimensions; take the first
+                roi = next(iter(rois.values()))
+                return roi["h"], roi["w"]
+        except Exception:
+            pass
+
+    # Fall back to first JPEG dimensions
     img_dir = dataset_dir / "JPEGImages"
     jpegs = sorted(img_dir.glob("*.jpg"))
     if not jpegs:

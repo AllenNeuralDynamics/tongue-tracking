@@ -217,7 +217,7 @@ def infer_video(
     writer = None
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        fourcc = cv2.VideoWriter_fourcc(*"avc1")
         writer = cv2.VideoWriter(str(output_path), fourcc, fps, (vid_w, vid_h))
 
     # Collect masks if requested
@@ -320,7 +320,7 @@ class InferSettings(BaseSettings):
 
     video: CliPositionalArg[str]
     checkpoint: str = Field(
-        "checkpoints/best.pth", description="Checkpoint file to load"
+        "checkpoints/unet/best.pth", description="Checkpoint file to load"
     )
     overlay: str | None = Field(
         None, description="Save overlay video to this path (e.g. predictions/overlay.mp4)"

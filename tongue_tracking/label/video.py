@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from collections import OrderedDict
 from pathlib import Path
 
 import cv2
@@ -10,9 +11,9 @@ from .models import CropROI
 
 
 class VideoManager:
-    """Thin wrapper around cv2.VideoCapture for lazy frame decoding."""
+    """Thin wrapper around cv2.VideoCapture with an LRU frame cache."""
 
-    def __init__(self, video_path: str) -> None:
+    def __init__(self, video_path: str, cache_size: int = 64) -> None:
         self.video_path = video_path
         self._cap = cv2.VideoCapture(video_path)
         if not self._cap.isOpened():
@@ -20,6 +21,9 @@ class VideoManager:
         self._total_frames: int = int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))
         self._width: int = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self._height: int = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._cache_size = cache_size
+        self._next_frame: int = 0  # frame index that read() would return next
 
     @property
     def total_frames(self) -> int:
@@ -38,11 +42,23 @@ class VideoManager:
         frame_idx: int,
         crop_roi: CropROI | None = None,
     ) -> np.ndarray:
-        """Decode frame_idx from the video and return BGR numpy array."""
-        self._cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-        ok, frame = self._cap.read()
-        if not ok:
-            raise ValueError(f"Could not read frame {frame_idx} from {self.video_path}")
+        """Decode frame_idx from the video and return BGR numpy array.
+
+        Decoded frames are cached (LRU) so repeated access is free.
+        """
+        if frame_idx in self._cache:
+            self._cache.move_to_end(frame_idx)
+            frame = self._cache[frame_idx]
+        else:
+            if frame_idx != self._next_frame:
+                self._cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+            ok, frame = self._cap.read()
+            if not ok:
+                raise ValueError(f"Could not read frame {frame_idx} from {self.video_path}")
+            self._next_frame = frame_idx + 1
+            self._cache[frame_idx] = frame
+            if len(self._cache) > self._cache_size:
+                self._cache.popitem(last=False)
 
         if crop_roi is not None:
             x, y, w, h = crop_roi.x, crop_roi.y, crop_roi.w, crop_roi.h

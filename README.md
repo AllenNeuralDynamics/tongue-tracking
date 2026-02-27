@@ -59,20 +59,21 @@ uv run tt-label
 
 **Workflow in the annotation tool:**
 
-1. **Open your video** (automatically loads from `video_root` configured in `tt-label.toml`)
+1. **Open your video** using the "Add Video..." button
 2. **Navigate to a clear frame** where the tongue is fully visible
-3. **Click "SAM2"** button in the toolbar to enable SAM2 mode
-4. **Add prompts** to segment the tongue:
-   - First drag creates a bounding box
+3. **Enable SAM2** in the SAM2 tab on the right panel
+4. **Draw a bounding box** around the tongue using the "Draw Box" button, then drag on the frame
+5. **Add prompts** to refine the segmentation:
    - Click to add positive points (green) on the tongue
    - Ctrl+Click to add negative points (red) on background
+   - Right-click a point to remove it
    - SAM2 segments automatically after each prompt
-5. **Refine** the segmentation by adding/removing points
-6. **Click "Propagate Forward"** to track across frames:
-   - Set max frames (e.g., 100)
-   - Set quality threshold (e.g., 0.75) — tracking stops when quality drops
-7. **Review** the propagated masks in the SAM2 tab
-8. **Click "Export All to labeled-data/"** to save masks in VOC format
+6. **Refine** the segmentation by adding/removing points
+7. **Click "Propagate"** to track across frames:
+   - Set max frames (default: 10)
+   - Set quality threshold (default: 0.95)
+8. **Review** the propagated masks in the SAM2 tab
+9. Masks are **auto-exported** to `labeled-data/` as you work
 
 **Tips:**
 - Start with a clear frame where the tongue is well-lit
@@ -242,8 +243,6 @@ labeled-data/
 | background | `0, 0, 0`    |
 | tongue     | `250, 50, 83`|
 
-**Source video:** `cropped.mp4` — 720×540 px, 240 fps, ~14 500 frames.
-
 ### Extract frames
 
 Frames referenced in `default.txt` are extracted once and cached in `JPEGImages/`. Re-running skips already-extracted frames.
@@ -257,7 +256,7 @@ uv run tt-extract --video path/to/video.mp4 --dataset path/to/dataset
 
 ## ROI Selection (Integrated in Labeling Tool)
 
-ROI selection is integrated into the labeling tool (`tt-label`). When the tongue occupies only a small part of the frame, training and inference on the full 720×540 image wastes compute and makes learning harder. The labeling tool includes ROI selection functionality that lets you define a fixed-size crop window while viewing and annotating your video.
+ROI selection is integrated into the labeling tool (`tt-label`). When the tongue occupies only a small part of the frame, training and inference on the full image wastes compute and makes learning harder. The labeling tool includes ROI selection functionality that lets you define a fixed-size crop window while viewing and annotating your video.
 
 ROIs are stored per-video in `labeled-data/export.json` under the `rois` key:
 
@@ -291,43 +290,35 @@ uv run tt-label    # Open the annotation tool
 
 Then:
 
-1. **Navigate to a clear frame** showing the tongue
-2. **Click "SAM2" button** in the toolbar to enable SAM2 mode
-3. **Provide prompts** to segment the tongue:
-   - **First drag**: Automatically creates bounding box around tongue
+1. **Add a video** using the "Add Video..." button in the left panel
+2. **Navigate to a clear frame** showing the tongue
+3. **Enable SAM2** in the SAM2 tab on the right panel
+4. **Draw a bounding box** around the tongue: click "Draw Box", then drag on the frame
+5. **Provide prompts** to refine the segmentation:
    - **Click**: Add positive point (GREEN dot) on tongue interior
-     - You'll see notification: "Added positive point (green)"
    - **Ctrl+click**: Add negative point (RED dot) on background
-     - **Hold Control key** THEN click (don't release Control)
-     - You'll see notification: "Added negative point (red)"
-     - Check console for "CTRL KEY DOWN" message if not working
-   - **Click existing point**: Remove it
+   - **Right-click**: Remove a nearby point
    - **Segmentation runs automatically** after each prompt change
-4. **Refine** by adding/removing prompts (inference updates in real-time)
-5. **Click "Propagate Forward"** to automatically track across frames
-   - Set max frames (default: 100)
-   - Set quality threshold (default: 0.75) — stops when IoU drops below
-6. **Review propagated masks** in SAM2 tab
-7. **Click "Export All to labeled-data/"** to add masks to VOC dataset
-8. **Train U-Net** on the new data: `uv run tt-train`
+6. **Refine** by adding/removing prompts (inference updates in real-time)
+7. **Click "Propagate"** to automatically track across frames
+   - Set max frames (default: 10)
+   - Set quality threshold (default: 0.95)
+8. **Review propagated masks** in SAM2 tab
+9. Masks are **auto-exported** to `labeled-data/` in VOC format as you work
+10. **Train U-Net** on the new data: `uv run tt-train`
 
 ### How it works
 
-- **Single-frame prediction**: SAM2 uses your prompts (box + points) to segment the tongue in the current frame
-- **Video propagation**: SAM2 tracks the mask forward automatically, monitoring quality via frame-to-frame IoU
-- **Auto-stop**: Propagation stops when:
-  - Quality (3-frame moving average IoU) drops below threshold
-  - Reached maximum frame count
-  - Reached end of video
-- **VOC export**: Masks are automatically converted to the VOC format expected by `tt-train`
+- **Single-frame prediction**: SAM2 uses your prompts (points) to segment the tongue in the current frame
+- **Video propagation**: SAM2 tracks the mask forward frame-by-frame from the seed frame
+- **Auto-stop**: Propagation stops when it reaches the maximum frame count or the end of video
+- **Auto-export**: Masks are automatically exported to `labeled-data/` in VOC format as you annotate
 
 ### Tips
 
 - Start with a **clear, well-lit frame** where the tongue is fully visible
-- Use **box + 2-3 positive points** for best initial segmentation
+- Use a **bounding box + 2-3 positive points** for best initial segmentation
 - Add **negative points** if background regions are incorrectly included
-- **Lower quality threshold** (e.g., 0.6) to propagate through challenging frames
-- **Higher quality threshold** (e.g., 0.85) to ensure only high-confidence masks
 - Review propagated frames — bad predictions early will propagate errors forward
 
 ### Model checkpoints
@@ -429,7 +420,7 @@ uv run tt-infer video.mp4 --save_masks masks.npz --export-json /other/path/expor
 
 **Outputs:**
 
-| Path                        | Content                                        |
+| Flag                        | Content                                        |
 |-----------------------------|------------------------------------------------|
 | `predictions/overlay.mp4`   | Full frame with red tongue overlay (ROI region marked with a border if active) |
 | `predictions/masks.npz`     | Compressed binary masks at ROI size (see below) |
@@ -478,14 +469,15 @@ tongue_tracking/
 ├── dataset.py      # TongueSegDataset + albumentations pipeline
 ├── train.py        # tt-train: training loop with resume support
 ├── infer.py        # tt-infer: video overlay + mask export
+├── transcode.py    # tt-transcode: batch transcode AVI/MKV to H.264 MP4
 ├── sam2_model.py   # SAM2 predictor wrapper for video segmentation
-├── sam2_export.py  # SAM2 mask export to VOC format
-└── label/          # tt-label: NiceGUI annotation tool with SAM2 integration
+└── label/          # tt-label: PySide6 annotation tool with SAM2 integration
     ├── app.py
     ├── canvas.py
-    ├── config.py
+    ├── dataset.py  # DatasetStore: all labeled-data/ I/O
     ├── io.py
     ├── models.py
+    ├── tools.py    # Mouse interaction tools (Strategy pattern)
     └── video.py
 
 labeled-data/       # VOC 1.1 dataset (see above)
@@ -506,16 +498,16 @@ predictions/        # inference outputs
 ```bash
 # 1. Label frames interactively with SAM2 (includes ROI selection)
 uv run tt-label
-# - Click SAM2 button, provide prompts, propagate across frames
-# - Export to labeled-data/
+# - Enable SAM2 in the SAM2 tab, provide prompts, propagate across frames
+# - Masks are auto-exported to labeled-data/
 
-# 3. Train U-Net on SAM2-generated labels
+# 2. Train U-Net on SAM2-generated labels
 uv run tt-train --epochs 300
 
 # 4. Check predictions
 uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
 
-# 5. Refine with more SAM2 labels if needed
+# 4. Refine with more SAM2 labels if needed
 uv run tt-label
 uv run tt-train --resume checkpoints/best.pth --new-labels --epochs 200
 ```
@@ -562,12 +554,9 @@ uv run tt-train --resume checkpoints/best.pth --new-labels --epochs 200
 
 ## Running inference with different architectures
 
- infer.py:
-  - Reads cfg["model"] from the checkpoint and calls build_model — works transparently for both architectures
+`tt-infer` reads `cfg["model"]` from the checkpoint and calls `build_model` — works transparently for both architectures.
 
-  To compare the two:
-  uv run tt-train --model unet   --epochs 300   # → checkpoints/unet/
-  uv run tt-train --model unetpp --epochs 300   # → checkpoints/unetpp/
+To compare the two:
 
   uv run tt-infer cropped.mp4 --checkpoint checkpoints/unet/best.pth   --overlay predictions/unet.mp4
   uv run tt-infer cropped.mp4 --checkpoint checkpoints/unetpp/best.pth --overlay predictions/unetpp.mp4
