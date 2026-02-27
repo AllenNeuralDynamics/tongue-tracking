@@ -1,4 +1,4 @@
-"""Session list and download utilities for VR foraging data.
+"""Session download utilities for AIND behavior-video assets.
 
 All settings can be stored in ``tt-download.toml`` in the working directory.
 CLI arguments always take priority over the TOML file.
@@ -9,6 +9,7 @@ Example ``tt-download.toml``::
         "behavior_745305_2024-12-12_10-58-57",
     ]
     cameras = ["side", "bottom"]   # omit to download all cameras
+    camera_style = "subdirectory"  # or "flat" for dynamic-foraging layout
     lickometer_path = []           # empty list to skip lickometer
     output_dir = "../data/vr_foraging"
     interactive = false
@@ -21,11 +22,10 @@ import logging
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
-from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
     CliApp,
@@ -40,9 +40,6 @@ logger = logging.getLogger(__name__)
 API_GATEWAY_HOST = "api.allenneuraldynamics.org"
 MAX_CONCURRENT_DOWNLOADS = 4
 
-# Excluded from the base sync when lickometer_path is falsy (None or []).
-_DEFAULT_LICKOMETER_EXCLUDES: list[str] = ["behavior/Lickometer.harp"]
-
 
 # ---------------------------------------------------------------------------
 # Config schema (reusable as a structured sub-object)
@@ -56,6 +53,15 @@ class DownloadConfig(BaseModel):
     cameras: list[str] | None = Field(
         default=None,
         description="Camera names under behavior-videos/. Null downloads all cameras.",
+    )
+    camera_style: Literal["subdirectory", "flat"] = Field(
+        default="subdirectory",
+        description=(
+            "How cameras are organised inside behavior-videos/. "
+            '"subdirectory" expects <CameraName>/video.mp4 (AIND file standards). '
+            '"flat" expects <camera_name>.avi alongside <camera_name>.csv '
+            "(dynamic foraging)."
+        ),
     )
     lickometer_path: list[str] | None = Field(
         default=["behavior/Lickometer.harp"],
@@ -84,6 +90,15 @@ class DownloadSettings(BaseSettings):
         default=None,
         description="Camera names under behavior-videos/. Null downloads all cameras.",
     )
+    camera_style: Literal["subdirectory", "flat"] = Field(
+        default="subdirectory",
+        description=(
+            "How cameras are organised inside behavior-videos/. "
+            '"subdirectory" expects <CameraName>/video.mp4 (AIND file standards). '
+            '"flat" expects <camera_name>.avi alongside <camera_name>.csv '
+            "(dynamic foraging)."
+        ),
+    )
     lickometer_path: list[str] | None = Field(
         default=["behavior/Lickometer.harp"],
         description="Sub-paths to sync for lickometer data. Null or [] skips lickometer.",
@@ -109,6 +124,7 @@ class DownloadSettings(BaseSettings):
         return DownloadConfig(
             sessions=self.sessions,
             cameras=self.cameras,
+            camera_style=self.camera_style,
             lickometer_path=self.lickometer_path,
         )
 
@@ -210,19 +226,103 @@ def _run_s3_sync(src: str, dest: Path) -> None:
         logger.warning("AWS S3 sync stderr: %s", result.stderr)
 
 
+def _s3_ls(prefix: str) -> list[str]:
+    """Return immediate children (files and prefixes) under *prefix*.
+
+    Uses ``aws s3 ls`` with a trailing ``/`` so that S3 returns only
+    direct children (delimiter-based, no recursion).  Returns raw
+    output lines, or an empty list when the prefix does not exist.
+    """
+    result = subprocess.run(
+        ["aws", "s3", "ls", prefix if prefix.endswith("/") else prefix + "/"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return []
+    return result.stdout.strip().splitlines()
+
+
+def _find_behavior_videos_prefix(s3_uri: str) -> str:
+    """Discover the S3 prefix that contains ``behavior-videos/``.
+
+    Strategy (at most 2 cheap ``aws s3 ls`` calls):
+
+    1. Check ``{s3_uri}/behavior-videos/`` directly (AIND file-standards layout).
+    2. Otherwise list ``{s3_uri}/behavior/`` and look one level deeper for a
+       sub-prefix that contains ``behavior-videos/`` (dynamic-foraging layout).
+
+    Returns the full S3 URI to the ``behavior-videos/`` directory.
+    Raises ``RuntimeError`` if it cannot be found.
+    """
+    base = s3_uri.rstrip("/")
+
+    # 1. Standard layout: behavior-videos/ at asset root
+    if _s3_ls(f"{base}/behavior-videos/"):
+        logger.debug("Found behavior-videos/ at asset root")
+        return f"{base}/behavior-videos"
+
+    # 2. Nested layout: behavior/<sub>/behavior-videos/
+    lines = _s3_ls(f"{base}/behavior/")
+    for line in lines:
+        # aws s3 ls lines for prefixes look like: "                           PRE <name>/"
+        if "PRE " in line:
+            sub = line.strip().removeprefix("PRE ").rstrip("/")
+            nested = f"{base}/behavior/{sub}/behavior-videos"
+            if _s3_ls(nested):
+                logger.debug("Found behavior-videos/ at behavior/%s/", sub)
+                return nested
+
+    raise RuntimeError(
+        f"Could not find behavior-videos/ in {s3_uri}. "
+        "Checked asset root and one level under behavior/."
+    )
+
+
+def _run_s3_sync_flat(src: str, dest: Path, cameras: list[str]) -> None:
+    """Sync specific cameras from a flat ``behavior-videos/`` directory.
+
+    Uses ``--exclude`` / ``--include`` so only files matching
+    ``<camera_name>.*`` are downloaded.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "aws",
+        "s3",
+        "sync",
+        src if src.endswith("/") else src + "/",
+        str(dest),
+        "--no-progress",
+        "--only-show-errors",
+        "--exclude",
+        "*",
+    ]
+    for camera in cameras:
+        cmd += ["--include", f"{camera}.*"]
+    logger.info("Flat sync (%s): %s -> %s", ", ".join(cameras), src, dest)
+    result = subprocess.run(
+        cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+    )
+    if result.stderr:
+        logger.warning("AWS S3 sync stderr: %s", result.stderr)
+
+
 def _download_s3_asset(
     s3_uri: str,
     output_root: Path,
     cameras: list[str] | None,
+    camera_style: Literal["subdirectory", "flat"],
     lickometer_path: list[str] | None,
 ) -> None:
-    """Download one S3 asset with configurable camera and lickometer filtering.
+    """Download cameras (and optionally lickometer) from one S3 asset.
+
+    The ``behavior-videos/`` directory is auto-discovered (it may be at
+    the asset root or nested under ``behavior/<session>/``).
 
     Steps:
-    1. Base sync — everything except ``behavior-videos/`` and lickometer paths.
-    2. Camera sync — all of ``behavior-videos/`` when *cameras* is ``None``,
-       or only the named sub-folders when a list is provided.
-    3. Lickometer sync — explicit sub-paths, only when *lickometer_path* is
+    1. Camera sync — all of ``behavior-videos/`` when *cameras* is ``None``,
+       or filtered by *camera_style* when a camera list is provided.
+    2. Lickometer sync — explicit sub-paths, only when *lickometer_path* is
        non-empty (truthy). Use ``None`` or ``[]`` to skip.
     """
     parsed = urlparse(s3_uri)
@@ -235,55 +335,22 @@ def _download_s3_asset(
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     base_s3 = s3_uri.rstrip("/")
+    bv_prefix = _find_behavior_videos_prefix(base_s3)
+    bv_dest = dest_dir / "behavior-videos"
 
-    # Always exclude lickometer paths from the base sync so they are handled
-    # exclusively by the explicit lickometer step (or skipped entirely).
-    # When lickometer_path is specified, exclude the entire behavior/ folder
-    # to prevent downloading unwanted behavior data.
-    # When lickometer_path is falsy we still exclude the hardcoded defaults.
-    lickometer_excludes = (
-        lickometer_path if lickometer_path else _DEFAULT_LICKOMETER_EXCLUDES
-    )
-
-    # 1. Base sync ─────────────────────────────────────────────────────────────
-    cmd = [
-        "aws",
-        "s3",
-        "sync",
-        s3_uri,
-        str(dest_dir),
-        "--exclude",
-        "behavior-videos/*",
-        "--no-progress",
-        "--only-show-errors",
-    ]
-
-    # If lickometer paths are specified, exclude the entire behavior/ folder
-    # to prevent downloading other behavior data. The lickometer sync will
-    # handle downloading only the requested paths.
-    if lickometer_path:
-        cmd += ["--exclude", "behavior/*"]
-    else:
-        # When lickometer is skipped, still exclude the default lickometer paths
-        for lp in lickometer_excludes:
-            cmd += ["--exclude", f"{lp}/*"]
-
-    logger.info("Base sync: %s -> %s", s3_uri, dest_dir)
-    subprocess.run(
-        cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
-
-    # 2. Camera (behavior-videos) sync ─────────────────────────────────────────
-    if cameras is None:
-        _run_s3_sync(f"{base_s3}/behavior-videos/", dest_dir / "behavior-videos")
+    # 1. Camera (behavior-videos) sync ─────────────────────────────────────────
+    if not cameras:  # None or [] → download all
+        _run_s3_sync(bv_prefix + "/", bv_dest)
+    elif camera_style == "flat":
+        _run_s3_sync_flat(bv_prefix, bv_dest, cameras)
     else:
         for camera in cameras:
             _run_s3_sync(
-                f"{base_s3}/behavior-videos/{camera}/",
-                dest_dir / "behavior-videos" / camera,
+                f"{bv_prefix}/{camera}/",
+                bv_dest / camera,
             )
 
-    # 3. Lickometer sync ───────────────────────────────────────────────────────
+    # 2. Lickometer sync ───────────────────────────────────────────────────────
     if lickometer_path:  # falsy (None or []) → skip
         for lp in lickometer_path:
             lick_src = f"{base_s3}/{lp}/"
@@ -316,13 +383,33 @@ def download_sessions(
     output_root = Path(output_dir)
     output_root.mkdir(parents=True, exist_ok=True)
 
-    client = MetadataDbClient(host=API_GATEWAY_HOST, version="v2")
-    records = client.retrieve_docdb_records(
-        filter_query={"name": {"$in": config.sessions}},
-        projection={"name": 1, "location": 1, "subject.subject_id": 1},
-    )
+    query = {"name": {"$in": config.sessions}}
+    projection = {"name": 1, "location": 1, "subject.subject_id": 1}
 
-    logger.info("Retrieved %d records from DocDB", len(records))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = {
+            pool.submit(
+                lambda v: MetadataDbClient(
+                    host=API_GATEWAY_HOST, version=v
+                ).retrieve_docdb_records(filter_query=query, projection=projection),
+                version,
+            ): version
+            for version in ("v1", "v2")
+        }
+        seen_ids: set[str] = set()
+        records: list[dict[str, Any]] = []
+        for future in as_completed(futures):
+            version = futures[future]
+            try:
+                for rec in future.result():
+                    rid = rec.get("_id", id(rec))
+                    if rid not in seen_ids:
+                        seen_ids.add(rid)
+                        records.append(rec)
+            except Exception:
+                logger.warning("DocDB %s query failed", version, exc_info=True)
+
+    logger.info("Retrieved %d records from DocDB (v1+v2)", len(records))
     logger.debug(
         "Records: %s", json.dumps(records, indent=4, sort_keys=True, default=str)
     )
@@ -377,6 +464,7 @@ def download_sessions(
                 uri,
                 output_root,
                 config.cameras,
+                config.camera_style,
                 config.lickometer_path,
             )
             futures[future] = uri
