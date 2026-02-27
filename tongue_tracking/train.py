@@ -285,6 +285,14 @@ class TrainSettings(BaseSettings):
                 arch = saved_model
                 cfg["model"] = arch
                 model = build_model(arch).to(device)
+                # Recreate optimizer/scheduler for the new model so their
+                # parameter groups align with the checkpoint before loading state.
+                optimizer = torch.optim.AdamW(
+                    model.parameters(), lr=self.lr, weight_decay=1e-4
+                )
+                scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=self.epochs, eta_min=1e-6
+                )
 
             model.load_state_dict(ckpt["model"])
             best_val_loss = ckpt["best_val_loss"]
