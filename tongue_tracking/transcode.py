@@ -18,10 +18,11 @@ Example ``tt-transcode.toml``::
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
-import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from pydantic import Field
@@ -54,11 +55,12 @@ _COLORSPACE_CHAIN = (
 # ---------------------------------------------------------------------------
 
 
-def _probe_video(path: Path) -> dict[str, str | None]:
-    """Probe *path* with ``ffprobe`` and return colour metadata.
+def _probe_video(path: Path) -> dict[str, str | int | None]:
+    """Probe *path* with ``ffprobe`` and return colour metadata + frame count.
 
-    Returns a dict with at least ``color_trc`` (``None`` when the tag
-    is absent or ``"unknown"``).
+    Returns a dict with:
+    - ``color_trc``: transfer characteristic (``None`` when absent/unknown)
+    - ``nb_frames``: total frame count (``None`` when unavailable)
     """
     cmd = [
         "ffprobe",
@@ -74,10 +76,26 @@ def _probe_video(path: Path) -> dict[str, str | None]:
     if not streams:
         raise RuntimeError(f"No video streams found in {path}")
     stream = streams[0]
+
     color_trc = stream.get("color_transfer")
     if color_trc in (None, "unknown"):
         color_trc = None
-    return {"color_trc": color_trc}
+
+    # Try nb_frames directly, fall back to duration * fps.
+    nb_frames: int | None = None
+    raw = stream.get("nb_frames")
+    if raw is not None and raw != "N/A":
+        nb_frames = int(raw)
+    elif stream.get("duration") and stream.get("r_frame_rate"):
+        try:
+            dur = float(stream["duration"])
+            num, den = stream["r_frame_rate"].split("/")
+            fps = int(num) / int(den)
+            nb_frames = math.ceil(dur * fps)
+        except (ValueError, ZeroDivisionError):
+            pass
+
+    return {"color_trc": color_trc, "nb_frames": nb_frames}
 
 
 # ---------------------------------------------------------------------------
@@ -85,11 +103,22 @@ def _probe_video(path: Path) -> dict[str, str | None]:
 # ---------------------------------------------------------------------------
 
 
-def transcode_video(input_path: Path, output_path: Path, crf: int = 18) -> Path:
+def transcode_video(
+    input_path: Path,
+    output_path: Path,
+    crf: int = 18,
+    on_progress: Callable[[int], None] | None = None,
+) -> Path:
     """Transcode a single video with BT.709 colour-space conversion.
 
     The filter chain is auto-detected: if the source already carries
     ``color_trc`` metadata the ``setparams`` preamble is skipped.
+
+    Parameters
+    ----------
+    on_progress
+        Called with the current frame number each time ffmpeg reports
+        progress.  Ignored when *None*.
 
     Returns *output_path* on success.
     """
@@ -110,10 +139,28 @@ def transcode_video(input_path: Path, output_path: Path, crf: int = 18) -> Path:
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
         "-an",
+        "-progress", "pipe:1",
+        "-nostats",
         "-y",
         str(output_path),
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None
+
+    _FRAME_PREFIX = b"frame="
+    for raw_line in proc.stdout:
+        if on_progress and raw_line.startswith(_FRAME_PREFIX):
+            try:
+                on_progress(int(raw_line[6:].strip()))
+            except ValueError:
+                pass
+
+    returncode = proc.wait()
+    if returncode != 0:
+        stderr = proc.stderr.read() if proc.stderr else b""
+        raise subprocess.CalledProcessError(returncode, cmd, stderr=stderr)
+
     return output_path
 
 
@@ -157,6 +204,14 @@ class TranscodeSettings(BaseSettings):
 
     def cli_cmd(self) -> None:
         from rich.console import Console
+        from rich.progress import (
+            BarColumn,
+            MofNCompleteColumn,
+            Progress,
+            SpinnerColumn,
+            TextColumn,
+            TimeElapsedColumn,
+        )
 
         console = Console()
 
@@ -207,41 +262,84 @@ class TranscodeSettings(BaseSettings):
             return
 
         n_jobs = min(self.jobs, len(work))
-        console.print(
-            f"Transcoding {len(work)} file(s)  (crf={self.crf}, jobs={n_jobs})\n"
-        )
-
-        t_start = time.monotonic()
+        src_to_dst = dict(work)
         failed = 0
 
-        src_to_dst = dict(work)
+        # Probe all files for frame counts (fast, sequential).
+        src_to_frames: dict[Path, int | None] = {}
+        for src, _ in work:
+            try:
+                src_to_frames[src] = _probe_video(src).get("nb_frames")  # type: ignore[assignment]
+            except Exception:
+                src_to_frames[src] = None
 
-        with ProcessPoolExecutor(max_workers=n_jobs) as pool:
-            futures = {
-                pool.submit(transcode_video, src, dst, self.crf): src
-                for src, dst in work
-            }
-            for future in as_completed(futures):
-                src = futures[future]
-                dst = src_to_dst[src]
-                try:
-                    future.result()
-                    size_mb = dst.stat().st_size / (1024 * 1024)
-                    console.print(
-                        f"  [green]ok[/green]  {src.name}  →  {size_mb:.1f} MB"
-                    )
-                except subprocess.CalledProcessError as exc:
-                    failed += 1
-                    stderr = exc.stderr
-                    if isinstance(stderr, bytes):
-                        stderr = stderr.decode(errors="replace")
-                    console.print(f"  [red]FAIL[/red]  {src.name}")
-                    console.print(f"    {(stderr or '')[:500]}")
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("{task.description}", style="bold"),
+            BarColumn(bar_width=30),
+            TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+            TimeElapsedColumn(),
+            console=console,
+        ) as progress:
+            overall = progress.add_task(
+                f"Overall  (crf={self.crf}, jobs={n_jobs})",
+                total=len(work),
+            )
 
-        elapsed = time.monotonic() - t_start
+            # Per-file tasks with frame-level progress bars.
+            file_tasks: dict[Path, int] = {}
+            for src, _ in work:
+                total = src_to_frames[src]
+                tid = progress.add_task(
+                    f"  {src.name}",
+                    total=total,
+                    visible=False,
+                )
+                file_tasks[src] = tid
+
+            def _run(src: Path, dst: Path) -> Path:
+                tid = file_tasks[src]
+                progress.update(tid, visible=True)
+
+                def _on_frame(frame: int) -> None:
+                    progress.update(tid, completed=frame)
+
+                return transcode_video(src, dst, self.crf, on_progress=_on_frame)
+
+            with ThreadPoolExecutor(max_workers=n_jobs) as pool:
+                futures = {
+                    pool.submit(_run, src, dst): src for src, dst in work
+                }
+
+                for future in as_completed(futures):
+                    src = futures[future]
+                    dst = src_to_dst[src]
+                    tid = file_tasks[src]
+                    try:
+                        future.result()
+                        size_mb = dst.stat().st_size / (1024 * 1024)
+                        progress.update(
+                            tid,
+                            description=f"  [green]ok[/green]  {src.name}  ({size_mb:.1f} MB)",
+                            completed=progress.tasks[tid].total or 1,
+                            total=progress.tasks[tid].total or 1,
+                        )
+                    except subprocess.CalledProcessError as exc:
+                        failed += 1
+                        stderr = exc.stderr
+                        if isinstance(stderr, bytes):
+                            stderr = stderr.decode(errors="replace")
+                        progress.update(
+                            tid,
+                            description=f"  [red]FAIL[/red]  {src.name}",
+                            completed=progress.tasks[tid].total or 1,
+                            total=progress.tasks[tid].total or 1,
+                        )
+                        progress.console.print(f"    {(stderr or '')[:500]}")
+                    progress.update(overall, advance=1)
+
         console.print(
             f"\n[green]Done.[/green]  {len(work) - failed}/{len(work)} succeeded"
-            f"  ({elapsed:.1f}s total)"
         )
 
 
