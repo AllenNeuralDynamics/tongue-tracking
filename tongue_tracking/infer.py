@@ -59,28 +59,52 @@ _STD = (0.229, 0.224, 0.225)
 # ── ROI utilities ──────────────────────────────────────────────────────────────
 
 
-def load_roi(video_path: Path, roi_path: Path = Path("roi.json")) -> dict | None:
-    """Load the ROI for a specific video from roi.json.
+_DEFAULT_EXPORT_JSON = Path("labeled-data/export.json")
 
-    The JSON file is expected to be in the format::
 
-        {"<video_path>": {"x": int, "y": int, "w": int, "h": int}, ...}
+def load_roi(video_path: Path, export_json: Path = _DEFAULT_EXPORT_JSON) -> dict | None:
+    """Load the ROI for a specific video from the ``rois`` section of export.json.
 
-    Path separators are normalised before matching (both \\ and / are accepted).
+    The JSON file is expected to be the labeling app export at
+    ``labeled-data/export.json``, whose ``rois`` key maps video paths to
+    ``{x, y, w, h}`` dicts.
+
+    Path separators and case are normalised before matching.
     Returns a dict with keys 'x', 'y', 'w', 'h', or None if not found.
     """
-    if not roi_path.exists():
+    if not export_json.exists():
+        print(f"Warning: {export_json} not found (cwd={Path.cwd()})")
         return None
 
-    raw = json.loads(roi_path.read_text())
+    data = json.loads(export_json.read_text(encoding="utf-8"))
+    rois = data.get("rois", {})
+    if not rois:
+        print(f"Warning: no 'rois' key found in {export_json}")
+        return None
 
-    # Normalise path separators for robust matching
-    needle = str(video_path).replace("\\", "/")
-    for key, roi in raw.items():
-        if key.replace("\\", "/") == needle:
+    def _norm(p: str) -> str:
+        return p.replace("\\", "/").lower()
+
+    needle = _norm(str(video_path))
+    needle_abs = _norm(str(video_path.resolve()))
+
+    for key, roi in rois.items():
+        k = _norm(key)
+        if k == needle or k == needle_abs:
             return roi
 
-    print(f"Warning: no ROI found in {roi_path} for video: {video_path}")
+    # Last-resort: resolve the stored key and compare
+    for key, roi in rois.items():
+        try:
+            if _norm(str(Path(key).resolve())) == needle_abs:
+                return roi
+        except Exception:
+            pass
+
+    print(
+        f"Warning: no ROI found in {export_json} for video: {video_path}\n"
+        f"  Available keys: {list(rois.keys())}"
+    )
     return None
 
 
@@ -311,8 +335,12 @@ class InferSettings(BaseSettings):
     img_w: int | None = Field(
         None, description="Override inference width (default: from checkpoint)"
     )
-    roi: bool = Field(
-        True, description="Use roi.json if it exists (--no-roi to run on full frame)"
+    export_json: str = Field(
+        str(_DEFAULT_EXPORT_JSON),
+        description="Path to labeled-data/export.json (used to read per-video ROIs)",
+    )
+    no_roi: bool = Field(
+        False, description="Disable ROI cropping and run inference on the full frame"
     )
 
     @classmethod
@@ -336,7 +364,7 @@ class InferSettings(BaseSettings):
         model, cfg = load_model(Path(self.checkpoint), device)
 
         video_path = Path(self.video)
-        active_roi = None if not self.roi else load_roi(video_path)
+        active_roi = None if self.no_roi else load_roi(video_path, Path(self.export_json))
         if active_roi is not None:
             print(
                 f"ROI active: x={active_roi['x']} y={active_roi['y']} "
