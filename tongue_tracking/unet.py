@@ -30,14 +30,14 @@ class UNet(nn.Module):
     """Standard U-Net with configurable depth.
 
     Args:
-        in_channels: Number of input channels (3 for RGB).
+        in_channels: Number of input channels (1 for grayscale).
         features: Channel counts for each encoder stage.
                   Length determines network depth (each stage halves spatial dims).
     """
 
     def __init__(
         self,
-        in_channels: int = 3,
+        in_channels: int = 1,
         features: tuple[int, ...] = (64, 128, 256, 512),
     ) -> None:
         super().__init__()
@@ -118,14 +118,14 @@ class UNetPP(nn.Module):
     prediction — no change to the calling code is needed.
 
     Args:
-        in_channels: Input channels (3 for RGB).
+        in_channels: Input channels (1 for grayscale).
         features: Channel widths per encoder depth level.
         deep_supervision: Average logits over all decoder columns (recommended).
     """
 
     def __init__(
         self,
-        in_channels: int = 3,
+        in_channels: int = 1,
         features: tuple[int, ...] = (64, 128, 256, 512),
         deep_supervision: bool = True,
     ) -> None:
@@ -219,16 +219,18 @@ class UNetPP(nn.Module):
 
 
 def build_model(
-    name: str, features: tuple[int, ...] = (16, 32, 64, 128)
+    name: str,
+    features: tuple[int, ...] = (16, 32, 64, 128),
+    in_channels: int = 1,
 ) -> nn.Module:
     """Instantiate a segmentation model by name.
 
     Supported names: ``"unet"``, ``"unetpp"``.
     """
     if name == "unet":
-        return UNet(features=features)
+        return UNet(in_channels=in_channels, features=features)
     if name == "unetpp":
-        return UNetPP(features=features)
+        return UNetPP(in_channels=in_channels, features=features)
     raise ValueError(f"Unknown model {name!r}. Choose 'unet' or 'unetpp'.")
 
 

@@ -100,6 +100,22 @@ def _infer_image_size(dataset_dir: Path) -> tuple[int, int] | None:
         return None
 
 
+# ── AMP helpers ───────────────────────────────────────────────────────────────
+
+
+def _amp_dtype(device: torch.device) -> torch.dtype | None:
+    """Return the best autocast dtype for *device*, or ``None`` to disable AMP.
+
+    Prefers BF16 (Ampere+) which has full FP32 range and needs no GradScaler.
+    Falls back to FP16 on older CUDA GPUs.  Returns ``None`` on CPU.
+    """
+    if device.type != "cuda":
+        return None
+    if torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
 # ── Loss functions ─────────────────────────────────────────────────────────────
 
 
@@ -134,9 +150,9 @@ def train_one_epoch(
     model: nn.Module,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
-    scaler: torch.amp.GradScaler,
     device: torch.device,
-    use_amp: bool,
+    amp_dtype: torch.dtype | None,
+    scaler: torch.amp.GradScaler | None = None,
 ) -> float:
     model.train()
     total_loss = 0.0
@@ -144,13 +160,22 @@ def train_one_epoch(
         images = images.to(device, non_blocking=True)
         masks = masks.to(device, non_blocking=True)
         optimizer.zero_grad()
-        with torch.autocast(device_type=device.type, enabled=use_amp):
+        with torch.autocast(
+            device_type=device.type,
+            dtype=amp_dtype or torch.float32,
+            enabled=amp_dtype is not None,
+        ):
             loss = combined_loss(model(images), masks)
-        scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)
-        nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        scaler.step(optimizer)
-        scaler.update()
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
         total_loss += loss.item()
     return total_loss / len(loader)
 
@@ -160,14 +185,18 @@ def eval_one_epoch(
     model: nn.Module,
     loader: DataLoader,
     device: torch.device,
-    use_amp: bool,
+    amp_dtype: torch.dtype | None,
 ) -> tuple[float, float]:
     model.eval()
     total_loss, total_iou = 0.0, 0.0
     for images, masks in tqdm(loader, desc="  val  ", leave=False):
         images = images.to(device, non_blocking=True)
         masks = masks.to(device, non_blocking=True)
-        with torch.autocast(device_type=device.type, enabled=use_amp):
+        with torch.autocast(
+            device_type=device.type,
+            dtype=amp_dtype or torch.float32,
+            enabled=amp_dtype is not None,
+        ):
             logits = model(images)
         total_loss += combined_loss(logits, masks).item()
         total_iou += iou_score(logits, masks)
@@ -178,22 +207,21 @@ def eval_one_epoch(
 
 
 def save_checkpoint(
-    path: Path, model, optimizer, scheduler, scaler, epoch, best_val_loss, cfg
+    path: Path, model, optimizer, scheduler, epoch, best_val_loss, cfg, scaler=None
 ):
     # Unwrap torch.compile's OptimizedModule so checkpoints are portable
     raw = getattr(model, "_orig_mod", model)
-    torch.save(
-        {
-            "epoch": epoch,
-            "model": raw.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-            "scaler": scaler.state_dict(),
-            "best_val_loss": best_val_loss,
-            "cfg": cfg,
-        },
-        path,
-    )
+    data = {
+        "epoch": epoch,
+        "model": raw.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "best_val_loss": best_val_loss,
+        "cfg": cfg,
+    }
+    if scaler is not None:
+        data["scaler"] = scaler.state_dict()
+    torch.save(data, path)
 
 
 # ── Settings ───────────────────────────────────────────────────────────────────
@@ -258,11 +286,17 @@ class TrainSettings(BaseSettings):
 
     def cli_cmd(self) -> None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        use_amp = device.type == "cuda"
         if device.type == "cuda":
             torch.set_float32_matmul_precision("high")
             torch.backends.cudnn.benchmark = True
-        print(f"Device: {device}  AMP: {use_amp}")
+
+        amp_dtype = _amp_dtype(device)
+        # FP16 needs GradScaler to avoid gradient underflow; BF16/CPU do not
+        scaler = torch.amp.GradScaler("cuda") if amp_dtype == torch.float16 else None
+        amp_label = {torch.bfloat16: "BF16", torch.float16: "FP16"}.get(
+            amp_dtype, "off"
+        )  # type: ignore[arg-type]
+        print(f"Device: {device}  AMP: {amp_label}")
 
         # ── Resolve img size (from first JPEG if not specified) ────────────────
         dataset_dir = Path(self.dataset)
@@ -283,7 +317,14 @@ class TrainSettings(BaseSettings):
         ckpt_dir = self.checkpoint_dir or Path("checkpoints") / arch
         ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-        cfg = {**self.model_dump(), "img_h": img_h, "img_w": img_w, "model": arch}
+        in_channels = 1
+        cfg = {
+            **self.model_dump(),
+            "img_h": img_h,
+            "img_w": img_w,
+            "model": arch,
+            "in_channels": in_channels,
+        }
 
         # ── Dataset ────────────────────────────────────────────────────────────
         shared_kwargs = dict(
@@ -318,7 +359,7 @@ class TrainSettings(BaseSettings):
 
         # ── Model + optimiser + scheduler ─────────────────────────────────────
         features = tuple(self.features)
-        model = build_model(arch, features=features).to(device)
+        model = build_model(arch, features=features, in_channels=in_channels).to(device)
         print(
             f"Model: {arch}  features={features}  Parameters: {count_parameters(model):,}"
         )
@@ -327,7 +368,6 @@ class TrainSettings(BaseSettings):
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=self.epochs, eta_min=1e-6
         )
-        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
         start_epoch = 0
         best_val_loss = float("inf")
@@ -339,16 +379,25 @@ class TrainSettings(BaseSettings):
             saved_cfg = ckpt.get("cfg", {})
             saved_model = saved_cfg.get("model", "unet")
             saved_features = tuple(saved_cfg.get("features", [16, 32, 64, 128]))
-            if saved_model != arch or saved_features != features:
+            saved_in_ch = saved_cfg.get("in_channels", 1)
+            if (
+                saved_model != arch
+                or saved_features != features
+                or saved_in_ch != in_channels
+            ):
                 print(
                     f"WARNING: checkpoint was trained with --model {saved_model!r} "
-                    f"features={saved_features}, switching to match"
+                    f"features={saved_features} in_channels={saved_in_ch}, switching to match"
                 )
                 arch = saved_model
                 features = saved_features
+                in_channels = saved_in_ch
                 cfg["model"] = arch
                 cfg["features"] = list(features)
-                model = build_model(arch, features=features).to(device)
+                cfg["in_channels"] = in_channels
+                model = build_model(
+                    arch, features=features, in_channels=in_channels
+                ).to(device)
                 # Recreate optimizer/scheduler for the new model so their
                 # parameter groups align with the checkpoint before loading state.
                 optimizer = torch.optim.AdamW(
@@ -376,7 +425,8 @@ class TrainSettings(BaseSettings):
             else:
                 optimizer.load_state_dict(ckpt["optimizer"])
                 scheduler.load_state_dict(ckpt["scheduler"])
-                scaler.load_state_dict(ckpt["scaler"])
+                if scaler is not None and "scaler" in ckpt:
+                    scaler.load_state_dict(ckpt["scaler"])
                 start_epoch = ckpt["epoch"] + 1
                 print(f"Resuming from epoch {start_epoch} → {self.epochs}")
 
@@ -389,9 +439,9 @@ class TrainSettings(BaseSettings):
         for epoch in range(start_epoch, self.epochs):
             lr_now = optimizer.param_groups[0]["lr"]
             train_loss = train_one_epoch(
-                model, train_loader, optimizer, scaler, device, use_amp
+                model, train_loader, optimizer, device, amp_dtype, scaler
             )
-            val_loss, val_iou = eval_one_epoch(model, val_loader, device, use_amp)
+            val_loss, val_iou = eval_one_epoch(model, val_loader, device, amp_dtype)
             scheduler.step()
 
             improved = val_loss < best_val_loss
@@ -402,10 +452,10 @@ class TrainSettings(BaseSettings):
                     model,
                     optimizer,
                     scheduler,
-                    scaler,
                     epoch,
                     best_val_loss,
                     cfg,
+                    scaler,
                 )
 
             save_checkpoint(
@@ -413,10 +463,10 @@ class TrainSettings(BaseSettings):
                 model,
                 optimizer,
                 scheduler,
-                scaler,
                 epoch,
                 best_val_loss,
                 cfg,
+                scaler,
             )
 
             with open(log_path, "a") as f:

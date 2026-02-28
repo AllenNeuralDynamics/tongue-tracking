@@ -28,8 +28,10 @@ Loading saved masks
 """
 
 import json
+import queue
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -55,8 +57,17 @@ from tqdm import tqdm
 from .roi import crop_to_roi
 from .unet import build_model
 
-_MEAN = (0.485, 0.456, 0.406)
-_STD = (0.229, 0.224, 0.225)
+_MEAN = (0.449,)
+_STD = (0.226,)
+
+
+def _amp_dtype(device: torch.device) -> torch.dtype | None:
+    """Best autocast dtype for *device* (BF16 > FP16 > None)."""
+    if device.type != "cuda":
+        return None
+    if torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
 
 
 _DEFAULT_EXPORT_JSON = Path("labeled-data/export.json")
@@ -116,7 +127,8 @@ def load_model(checkpoint: Path, device: torch.device) -> tuple[nn.Module, dict]
     cfg = ckpt.get("cfg", {})
     model_name = cfg.get("model", "unet")
     features = tuple(cfg.get("features", [16, 32, 64, 128]))
-    model = build_model(model_name, features=features)
+    in_channels = cfg.get("in_channels", 1)
+    model = build_model(model_name, features=features, in_channels=in_channels)
     model.load_state_dict(ckpt["model"])
     model.eval().to(device)
     print(
@@ -141,24 +153,34 @@ def get_transform(img_h: int, img_w: int) -> A.Compose:
 @torch.no_grad()
 def predict(
     model: nn.Module,
-    image_rgb: np.ndarray,
+    image_gray: np.ndarray,
     transform: A.Compose,
     device: torch.device,
     threshold: float = 0.5,
     roi: Optional[dict] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Run model on one frame.
+    """Run model on one grayscale frame.
+
+    Parameters:
+        image_gray: ``(H, W)`` uint8 grayscale image.
 
     Returns:
-        crop_rgb:    The (possibly ROI-cropped) image region fed to the model.
-        mask:        Binary mask (uint8, 0/1) at the size of crop_rgb.
-        confidence:  Float32 confidence map (0.0-1.0) at the size of crop_rgb.
+        crop:        The (possibly ROI-cropped) grayscale region fed to the model.
+        mask:        Binary mask (uint8, 0/1) at the size of *crop*.
+        confidence:  Float32 confidence map (0.0-1.0) at the size of *crop*.
     """
-    crop = crop_to_roi(image_rgb, roi) if roi is not None else image_rgb
+    crop = crop_to_roi(image_gray, roi) if roi is not None else image_gray
     inp_h, inp_w = crop.shape[:2]
 
-    tensor = transform(image=crop)["image"].unsqueeze(0).to(device)
-    logit = model(tensor)
+    inp = crop[:, :, np.newaxis]  # (H, W, 1) for albumentations
+    tensor = transform(image=inp)["image"].unsqueeze(0).to(device)
+    amp_dt = _amp_dtype(device)
+    with torch.autocast(
+        device_type=device.type,
+        dtype=amp_dt or torch.float32,
+        enabled=amp_dt is not None,
+    ):
+        logit = model(tensor)
     prob = torch.sigmoid(logit).squeeze().cpu().numpy()
     prob = cv2.resize(prob, (inp_w, inp_h), interpolation=cv2.INTER_LINEAR)
 
@@ -175,13 +197,20 @@ def predict_batch(
     device: torch.device,
     threshold: float = 0.5,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Run model on a batch of already-cropped RGB frames.
+    """Run model on a batch of already-cropped grayscale frames.
 
-    Returns a list of ``(mask, confidence)`` tuples, one per input crop.
+    Each crop is ``(H, W)`` uint8.  Returns a list of ``(mask, confidence)``
+    tuples, one per input crop.
     """
-    tensors = [transform(image=c)["image"] for c in crops]
+    tensors = [transform(image=c[:, :, np.newaxis])["image"] for c in crops]
     batch = torch.stack(tensors).pin_memory().to(device, non_blocking=True)
-    probs = torch.sigmoid(model(batch)).squeeze(1).cpu().numpy()
+    amp_dt = _amp_dtype(device)
+    with torch.autocast(
+        device_type=device.type,
+        dtype=amp_dt or torch.float32,
+        enabled=amp_dt is not None,
+    ):
+        probs = torch.sigmoid(model(batch)).squeeze(1).cpu().numpy()
 
     results: list[tuple[np.ndarray, np.ndarray]] = []
     for i, crop in enumerate(crops):
@@ -208,7 +237,7 @@ def _auto_batch_size(
     if device.type != "cuda":
         return 1
 
-    dummy = np.zeros((sample_hw[0], sample_hw[1], 3), dtype=np.uint8)
+    dummy = np.zeros((sample_hw[0], sample_hw[1], 1), dtype=np.uint8)
     tensor = transform(image=dummy)["image"].unsqueeze(0).to(device)
 
     torch.cuda.reset_peak_memory_stats(device)
@@ -287,11 +316,44 @@ def _open_ffmpeg_writer(
         ]
     else:
         cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"]
-    cmd += ["-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path)]
+    keyint = max(1, round(fps))
+    cmd += [
+        "-g",
+        str(keyint),
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
 # ── Inference modes ────────────────────────────────────────────────────────────
+
+
+def _frame_reader(
+    cap: cv2.VideoCapture,
+    roi: Optional[dict],
+    batch_size: int,
+    q: queue.Queue,
+) -> None:
+    """Background thread: decode + crop batches and enqueue them.
+
+    Puts ``None`` as a sentinel when the video is exhausted.
+    """
+    while True:
+        batch: list[tuple[np.ndarray, np.ndarray]] = []
+        for _ in range(batch_size):
+            ret, frame = cap.read()
+            if not ret:
+                break
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            crop = crop_to_roi(gray, roi) if roi is not None else gray
+            batch.append((frame, crop))
+        q.put(batch if batch else None)
+        if not batch:
+            break
 
 
 def infer_video(
@@ -319,39 +381,40 @@ def infer_video(
     # Collect masks if requested
     masks_list = [] if masks_output else None
 
+    # Prefetch up to 2 batches so decode overlaps with GPU inference
+    q: queue.Queue = queue.Queue(maxsize=2)
+    reader = threading.Thread(
+        target=_frame_reader, args=(cap, roi, batch_size, q), daemon=True
+    )
+    reader.start()
+
     pbar = tqdm(total=total, desc="Video inference")
     while True:
-        # Read a batch of frames
-        frames_bgr: list[np.ndarray] = []
-        crops_rgb: list[np.ndarray] = []
-        for _ in range(batch_size):
-            ret, frame = cap.read()
-            if not ret:
-                break
-            frames_bgr.append(frame)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            crop = crop_to_roi(rgb, roi) if roi is not None else rgb
-            crops_rgb.append(crop)
-        if not frames_bgr:
+        batch = q.get()
+        if batch is None:
             break
 
-        results = predict_batch(model, crops_rgb, transform, device, threshold)
+        frames_bgr, crops_gray = zip(*batch)
+        results = predict_batch(model, list(crops_gray), transform, device, threshold)
 
-        for frame, crop_rgb, (mask, _confidence) in zip(frames_bgr, crops_rgb, results):
+        for frame, crop_gray, (mask, _confidence) in zip(
+            frames_bgr, crops_gray, results
+        ):
             if masks_list is not None:
                 masks_list.append(mask)
 
             if proc is not None:
                 if roi is not None:
-                    crop_bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
+                    crop_bgr = cv2.cvtColor(crop_gray, cv2.COLOR_GRAY2BGR)
                     vis_crop = overlay(crop_bgr, mask)
                     proc.stdin.write(_embed_roi(frame, vis_crop, roi).tobytes())  # type: ignore[union-attr]
                 else:
                     proc.stdin.write(overlay(frame, mask).tobytes())  # type: ignore[union-attr]
 
-        pbar.update(len(frames_bgr))
+        pbar.update(len(batch))
     pbar.close()
 
+    reader.join()
     cap.release()
     if proc is not None:
         proc.stdin.close()  # type: ignore[union-attr]
@@ -407,8 +470,8 @@ def infer_frames(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     for img_path in tqdm(image_paths, desc="Frame inference"):
-        rgb = np.array(Image.open(img_path).convert("RGB"))
-        _, mask, confidence = predict(model, rgb, transform, device, threshold, roi)
+        gray = np.array(Image.open(img_path).convert("L"))
+        _, mask, confidence = predict(model, gray, transform, device, threshold, roi)
         np.savez_compressed(
             output_dir / f"{img_path.stem}.npz",
             mask=mask,
