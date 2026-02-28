@@ -167,6 +167,64 @@ def predict(
     return crop, mask, confidence
 
 
+@torch.no_grad()
+def predict_batch(
+    model: nn.Module,
+    crops: list[np.ndarray],
+    transform: A.Compose,
+    device: torch.device,
+    threshold: float = 0.5,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Run model on a batch of already-cropped RGB frames.
+
+    Returns a list of ``(mask, confidence)`` tuples, one per input crop.
+    """
+    tensors = [transform(image=c)["image"] for c in crops]
+    batch = torch.stack(tensors).pin_memory().to(device, non_blocking=True)
+    probs = torch.sigmoid(model(batch)).squeeze(1).cpu().numpy()
+
+    results: list[tuple[np.ndarray, np.ndarray]] = []
+    for i, crop in enumerate(crops):
+        inp_h, inp_w = crop.shape[:2]
+        prob = cv2.resize(probs[i], (inp_w, inp_h), interpolation=cv2.INTER_LINEAR)
+        mask = (prob > threshold).astype(np.uint8)
+        confidence = prob.astype(np.float32)
+        results.append((mask, confidence))
+    return results
+
+
+def _auto_batch_size(
+    model: nn.Module,
+    transform: A.Compose,
+    sample_hw: tuple[int, int],
+    device: torch.device,
+    cap: int = 128,
+) -> int:
+    """Determine the largest batch size that fits in GPU memory.
+
+    Runs a single trial forward pass, measures memory usage, and scales up
+    to fill ~80 % of free VRAM.  Returns 1 on CPU.
+    """
+    if device.type != "cuda":
+        return 1
+
+    dummy = np.zeros((sample_hw[0], sample_hw[1], 3), dtype=np.uint8)
+    tensor = transform(image=dummy)["image"].unsqueeze(0).to(device)
+
+    torch.cuda.reset_peak_memory_stats(device)
+    torch.cuda.synchronize(device)
+    mem_before = torch.cuda.memory_allocated(device)
+    with torch.no_grad():
+        model(tensor)
+    torch.cuda.synchronize(device)
+    mem_after = torch.cuda.peak_memory_allocated(device)
+
+    per_sample = max(mem_after - mem_before, 1)
+    free = torch.cuda.mem_get_info(device)[0]
+    batch = int(free * 0.8 / per_sample)
+    return max(1, min(batch, cap))
+
+
 def overlay(image_bgr: np.ndarray, mask: np.ndarray, alpha: float = 0.45) -> np.ndarray:
     out = image_bgr.copy()
     colour = np.array([50, 50, 220], dtype=np.float32)  # BGR: red
@@ -201,16 +259,32 @@ def _open_ffmpeg_writer(
     """Open an ffmpeg process that accepts raw BGR24 frames on stdin."""
     use_nvenc = shutil.which("nvidia-smi") is not None
     cmd = [
-        "ffmpeg", "-y",
-        "-f", "rawvideo",
-        "-pix_fmt", "bgr24",
-        "-s", f"{width}x{height}",
-        "-r", str(fps),
-        "-i", "pipe:0",
+        "ffmpeg",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "pipe:0",
     ]
     if use_nvenc:
-        cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll",
-                "-rc", "constqp", "-qp", "23"]
+        cmd += [
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p1",
+            "-tune",
+            "ll",
+            "-rc",
+            "constqp",
+            "-qp",
+            "23",
+        ]
     else:
         cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"]
     cmd += ["-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output_path)]
@@ -229,6 +303,7 @@ def infer_video(
     threshold: float,
     roi: Optional[dict],
     masks_output: Optional[Path] = None,
+    batch_size: int = 1,
 ) -> None:
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -244,24 +319,38 @@ def infer_video(
     # Collect masks if requested
     masks_list = [] if masks_output else None
 
-    for _ in tqdm(range(total), desc="Video inference"):
-        ret, frame = cap.read()
-        if not ret:
+    pbar = tqdm(total=total, desc="Video inference")
+    while True:
+        # Read a batch of frames
+        frames_bgr: list[np.ndarray] = []
+        crops_rgb: list[np.ndarray] = []
+        for _ in range(batch_size):
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frames_bgr.append(frame)
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            crop = crop_to_roi(rgb, roi) if roi is not None else rgb
+            crops_rgb.append(crop)
+        if not frames_bgr:
             break
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        crop_rgb, mask, _ = predict(model, rgb, transform, device, threshold, roi)
 
-        # Store mask for export (ROI-sized)
-        if masks_list is not None:
-            masks_list.append(mask)
+        results = predict_batch(model, crops_rgb, transform, device, threshold)
 
-        if proc is not None:
-            if roi is not None:
-                crop_bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
-                vis_crop = overlay(crop_bgr, mask)
-                proc.stdin.write(_embed_roi(frame, vis_crop, roi).tobytes())  # type: ignore[union-attr]
-            else:
-                proc.stdin.write(overlay(frame, mask).tobytes())  # type: ignore[union-attr]
+        for frame, crop_rgb, (mask, _confidence) in zip(frames_bgr, crops_rgb, results):
+            if masks_list is not None:
+                masks_list.append(mask)
+
+            if proc is not None:
+                if roi is not None:
+                    crop_bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
+                    vis_crop = overlay(crop_bgr, mask)
+                    proc.stdin.write(_embed_roi(frame, vis_crop, roi).tobytes())  # type: ignore[union-attr]
+                else:
+                    proc.stdin.write(overlay(frame, mask).tobytes())  # type: ignore[union-attr]
+
+        pbar.update(len(frames_bgr))
+    pbar.close()
 
     cap.release()
     if proc is not None:
@@ -345,7 +434,8 @@ class InferSettings(BaseSettings):
         "checkpoints/unet/best.pth", description="Checkpoint file to load"
     )
     overlay: str | None = Field(
-        None, description="Save overlay video to this path (e.g. predictions/overlay.mp4)"
+        None,
+        description="Save overlay video to this path (e.g. predictions/overlay.mp4)",
     )
     save_masks: str | None = Field(
         None, description="Save binary masks to compressed .npz file (e.g. masks.npz)"
@@ -364,6 +454,9 @@ class InferSettings(BaseSettings):
     no_roi: bool = Field(
         False, description="Disable ROI cropping and run inference on the full frame"
     )
+    batch_size: int = Field(
+        0, description="Batch size for inference (0 = auto-detect from GPU memory)"
+    )
 
     @classmethod
     def settings_customise_sources(
@@ -381,12 +474,18 @@ class InferSettings(BaseSettings):
 
     def cli_cmd(self) -> None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cudnn.benchmark = True
         print(f"Device: {device}")
 
         model, cfg = load_model(Path(self.checkpoint), device)
+        model = torch.compile(model)
 
         video_path = Path(self.video)
-        active_roi = None if self.no_roi else load_roi(video_path, Path(self.export_json))
+        active_roi = (
+            None if self.no_roi else load_roi(video_path, Path(self.export_json))
+        )
         if self.no_roi:
             print("ROI check: disabled (--no-roi)")
         elif active_roi is not None:
@@ -405,8 +504,26 @@ class InferSettings(BaseSettings):
         masks_path = Path(self.save_masks) if self.save_masks else None
 
         if overlay_path is None and masks_path is None:
-            print("No output requested. Use --overlay and/or --save_masks. Run with -h for help.")
+            print(
+                "No output requested. Use --overlay and/or --save_masks. Run with -h for help."
+            )
             return
+
+        if self.batch_size > 0:
+            bs = self.batch_size
+        else:
+            # Determine ROI crop size for the auto-sizing dummy tensor
+            if active_roi is not None:
+                sample_hw = (active_roi["h"], active_roi["w"])
+            else:
+                cap = cv2.VideoCapture(str(video_path))
+                sample_hw = (
+                    int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                    int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                )
+                cap.release()
+            bs = _auto_batch_size(model, transform, sample_hw, device)
+        print(f"Batch size: {bs}")
 
         infer_video(
             model,
@@ -417,6 +534,7 @@ class InferSettings(BaseSettings):
             self.threshold,
             active_roi,
             masks_output=masks_path,
+            batch_size=bs,
         )
 
 
