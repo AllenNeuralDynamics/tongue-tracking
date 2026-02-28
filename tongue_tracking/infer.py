@@ -365,11 +365,16 @@ class InferSettings(BaseSettings):
 
         video_path = Path(self.video)
         active_roi = None if self.no_roi else load_roi(video_path, Path(self.export_json))
-        if active_roi is not None:
+        if self.no_roi:
+            print("ROI check: disabled (--no-roi)")
+        elif active_roi is not None:
             print(
-                f"ROI active: x={active_roi['x']} y={active_roi['y']} "
+                f"ROI check: [OK]  {video_path}\n"
+                f"           x={active_roi['x']} y={active_roi['y']} "
                 f"{active_roi['w']}x{active_roi['h']} px"
             )
+        else:
+            print(f"ROI check: [MISSING]  {video_path}")
 
         img_h = self.img_h or cfg.get("img_h", 384)
         img_w = self.img_w or cfg.get("img_w", 512)

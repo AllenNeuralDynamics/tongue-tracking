@@ -43,7 +43,7 @@ max_workers = 4
 
 The tongue typically occupies a small part of the frame. Selecting a ROI significantly improves training efficiency and model performance.
 
-ROI selection is now integrated into the labeling tool (`tt-label`), which you'll use in the next step. The labeling tool allows you to define a crop region while viewing your video, and it automatically saves the ROI to `roi.json` for use by training and inference.
+ROI selection is integrated into the labeling tool (`tt-label`). The labeling tool lets you define a crop region while viewing your video and automatically saves the ROI into `labeled-data/export.json` (under the `rois` key) for use by training and inference.
 
 ### Step 3: Create initial labeled frames
 
@@ -118,7 +118,8 @@ uv run tt-train --epochs 300
 ```
 
 The model will automatically:
-- Use the ROI size from `roi.json` as the network input size
+- Read ROI dimensions from `labeled-data/export.json` and use them as the network input size
+- Print a ROI check at startup listing every video with `[OK]` / `[MISSING]` status
 - Split data into 80% train / 20% validation (seeded for reproducibility)
 - Apply data augmentation to training images
 - Save checkpoints to `checkpoints/` directory
@@ -149,41 +150,44 @@ Generate predictions on your video:
 
 ```bash
 # Overlay video with segmentation masks
-uv run tt-infer --video cropped.mp4
+uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
 
-# Export per-frame binary masks
-uv run tt-infer --frames
+# Save compressed per-frame binary masks
+uv run tt-infer video.mp4 --save_masks predictions/masks.npz
 
 # Both at once
-uv run tt-infer --video cropped.mp4 --frames
+uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save_masks predictions/masks.npz
 ```
 
 **Outputs:**
 - `predictions/overlay.mp4` — Video with red tongue overlay (ROI border shown if active)
-- `predictions/masks/` — Binary mask PNGs (0 = background, 255 = tongue)
+- `predictions/masks.npz` — Compressed binary masks for all frames (see "Working with compressed masks" below)
+
+The ROI is read automatically from `labeled-data/export.json`. A `ROI check: [OK]` / `[MISSING]` line is printed at startup.
 
 **Configuration** (`tt-infer.toml`):
 
 ```toml
 checkpoint   = "checkpoints/best.pth"
-dataset      = "labeled-data"
-output_video = "predictions/overlay.mp4"
-output_dir   = "predictions/masks"
-threshold    = 0.5           # binarization threshold
-roi          = true          # use ROI from roi.json
+threshold    = 0.5                        # binarization threshold
+export_json  = "labeled-data/export.json" # source of per-video ROIs
+# no_roi     = true                       # uncomment to disable ROI cropping
 ```
 
 **Advanced options:**
 
 ```bash
 # Use a specific checkpoint
-uv run tt-infer --checkpoint checkpoints/last.pth --video cropped.mp4
+uv run tt-infer video.mp4 --checkpoint checkpoints/last.pth --save_masks masks.npz
 
 # Adjust binarization threshold
-uv run tt-infer --video cropped.mp4 --threshold 0.4
+uv run tt-infer video.mp4 --save_masks masks.npz --threshold 0.4
 
 # Ignore ROI and run on full frame
-uv run tt-infer --video cropped.mp4 --no-roi
+uv run tt-infer video.mp4 --save_masks masks.npz --no-roi
+
+# Point to a different export.json
+uv run tt-infer video.mp4 --export-json /other/path/export.json --save_masks masks.npz
 ```
 
 ### Step 7: Iterative refinement (Optional)
@@ -213,7 +217,7 @@ If predictions aren't satisfactory:
 
 4. **Re-run inference** to check improvements:
    ```bash
-   uv run tt-infer --video cropped.mp4 --frames
+   uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
    ```
 
 ---
@@ -255,11 +259,21 @@ uv run tt-extract --video path/to/video.mp4 --dataset path/to/dataset
 
 ROI selection is integrated into the labeling tool (`tt-label`). When the tongue occupies only a small part of the frame, training and inference on the full 720×540 image wastes compute and makes learning harder. The labeling tool includes ROI selection functionality that lets you define a fixed-size crop window while viewing and annotating your video.
 
-Once `roi.json` exists:
+ROIs are stored per-video in `labeled-data/export.json` under the `rois` key:
 
-- `tt-train` reads the ROI dimensions and uses them as the network input size (no manual `--img-h/--img-w` needed).
-- `tt-infer` crops every frame to the ROI before running the model, and — for video output — composites the prediction back into the full frame with a border marking the region.
-- Delete `roi.json` to revert to full-frame mode.
+```json
+{
+  "rois": {
+    "C:/Data/.../video.mp4": {"x": 88, "y": 327, "w": 64, "h": 64}
+  }
+}
+```
+
+Once a ROI is defined:
+
+- `tt-train` reads ROI dimensions from `export.json` and uses them as the network input size (no manual `--img-h/--img-w` needed). A **ROI check** block is printed at startup listing `[OK]`/`[MISSING]` for every referenced video.
+- `tt-infer` reads the ROI from `export.json` for the given video path, crops every frame before running the model, and — for video output — composites the prediction back into the full frame with a border marking the region. A **ROI check** line is printed at startup.
+- Pass `--no-roi` to either tool to revert to full-frame mode.
 
 See the "SAM2-Assisted Labeling" section below for how to use the ROI selection within the labeling tool.
 
@@ -340,7 +354,7 @@ uv run tt-train                           # fresh training, 300 epochs, GPU auto
 uv run tt-train --epochs 500 --batch-size 8
 ```
 
-If `roi.json` exists the network input size is set automatically from the ROI dimensions.
+If a ROI is defined in `labeled-data/export.json` for the referenced video(s), the network input size is set automatically from the ROI dimensions.
 Override with `--img-h` / `--img-w` if you want to resize the crop before feeding it to the network.
 
 **Checkpoints** are written to `checkpoints/`:
@@ -394,23 +408,23 @@ Combined BCE + Dice (50/50 split). Dice handles the class imbalance from small t
 ## Inference
 
 ```bash
-# Overlay segmentation on the full video (ROI applied automatically):
-uv run tt-infer --video cropped.mp4
-
-# Save binary mask PNGs for every frame in JPEGImages/:
-uv run tt-infer --frames
-
-# Both at once:
-uv run tt-infer --video cropped.mp4 --frames
+# Overlay segmentation on the full video (ROI applied automatically from export.json):
+uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
 
 # Save compressed binary masks for offline analysis:
-uv run tt-infer --video video.mp4 --save_masks masks.npz
+uv run tt-infer video.mp4 --save_masks masks.npz
+
+# Both at once:
+uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save_masks masks.npz
 
 # Use a specific checkpoint or threshold:
-uv run tt-infer --checkpoint checkpoints/last.pth --threshold 0.4
+uv run tt-infer video.mp4 --save_masks masks.npz --checkpoint checkpoints/last.pth --threshold 0.4
 
-# Ignore roi.json and run on the full frame:
-uv run tt-infer --video cropped.mp4 --no-roi
+# Disable ROI and run on the full frame:
+uv run tt-infer video.mp4 --save_masks masks.npz --no-roi
+
+# Point to a different export.json:
+uv run tt-infer video.mp4 --save_masks masks.npz --export-json /other/path/export.json
 ```
 
 **Outputs:**
@@ -418,7 +432,7 @@ uv run tt-infer --video cropped.mp4 --no-roi
 | Path                        | Content                                        |
 |-----------------------------|------------------------------------------------|
 | `predictions/overlay.mp4`   | Full frame with red tongue overlay (ROI region marked with a border if active) |
-| `predictions/masks/*.png`   | Binary mask PNGs at ROI size (0 = background, 255 = tongue) |
+| `predictions/masks.npz`     | Compressed binary masks at ROI size (see below) |
 | `*.npz` (if `--save_masks`) | Compressed binary masks for all frames — optimized for offline analysis |
 
 The image size used at inference is read from the checkpoint so it always matches training.
@@ -474,8 +488,8 @@ tongue_tracking/
     ├── models.py
     └── video.py
 
-roi.json            # saved ROI (created by tt-label, auto-read by train + infer)
 labeled-data/       # VOC 1.1 dataset (see above)
+  export.json       # per-video ROIs (rois key) + frame index/annotation data
 checkpoints/        # saved model weights + training log
   ├── unet/         # U-Net checkpoints
   ├── unetpp/       # U-Net++ checkpoints
@@ -499,7 +513,7 @@ uv run tt-label
 uv run tt-train --epochs 300
 
 # 4. Check predictions
-uv run tt-infer --video cropped.mp4 --frames
+uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
 
 # 5. Refine with more SAM2 labels if needed
 uv run tt-label
@@ -519,7 +533,7 @@ uv run tt-label
 uv run tt-train --epochs 300
 
 # 4. Check predictions
-uv run tt-infer --video cropped.mp4 --frames
+uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
 
 # 5. Add more labels, then fine-tune
 uv run tt-train --resume checkpoints/best.pth --new-labels --epochs 200
@@ -555,5 +569,5 @@ uv run tt-train --resume checkpoints/best.pth --new-labels --epochs 200
   uv run tt-train --model unet   --epochs 300   # → checkpoints/unet/
   uv run tt-train --model unetpp --epochs 300   # → checkpoints/unetpp/
 
-  uv run tt-infer --checkpoint checkpoints/unet/best.pth   --video cropped.mp4 --output-video predictions/unet.mp4
-  uv run tt-infer --checkpoint checkpoints/unetpp/best.pth --video cropped.mp4 --output-video predictions/unetpp.mp4
+  uv run tt-infer cropped.mp4 --checkpoint checkpoints/unet/best.pth   --overlay predictions/unet.mp4
+  uv run tt-infer cropped.mp4 --checkpoint checkpoints/unetpp/best.pth --overlay predictions/unetpp.mp4
