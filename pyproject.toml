@@ -34,6 +34,7 @@ tt-download = "tongue_tracking.download:main"
 tt-extract  = "tongue_tracking.extract:main"
 tt-label    = "tongue_tracking.label.app:main"
 tt-train    = "tongue_tracking.train:main"
+tt-eval       = "tongue_tracking.eval:main"
 tt-infer      = "tongue_tracking.infer:main"
 tt-transcode  = "tongue_tracking.transcode:main"
 

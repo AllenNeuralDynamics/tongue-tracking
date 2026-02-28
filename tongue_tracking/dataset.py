@@ -14,9 +14,9 @@ from .roi import crop_to_roi
 # Tongue class color as defined in labelmap.txt
 TONGUE_RGB = np.array([250, 50, 83], dtype=np.uint8)
 
-# ImageNet stats for normalisation (reasonable starting point for fine-tuning)
-_MEAN = (0.485, 0.456, 0.406)
-_STD = (0.229, 0.224, 0.225)
+# Grayscale normalisation stats (average of ImageNet RGB channels)
+_MEAN = (0.449,)
+_STD = (0.226,)
 
 
 def build_transforms(train: bool, img_h: int = 384, img_w: int = 512) -> A.Compose:
@@ -46,14 +46,8 @@ def build_transforms(train: bool, img_h: int = 384, img_w: int = 512) -> A.Compo
             ),
             A.ElasticTransform(alpha=40, sigma=5, p=0.3),
             A.GridDistortion(num_steps=5, distort_limit=0.2, p=0.2),
-            # ── Colour / intensity ─────────────────────────────────────────────
+            # ── Intensity ──────────────────────────────────────────────────────
             A.RandomBrightnessContrast(brightness_limit=0.3, contrast_limit=0.3, p=0.7),
-            A.HueSaturationValue(
-                hue_shift_limit=8,
-                sat_shift_limit=25,
-                val_shift_limit=20,
-                p=0.5,
-            ),
             A.GaussianBlur(blur_limit=(3, 7), p=0.3),
             A.GaussNoise(std_range=(0.01, 0.06), p=0.4),
             # ── Occlusion ──────────────────────────────────────────────────────
@@ -173,7 +167,7 @@ class TongueSegDataset(Dataset):
         return len(self.image_paths)
 
     def __getitem__(self, idx: int):
-        image = np.array(Image.open(self.image_paths[idx]).convert("RGB"))
+        image = np.array(Image.open(self.image_paths[idx]).convert("L"))  # (H, W)
         mask_rgb = np.array(Image.open(self.mask_paths[idx]).convert("RGB"))
 
         # Binary mask: 1 where the pixel matches the tongue colour
@@ -184,6 +178,9 @@ class TongueSegDataset(Dataset):
         if roi is not None:
             image = crop_to_roi(image, roi)
             mask = crop_to_roi(mask, roi)
+
+        # Albumentations expects HWC — add channel dim for grayscale
+        image = image[:, :, np.newaxis]
 
         out = self.transforms(image=image, mask=mask)
         # mask shape after ToTensorV2: (H, W) → add channel dim → (1, H, W)
