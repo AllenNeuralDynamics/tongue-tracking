@@ -19,7 +19,7 @@ import numpy as np
 from PIL import Image
 from PySide6.QtCore import QObject, Signal
 
-from ..roi import crop_to_roi, ensure_landscape
+from ..roi import crop_to_roi
 from .models import Annotation, CropROI
 
 TONGUE_COLOR = (250, 50, 83)  # RGB
@@ -99,11 +99,6 @@ class DatasetStore(QObject):
                 frame_bgr = crop_to_roi(frame_bgr, roi_dict)
                 if mask is not None and mask.shape[0] == orig_h:
                     mask = crop_to_roi(mask, roi_dict)
-
-            # Transpose portrait crops to landscape for the network
-            frame_bgr = ensure_landscape(frame_bgr)
-            if mask is not None:
-                mask = ensure_landscape(mask)
 
             jpeg_path = self._jpeg_dir / f"{frame_id}.jpg"
             cv2.imwrite(str(jpeg_path), frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])

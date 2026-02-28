@@ -10,7 +10,6 @@ from typing import Optional
 import numpy as np
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 
-from ..roi import undo_landscape
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -289,42 +288,24 @@ class MainWindow(QMainWindow):
         # --- ROI width spinbox ---
         self.toolbar.addWidget(QLabel(" W:"))
         self._roi_w_spin = QSpinBox()
-        self._roi_w_spin.setRange(384, 9999)
+        self._roi_w_spin.setRange(64, 9999)
         self._roi_w_spin.setValue(512)
-        self._roi_w_spin.setSingleStep(16)
+        self._roi_w_spin.setSingleStep(32)
         self._roi_w_spin.setFixedWidth(70)
-        self._roi_w_spin.setToolTip("ROI width (pixels)")
+        self._roi_w_spin.setToolTip("ROI width (must be a multiple of 32)")
         self._roi_w_spin.valueChanged.connect(self._on_roi_w_changed)
         self.toolbar.addWidget(self._roi_w_spin)
-
-        # --- Aspect ratio lock (canonical 4:3 W:H = network resolution) ---
-        self._roi_link_btn = QPushButton("4:3")
-        self._roi_link_btn.setCheckable(True)
-        self._roi_link_btn.setChecked(True)
-        self._roi_link_btn.setFixedWidth(40)
-        self._roi_link_btn.setToolTip("Lock 4:3 aspect ratio (click to unlock)")
-        self._roi_link_btn.clicked.connect(self._on_roi_link_toggled)
-        self.toolbar.addWidget(self._roi_link_btn)
 
         # --- ROI height spinbox ---
         self.toolbar.addWidget(QLabel(" H:"))
         self._roi_h_spin = QSpinBox()
-        self._roi_h_spin.setRange(384, 9999)
+        self._roi_h_spin.setRange(64, 9999)
         self._roi_h_spin.setValue(384)
-        self._roi_h_spin.setSingleStep(16)
+        self._roi_h_spin.setSingleStep(32)
         self._roi_h_spin.setFixedWidth(70)
-        self._roi_h_spin.setToolTip("ROI height (pixels)")
+        self._roi_h_spin.setToolTip("ROI height (must be a multiple of 32)")
         self._roi_h_spin.valueChanged.connect(self._on_roi_h_changed)
         self.toolbar.addWidget(self._roi_h_spin)
-
-        # --- Portrait / Landscape toggle ---
-        self._roi_orient_btn = QPushButton("L")
-        self._roi_orient_btn.setCheckable(True)
-        self._roi_orient_btn.setChecked(False)  # landscape by default
-        self._roi_orient_btn.setFixedWidth(30)
-        self._roi_orient_btn.setToolTip("Landscape mode (click for portrait)")
-        self._roi_orient_btn.clicked.connect(self._on_roi_orient_toggled)
-        self.toolbar.addWidget(self._roi_orient_btn)
 
         # --- Hide / Clear ROI ---
         hide_roi_btn = QPushButton("Hide ROI")
@@ -717,11 +698,6 @@ class MainWindow(QMainWindow):
         self._roi_h_spin.setMaximum(session.vm.height)
         if session.crop_roi is not None:
             roi = session.crop_roi
-            is_portrait = roi.h > roi.w
-            self._roi_orient_btn.blockSignals(True)
-            self._roi_orient_btn.setChecked(is_portrait)
-            self._roi_orient_btn.setText("P" if is_portrait else "L")
-            self._roi_orient_btn.blockSignals(False)
             self._roi_w_spin.blockSignals(True)
             self._roi_h_spin.blockSignals(True)
             self._roi_w_spin.setValue(roi.w)
@@ -1059,59 +1035,20 @@ class MainWindow(QMainWindow):
 
     def _on_roi_w_changed(self) -> None:
         w = self._roi_w_spin.value()
-        if self._roi_link_btn.isChecked():
-            ratio = 3 / 4 if not self._roi_orient_btn.isChecked() else 4 / 3
-            h = max(384, int(round(w * ratio)))
-            self._roi_h_spin.blockSignals(True)
-            self._roi_h_spin.setValue(h)
-            self._roi_h_spin.blockSignals(False)
+        snapped = max(64, round(w / 32) * 32)
+        if snapped != w:
+            self._roi_w_spin.blockSignals(True)
+            self._roi_w_spin.setValue(snapped)
+            self._roi_w_spin.blockSignals(False)
         self._update_existing_roi_dimensions()
 
     def _on_roi_h_changed(self) -> None:
         h = self._roi_h_spin.value()
-        if self._roi_link_btn.isChecked():
-            ratio = 3 / 4 if not self._roi_orient_btn.isChecked() else 4 / 3
-            w = max(384, int(round(h / ratio)))
-            self._roi_w_spin.blockSignals(True)
-            self._roi_w_spin.setValue(w)
-            self._roi_w_spin.blockSignals(False)
-        self._update_existing_roi_dimensions()
-
-    def _on_roi_link_toggled(self) -> None:
-        if self._roi_link_btn.isChecked():
-            self._roi_link_btn.setText("4:3")
-            self._roi_link_btn.setToolTip("Lock 4:3 aspect ratio (click to unlock)")
-            self._enforce_aspect_ratio()
-        else:
-            self._roi_link_btn.setText("free")
-            self._roi_link_btn.setToolTip("Aspect ratio unlocked. Click to lock.")
-
-    def _on_roi_orient_toggled(self) -> None:
-        portrait = self._roi_orient_btn.isChecked()
-        self._roi_orient_btn.setText("P" if portrait else "L")
-        self._roi_orient_btn.setToolTip(
-            "Portrait mode (click for landscape)" if portrait else
-            "Landscape mode (click for portrait)"
-        )
-        # Swap W and H
-        w = self._roi_w_spin.value()
-        h = self._roi_h_spin.value()
-        self._roi_w_spin.blockSignals(True)
-        self._roi_h_spin.blockSignals(True)
-        self._roi_w_spin.setValue(h)
-        self._roi_h_spin.setValue(w)
-        self._roi_w_spin.blockSignals(False)
-        self._roi_h_spin.blockSignals(False)
-        self._update_existing_roi_dimensions()
-
-    def _enforce_aspect_ratio(self) -> None:
-        """Snap current W/H to the canonical 4:3 aspect ratio, keeping W."""
-        w = self._roi_w_spin.value()
-        ratio = 3 / 4 if not self._roi_orient_btn.isChecked() else 4 / 3
-        h = max(384, int(round(w * ratio)))
-        self._roi_h_spin.blockSignals(True)
-        self._roi_h_spin.setValue(h)
-        self._roi_h_spin.blockSignals(False)
+        snapped = max(64, round(h / 32) * 32)
+        if snapped != h:
+            self._roi_h_spin.blockSignals(True)
+            self._roi_h_spin.setValue(snapped)
+            self._roi_h_spin.blockSignals(False)
         self._update_existing_roi_dimensions()
 
     def _update_existing_roi_dimensions(self) -> None:
@@ -1303,15 +1240,13 @@ class MainWindow(QMainWindow):
         sam2_fs = session.get_or_create_frame_state(fi)
 
         # Load mask from dataset if not in memory.
-        # On-disk masks are cropped to ROI and rotated to landscape;
-        # reverse both so the mask aligns with the full-frame canvas.
+        # On-disk masks are cropped to ROI; embed back into full frame
+        # so the mask aligns with the full-frame canvas.
         if sam2_fs.current_mask is None:
             loaded_mask = self.dataset.load_mask(fi, session.video_path)
             if loaded_mask is not None:
                 roi = session.crop_roi
                 if roi is not None:
-                    was_portrait = roi.h > roi.w
-                    loaded_mask = undo_landscape(loaded_mask, was_portrait)
                     full = np.zeros(
                         (session.vm.height, session.vm.width), dtype=loaded_mask.dtype
                     )

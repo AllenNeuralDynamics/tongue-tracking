@@ -19,7 +19,7 @@ from pathlib import Path
 
 import cv2
 
-from .roi import crop_to_roi, ensure_landscape
+from .roi import crop_to_roi
 from pydantic import Field
 from pydantic_settings import (
     BaseSettings,
@@ -109,7 +109,6 @@ def extract_frames(dataset_dir: Path) -> None:
 
             if roi is not None:
                 frame = crop_to_roi(frame, roi)
-            frame = ensure_landscape(frame)
 
             cv2.imwrite(str(out_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
             extracted += 1

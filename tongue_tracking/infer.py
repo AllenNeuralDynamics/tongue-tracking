@@ -52,7 +52,7 @@ from pydantic_settings import (
 )
 from tqdm import tqdm
 
-from .roi import crop_to_roi, ensure_landscape, undo_landscape
+from .roi import crop_to_roi
 from .unet import build_model
 
 _MEAN = (0.485, 0.456, 0.406)
@@ -155,15 +155,12 @@ def predict(
         confidence:  Float32 confidence map (0.0-1.0) at the size of crop_rgb.
     """
     crop = crop_to_roi(image_rgb, roi) if roi is not None else image_rgb
-    was_portrait = crop.shape[0] > crop.shape[1]
-    model_input = ensure_landscape(crop)
-    inp_h, inp_w = model_input.shape[:2]
+    inp_h, inp_w = crop.shape[:2]
 
-    tensor = transform(image=model_input)["image"].unsqueeze(0).to(device)
+    tensor = transform(image=crop)["image"].unsqueeze(0).to(device)
     logit = model(tensor)
     prob = torch.sigmoid(logit).squeeze().cpu().numpy()
     prob = cv2.resize(prob, (inp_w, inp_h), interpolation=cv2.INTER_LINEAR)
-    prob = undo_landscape(prob, was_portrait)
 
     confidence = prob.astype(np.float32)
     mask = (prob > threshold).astype(np.uint8)
