@@ -72,11 +72,23 @@ def _check_rois(dataset_dir: Path) -> None:
 
 
 def _infer_image_size(dataset_dir: Path) -> tuple[int, int] | None:
-    """Return (height, width) from the first JPEG in the dataset.
+    """Return (height, width) for the training resolution.
 
-    Images are stored pre-cropped to the ROI on disk, so the JPEG
-    dimensions already reflect the training resolution.
+    Prefers the ROI dimensions from ``export.json`` (since images are
+    stored full-frame and cropped to the ROI at load time).  Falls back
+    to the first JPEG's dimensions for datasets without an ROI.
     """
+    export_path = dataset_dir / "export.json"
+    if export_path.exists():
+        try:
+            data = json.loads(export_path.read_text(encoding="utf-8"))
+            rois = data.get("rois", {})
+            if rois:
+                roi = next(iter(rois.values()))
+                return roi["h"], roi["w"]
+        except Exception:
+            pass
+
     img_dir = dataset_dir / "JPEGImages"
     jpegs = sorted(img_dir.glob("*.jpg"))
     if not jpegs:
@@ -300,7 +312,9 @@ class TrainSettings(BaseSettings):
         # ── Model + optimiser + scheduler ─────────────────────────────────────
         features = tuple(self.features)
         model = build_model(arch, features=features).to(device)
-        print(f"Model: {arch}  features={features}  Parameters: {count_parameters(model):,}")
+        print(
+            f"Model: {arch}  features={features}  Parameters: {count_parameters(model):,}"
+        )
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=self.lr, weight_decay=1e-4)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(

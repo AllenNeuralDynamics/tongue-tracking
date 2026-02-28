@@ -18,8 +18,6 @@ import json
 from pathlib import Path
 
 import cv2
-
-from .roi import crop_to_roi
 from pydantic import Field
 from pydantic_settings import (
     BaseSettings,
@@ -44,15 +42,11 @@ def extract_frames(dataset_dir: Path) -> None:
         print("No frames in export.json — nothing to extract.")
         return
 
-    rois = data.get("rois", {})
-
     output_dir = dataset_dir / "JPEGImages"
     output_dir.mkdir(exist_ok=True)
 
     mask_dir = dataset_dir / "SegmentationClass"
-    n_with_mask = sum(
-        1 for fid in frames if (mask_dir / f"{fid}.png").exists()
-    )
+    n_with_mask = sum(1 for fid in frames if (mask_dir / f"{fid}.png").exists())
 
     # Group frames by video for efficient extraction (one VideoCapture per video)
     by_video: dict[str, list[tuple[str, int]]] = {}
@@ -72,7 +66,9 @@ def extract_frames(dataset_dir: Path) -> None:
     for video_path, frame_list in by_video.items():
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
-            print(f"WARNING: Cannot open video {video_path}, skipping {len(frame_list)} frames")
+            print(
+                f"WARNING: Cannot open video {video_path}, skipping {len(frame_list)} frames"
+            )
             errors += len(frame_list)
             continue
 
@@ -83,8 +79,6 @@ def extract_frames(dataset_dir: Path) -> None:
             f"{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} @ "
             f"{cap.get(cv2.CAP_PROP_FPS):.0f}fps)"
         )
-
-        roi = rois.get(video_path)
 
         # Sort by frame index for sequential access (better I/O pattern)
         for frame_id, frame_idx in sorted(frame_list, key=lambda x: x[1]):
@@ -103,19 +97,20 @@ def extract_frames(dataset_dir: Path) -> None:
             cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             ret, frame = cap.read()
             if not ret:
-                print(f"    WARNING: could not read {frame_id} (idx {frame_idx}), skipping")
+                print(
+                    f"    WARNING: could not read {frame_id} (idx {frame_idx}), skipping"
+                )
                 errors += 1
                 continue
-
-            if roi is not None:
-                frame = crop_to_roi(frame, roi)
 
             cv2.imwrite(str(out_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
             extracted += 1
 
         cap.release()
 
-    print(f"\nDone. Extracted: {extracted}  Already present: {skipped}  Errors: {errors}")
+    print(
+        f"\nDone. Extracted: {extracted}  Already present: {skipped}  Errors: {errors}"
+    )
     print("\nDataset summary:")
     print(f"  JPEGImages/        : {len(list(output_dir.glob('*.jpg')))} images")
     print(f"  SegmentationClass/ : {len(list(mask_dir.glob('*.png')))} masks")

@@ -1,5 +1,6 @@
 """Dataset and augmentation pipeline for tongue segmentation."""
 
+import json
 from pathlib import Path
 
 import albumentations as A
@@ -7,6 +8,8 @@ import numpy as np
 from albumentations.pytorch import ToTensorV2
 from PIL import Image
 from torch.utils.data import Dataset
+
+from .roi import crop_to_roi
 
 # Tongue class color as defined in labelmap.txt
 TONGUE_RGB = np.array([250, 50, 83], dtype=np.uint8)
@@ -97,6 +100,29 @@ def _find_pairs(dataset_dir: Path) -> list[tuple[Path, Path]]:
     return pairs
 
 
+def _build_roi_map(dataset_dir: Path) -> dict[str, dict]:
+    """Return a mapping of frame_id → ROI dict from export.json.
+
+    If export.json is missing or a frame has no ROI, the frame_id is
+    simply absent from the returned dict.
+    """
+    export_path = dataset_dir / "export.json"
+    if not export_path.exists():
+        return {}
+    try:
+        data = json.loads(export_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    frames = data.get("frames", {})
+    rois = data.get("rois", {})
+    roi_map: dict[str, dict] = {}
+    for frame_id, meta in frames.items():
+        roi = rois.get(meta.get("video", ""))
+        if roi is not None:
+            roi_map[frame_id] = roi
+    return roi_map
+
+
 class TongueSegDataset(Dataset):
     """Paired image + binary mask dataset.
 
@@ -104,8 +130,9 @@ class TongueSegDataset(Dataset):
     additional labels always assigns the same frames to the same split.
     New frames are appended to the pool; they do NOT reshuffle existing pairs.
 
-    Images and masks are stored pre-cropped to the ROI on disk (by tt-label
-    and tt-extract), so no runtime cropping is needed.
+    Images and masks are stored at full-frame resolution on disk.  ROI
+    cropping is applied at load time using metadata from ``export.json``,
+    so changing the ROI never invalidates saved data.
 
     Args:
         dataset_dir: Root of the VOC-style dataset (contains JPEGImages/, SegmentationClass/).
@@ -139,6 +166,7 @@ class TongueSegDataset(Dataset):
         selected = [pairs[i] for i in (idx[n_val:] if train else idx[:n_val])]
         self.image_paths, self.mask_paths = zip(*selected)
 
+        self._roi_map = _build_roi_map(dataset_dir)
         self.transforms = build_transforms(train, img_h, img_w)
 
     def __len__(self) -> int:
@@ -150,6 +178,12 @@ class TongueSegDataset(Dataset):
 
         # Binary mask: 1 where the pixel matches the tongue colour
         mask = np.all(mask_rgb == TONGUE_RGB, axis=-1).astype(np.float32)
+
+        # Crop to ROI if one is defined for this frame
+        roi = self._roi_map.get(self.image_paths[idx].stem)
+        if roi is not None:
+            image = crop_to_roi(image, roi)
+            mask = crop_to_roi(mask, roi)
 
         out = self.transforms(image=image, mask=mask)
         # mask shape after ToTensorV2: (H, W) → add channel dim → (1, H, W)

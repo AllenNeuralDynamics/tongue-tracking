@@ -19,7 +19,6 @@ import numpy as np
 from PIL import Image
 from PySide6.QtCore import QObject, Signal
 
-from ..roi import crop_to_roi
 from .models import Annotation, CropROI
 
 TONGUE_COLOR = (250, 50, 83)  # RGB
@@ -28,7 +27,7 @@ TONGUE_COLOR = (250, 50, 83)  # RGB
 class DatasetStore(QObject):
     """All reads and writes to labeled-data/ go through here."""
 
-    frame_saved = Signal(int, str)    # (frame_idx, video_path)
+    frame_saved = Signal(int, str)  # (frame_idx, video_path)
     frame_removed = Signal(int, str)  # (frame_idx, video_path)
 
     def __init__(self, root: Path = Path("labeled-data")) -> None:
@@ -65,9 +64,7 @@ class DatasetStore(QObject):
         """Return sorted list of frame indices in the dataset for this video."""
         suffix = "_" + hashlib.sha256(video_path.encode()).digest()[:8].hex()
         return sorted(
-            int(fid.split("_")[0])
-            for fid in self._index
-            if fid.endswith(suffix)
+            int(fid.split("_")[0]) for fid in self._index if fid.endswith(suffix)
         )
 
     def save_frame(
@@ -80,34 +77,27 @@ class DatasetStore(QObject):
     ) -> bool:
         """Write one frame + mask to the dataset. Idempotent. Returns True on success.
 
-        When *roi* is provided the image and mask are cropped to the ROI
-        before saving, so the on-disk dataset contains only the region of
-        interest.  Full-frame masks (from SAM2) are detected by comparing
-        their height to the uncropped frame and cropped accordingly;
-        already-cropped masks (from a previous export) are left as-is.
+        Images and masks are saved at full-frame resolution.  ROI cropping
+        is deferred to training and inference time so that changing the ROI
+        never invalidates data already on disk.
         """
         try:
-            for d in [self._jpeg_dir, self._seg_class_dir, self._seg_obj_dir, self._imageset_dir]:
+            for d in [
+                self._jpeg_dir,
+                self._seg_class_dir,
+                self._seg_obj_dir,
+                self._imageset_dir,
+            ]:
                 d.mkdir(parents=True, exist_ok=True)
 
             frame_id = self.make_frame_id(frame_idx, video_path)
-
-            # Crop to ROI before saving
-            if roi is not None:
-                roi_dict = roi.model_dump()
-                orig_h = frame_bgr.shape[0]
-                frame_bgr = crop_to_roi(frame_bgr, roi_dict)
-                if mask is not None and mask.shape[0] == orig_h:
-                    mask = crop_to_roi(mask, roi_dict)
 
             jpeg_path = self._jpeg_dir / f"{frame_id}.jpg"
             cv2.imwrite(str(jpeg_path), frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
 
             # Build mask image
             if mask is not None:
-                mask_rgb = np.zeros(
-                    (mask.shape[0], mask.shape[1], 3), dtype=np.uint8
-                )
+                mask_rgb = np.zeros((mask.shape[0], mask.shape[1], 3), dtype=np.uint8)
                 mask_binary = (mask > 0).astype(np.uint8)
                 mask_rgb[mask_binary == 1] = TONGUE_COLOR
             else:
@@ -152,9 +142,7 @@ class DatasetStore(QObject):
         # Remove from export.json
         if self._export_json.exists():
             try:
-                export_data = json.loads(
-                    self._export_json.read_text(encoding="utf-8")
-                )
+                export_data = json.loads(self._export_json.read_text(encoding="utf-8"))
                 if frame_id in export_data.get("frames", {}):
                     del export_data["frames"][frame_id]
                     self._atomic_write_json(self._export_json, export_data)
@@ -172,7 +160,6 @@ class DatasetStore(QObject):
                 old = np.array(Image.open(mask_path))
                 blank = np.zeros_like(old)
                 Image.fromarray(blank).save(mask_path)
-
 
     def load_mask(
         self,
@@ -202,9 +189,7 @@ class DatasetStore(QObject):
         export_data: dict = {"frames": {}, "rois": {}, "annotations": {}}
         if self._export_json.exists():
             try:
-                export_data = json.loads(
-                    self._export_json.read_text(encoding="utf-8")
-                )
+                export_data = json.loads(self._export_json.read_text(encoding="utf-8"))
                 export_data.setdefault("frames", {})
                 export_data.setdefault("rois", {})
                 export_data.setdefault("annotations", {})
@@ -252,9 +237,7 @@ class DatasetStore(QObject):
         export_data: dict = {"frames": {}, "rois": {}, "annotations": {}}
         if self._export_json.exists():
             try:
-                export_data = json.loads(
-                    self._export_json.read_text(encoding="utf-8")
-                )
+                export_data = json.loads(self._export_json.read_text(encoding="utf-8"))
                 export_data.setdefault("frames", {})
                 export_data.setdefault("rois", {})
                 export_data.setdefault("annotations", {})
