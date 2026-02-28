@@ -1,0 +1,354 @@
+"""VideoSession: per-video domain state with Qt signal notifications."""
+
+from __future__ import annotations
+
+import random
+from PySide6.QtCore import QObject, Signal
+
+from .models import Annotation, CropROI, SAM2FrameState
+from .video import VideoManager
+
+
+class VideoSession(QObject):
+    """Encapsulates all mutable state for a single open video.
+
+    Every mutation method emits the appropriate signal so that the UI
+    layer can react without polling.
+    """
+
+    # Navigation
+    frame_changed = Signal(int)  # current frame index
+    nav_indices_changed = Signal(int)  # count of subsampled indices
+
+    # Selected frames
+    selected_frames_changed = Signal()
+
+    # Crop ROI
+    crop_roi_changed = Signal(object)  # CropROI | None
+
+    # Annotations
+    annotations_changed = Signal()
+
+    # SAM2
+    sam2_frame_updated = Signal(int)  # frame index whose state changed
+    sam2_mask_produced = Signal(int, object)  # frame_idx, mask
+
+    def __init__(self, video_path: str, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._video_path = video_path
+        self._vm = VideoManager(video_path)
+
+        # Navigation state
+        self._subsampled_indices: list[int] = list(range(self._vm.total_frames))
+        self._current_frame_pos: int = 0
+        self._only_selected_frames: bool = False
+
+        # Selected frames (sorted frame indices marked for export)
+        self._selected_frames: list[int] = []
+
+        # Crop ROI
+        self._crop_roi: CropROI | None = None
+
+        # Annotations
+        self._annotations: list[Annotation] = []
+
+        # SAM2 per-frame state
+        self._sam2_frame_states: dict[int, SAM2FrameState] = {}
+
+    # ------------------------------------------------------------------
+    # Properties (read-only)
+    # ------------------------------------------------------------------
+
+    @property
+    def video_path(self) -> str:
+        return self._video_path
+
+    @property
+    def vm(self) -> VideoManager:
+        return self._vm
+
+    @property
+    def subsampled_indices(self) -> list[int]:
+        return self._subsampled_indices
+
+    @property
+    def current_frame_pos(self) -> int:
+        return self._current_frame_pos
+
+    @property
+    def current_frame_index(self) -> int | None:
+        if not self._subsampled_indices:
+            return None
+        if 0 <= self._current_frame_pos < len(self._subsampled_indices):
+            return self._subsampled_indices[self._current_frame_pos]
+        return None
+
+    @property
+    def only_selected_frames(self) -> bool:
+        return self._only_selected_frames
+
+    @property
+    def selected_frames(self) -> list[int]:
+        return self._selected_frames
+
+    @property
+    def crop_roi(self) -> CropROI | None:
+        return self._crop_roi
+
+    @property
+    def annotations(self) -> list[Annotation]:
+        return self._annotations
+
+    @property
+    def sam2_frame_states(self) -> dict[int, SAM2FrameState]:
+        return self._sam2_frame_states
+
+    # ------------------------------------------------------------------
+    # Navigation
+    # ------------------------------------------------------------------
+
+    def navigate_to_pos(self, pos: int) -> None:
+        """Navigate to a position in the subsampled indices."""
+        if pos < 0 or pos >= len(self._subsampled_indices):
+            return
+        if self._current_frame_pos == pos:
+            return
+        self._current_frame_pos = pos
+        fi = self._subsampled_indices[pos]
+        self.frame_changed.emit(fi)
+
+    def navigate_to_frame(self, fi: int) -> bool:
+        """Navigate to a specific frame index. Returns True if found."""
+        try:
+            pos = self._subsampled_indices.index(fi)
+        except ValueError:
+            return False
+        self._current_frame_pos = pos
+        self.frame_changed.emit(fi)
+        return True
+
+    def prev_frame(self) -> None:
+        if self._current_frame_pos > 0:
+            self._current_frame_pos -= 1
+            fi = self._subsampled_indices[self._current_frame_pos]
+            self.frame_changed.emit(fi)
+
+    def next_frame(self) -> None:
+        if self._current_frame_pos < len(self._subsampled_indices) - 1:
+            self._current_frame_pos += 1
+            fi = self._subsampled_indices[self._current_frame_pos]
+            self.frame_changed.emit(fi)
+
+    def set_only_selected_frames(self, enabled: bool) -> bool:
+        """Toggle between all frames and selected-frames-only navigation.
+
+        Returns False if enabling with no selected frames.
+        """
+        if enabled and not self._selected_frames:
+            return False
+        self._only_selected_frames = enabled
+        self._rebuild_nav_indices()
+        return True
+
+    # ------------------------------------------------------------------
+    # Selected frames
+    # ------------------------------------------------------------------
+
+    def select_frame(self, fi: int) -> bool:
+        """Add a frame index to the selected frames. Returns True if newly added."""
+        if fi in self._selected_frames:
+            return False
+        self._selected_frames.append(fi)
+        self._selected_frames.sort()
+        self.selected_frames_changed.emit()
+        if self._only_selected_frames:
+            self._rebuild_nav_indices()
+        return True
+
+    def deselect_frame(self, fi: int) -> bool:
+        """Remove a frame index from selected frames. Returns True if removed."""
+        if fi not in self._selected_frames:
+            return False
+        self._selected_frames.remove(fi)
+        self.selected_frames_changed.emit()
+        if self._only_selected_frames:
+            self._rebuild_nav_indices()
+        return True
+
+    def set_selected_frames(self, frames: list[int]) -> None:
+        """Replace the entire selected frames list."""
+        self._selected_frames = sorted(frames)
+        self.selected_frames_changed.emit()
+        if self._only_selected_frames:
+            self._rebuild_nav_indices()
+
+    def auto_add_frames(self, method: str, param: int) -> int:
+        """Add frames automatically. Returns count of frames added."""
+        existing = set(self._selected_frames)
+        total_frames = self._vm.total_frames
+
+        if method == "Random":
+            available = [i for i in range(total_frames) if i not in existing]
+            if not available:
+                return 0
+            count = min(param, len(available))
+            new_frames = random.sample(available, count)
+        else:  # Slice
+            new_frames = [i for i in range(0, total_frames, param) if i not in existing]
+            if not new_frames:
+                return 0
+
+        self._selected_frames.extend(new_frames)
+        self._selected_frames.sort()
+        self.selected_frames_changed.emit()
+        if self._only_selected_frames:
+            self._rebuild_nav_indices()
+        return len(new_frames)
+
+    # ------------------------------------------------------------------
+    # Crop ROI
+    # ------------------------------------------------------------------
+
+    def set_crop_roi(self, roi: CropROI) -> None:
+        self._crop_roi = roi
+        self.crop_roi_changed.emit(roi)
+
+    def clear_crop_roi(self) -> None:
+        self._crop_roi = None
+        self.crop_roi_changed.emit(None)
+
+    # ------------------------------------------------------------------
+    # Annotations
+    # ------------------------------------------------------------------
+
+    def add_annotation(self, ann: Annotation) -> None:
+        self._annotations.append(ann)
+        self.annotations_changed.emit()
+
+    def remove_annotation(self, idx: int) -> Annotation | None:
+        if 0 <= idx < len(self._annotations):
+            removed = self._annotations.pop(idx)
+            self.annotations_changed.emit()
+            return removed
+        return None
+
+    def set_annotations(self, anns: list[Annotation]) -> None:
+        self._annotations = list(anns)
+        self.annotations_changed.emit()
+
+    # ------------------------------------------------------------------
+    # SAM2 frame state
+    # ------------------------------------------------------------------
+
+    def get_or_create_frame_state(self, fi: int) -> SAM2FrameState:
+        if fi not in self._sam2_frame_states:
+            self._sam2_frame_states[fi] = SAM2FrameState()
+        return self._sam2_frame_states[fi]
+
+    def add_point(self, fi: int, x: float, y: float, negative: bool = False) -> None:
+        fs = self.get_or_create_frame_state(fi)
+        if negative:
+            fs.neg_points.append((x, y))
+        else:
+            fs.pos_points.append((x, y))
+        self.sam2_frame_updated.emit(fi)
+
+    def remove_nearby_point(
+        self, fi: int, x: float, y: float, threshold: float = 15.0
+    ) -> bool:
+        """Remove the nearest point within *threshold* pixels. Returns True if removed."""
+        fs = self._sam2_frame_states.get(fi)
+        if fs is None:
+            return False
+        import math
+
+        for pts_list in [fs.pos_points, fs.neg_points]:
+            for i, pt in enumerate(pts_list):
+                if math.sqrt((x - pt[0]) ** 2 + (y - pt[1]) ** 2) < threshold:
+                    pts_list.pop(i)
+                    self.sam2_frame_updated.emit(fi)
+                    return True
+        return False
+
+    def set_box(self, fi: int, box: list[float]) -> None:
+        fs = self.get_or_create_frame_state(fi)
+        fs.box = box
+        self.sam2_frame_updated.emit(fi)
+
+    def set_frame_mask(self, fi: int, mask: object) -> None:
+        fs = self.get_or_create_frame_state(fi)
+        fs.current_mask = mask
+        self.sam2_frame_updated.emit(fi)
+        self.sam2_mask_produced.emit(fi, mask)
+
+    def clear_frame_prompts(self, fi: int) -> None:
+        fs = self._sam2_frame_states.get(fi)
+        if fs is not None:
+            fs.box = None
+            fs.pos_points = []
+            fs.neg_points = []
+            fs.current_mask = None
+            self.sam2_frame_updated.emit(fi)
+
+    def clear_all_propagated(self) -> list[int]:
+        """Clear masks from all frames. Returns list of frame indices cleared."""
+        cleared = []
+        for fi, fs in list(self._sam2_frame_states.items()):
+            if fs.current_mask is not None:
+                fs.current_mask = None
+                cleared.append(fi)
+        return cleared
+
+    def delete_frame_state(self, fi: int) -> bool:
+        """Remove SAM2 state for a frame entirely. Returns True if removed."""
+        if fi in self._sam2_frame_states:
+            del self._sam2_frame_states[fi]
+            self.sam2_frame_updated.emit(fi)
+            return True
+        return False
+
+    def frames_with_masks(self) -> list[int]:
+        """Return sorted frame indices that have a current mask."""
+        return sorted(
+            fi
+            for fi, fs in self._sam2_frame_states.items()
+            if fs.current_mask is not None
+        )
+
+    def frames_with_prompts(self) -> list[int]:
+        """Return sorted frame indices that have user prompts."""
+        return sorted(
+            fi
+            for fi, fs in self._sam2_frame_states.items()
+            if fs.pos_points or fs.neg_points or fs.box is not None
+        )
+
+    # ------------------------------------------------------------------
+    # Internal
+    # ------------------------------------------------------------------
+
+    def _rebuild_nav_indices(self) -> None:
+        """Rebuild subsampled_indices from the current mode.
+
+        Single source of truth that eliminates duplicated slider/spinbox/label
+        update boilerplate.
+        """
+        if self._only_selected_frames and self._selected_frames:
+            self._subsampled_indices = sorted(self._selected_frames)
+        else:
+            self._subsampled_indices = list(range(self._vm.total_frames))
+
+        # Clamp position
+        if self._current_frame_pos >= len(self._subsampled_indices):
+            self._current_frame_pos = max(0, len(self._subsampled_indices) - 1)
+
+        self.nav_indices_changed.emit(len(self._subsampled_indices))
+
+        # Emit frame_changed so the UI updates the displayed frame
+        if self._subsampled_indices:
+            fi = self._subsampled_indices[self._current_frame_pos]
+            self.frame_changed.emit(fi)
+
+    def release(self) -> None:
+        """Release the underlying video capture."""
+        self._vm.release()

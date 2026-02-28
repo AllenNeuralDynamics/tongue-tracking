@@ -64,9 +64,9 @@ uv run tt-label
 3. **Enable SAM2** in the SAM2 tab on the right panel
 4. **Draw a bounding box** around the tongue using the "Draw Box" button, then drag on the frame
 5. **Add prompts** to refine the segmentation:
-   - Click to add positive points (green) on the tongue
-   - Ctrl+Click to add negative points (red) on background
-   - Right-click a point to remove it
+   - Left-click to add positive points (green) on the tongue
+   - Right-click to add negative points (red) on background
+   - Middle-click (or Ctrl+right-click) to remove a nearby point
    - SAM2 segments automatically after each prompt
 6. **Refine** the segmentation by adding/removing points
 7. **Click "Propagate"** to track across frames:
@@ -295,9 +295,9 @@ Then:
 3. **Enable SAM2** in the SAM2 tab on the right panel
 4. **Draw a bounding box** around the tongue: click "Draw Box", then drag on the frame
 5. **Provide prompts** to refine the segmentation:
-   - **Click**: Add positive point (GREEN dot) on tongue interior
-   - **Ctrl+click**: Add negative point (RED dot) on background
-   - **Right-click**: Remove a nearby point
+   - **Left-click**: Add positive point (GREEN dot) on tongue interior
+   - **Right-click**: Add negative point (RED dot) on background
+   - **Middle-click** (or **Ctrl+right-click**): Remove a nearby point
    - **Segmentation runs automatically** after each prompt change
 6. **Refine** by adding/removing prompts (inference updates in real-time)
 7. **Click "Propagate"** to automatically track across frames
@@ -306,6 +306,76 @@ Then:
 8. **Review propagated masks** in SAM2 tab
 9. Masks are **auto-exported** to `labeled-data/` in VOC format as you work
 10. **Train U-Net** on the new data: `uv run tt-train`
+
+### Keyboard shortcuts
+
+| Key | Action |
+|-----|--------|
+| **Left / Right** | Previous / next frame |
+| **A / D** | Previous / next frame (left-hand friendly) |
+| **F** | Add current frame to selected frames |
+| **P** | Propagate SAM2 from current frame |
+| **C** | Clear SAM2 prompts on current frame |
+| **V** | Toggle annotation visibility |
+| **Escape** | Exit current tool mode (box draw, annotation, etc.) |
+
+### Mouse controls
+
+| Input | Context | Action |
+|-------|---------|--------|
+| **Left-click** | SAM2 point mode | Add positive point (green) |
+| **Right-click** | SAM2 point mode | Add negative point (red) |
+| **Middle-click** | SAM2 point mode | Remove nearest point |
+| **Ctrl+Right-click** | SAM2 point mode | Remove nearest point (alt) |
+| **Drag** | SAM2 box mode | Draw bounding box |
+| **Click** | Place ROI mode | Place ROI center |
+| **Left-click** | Annotation point mode | Place point annotation |
+| **Left-click** | Annotation polygon mode | Add polygon vertex |
+| **Right-click** | Annotation polygon mode | Finalize polygon |
+| **Scroll wheel** | Canvas | Zoom in / out |
+
+### Toolbar
+
+| Button | Action |
+|--------|--------|
+| **Draw ROI** | Enter crop-rectangle drawing mode |
+| **Hide ROI** | Toggle ROI overlay visibility (ROI still applies) |
+| **Clear ROI** | Remove the crop ROI for the current video |
+| **Export Dataset** | Write all selected frames + masks to `labeled-data/` |
+
+### SAM2 tab
+
+| Control | Action |
+|---------|--------|
+| **Enable SAM2** | Load / unload the SAM2 model |
+| **Draw Box** | Toggle between point and box prompt modes |
+| **Show Points / Show Masks** | Toggle overlay visibility |
+| **Mask Alpha** | Adjust mask overlay transparency |
+| **Max frames** | Limit for propagation (default: 10) |
+| **Quality threshold** | Stop propagation below this mask quality (default: 0.95) |
+| **Propagate [P]** | Track mask forward from the current frame |
+| **Clear Prompts [C]** | Remove all prompts on the current frame |
+| **Clear Propagated** | Delete all propagated masks |
+| **Accept Propagated** | Export propagated masks to the dataset |
+| **Refresh All Predictions** | Re-run SAM2 on every selected frame with prompts and re-export |
+
+### Selected Frames tab
+
+| Control | Action |
+|---------|--------|
+| **Select Frame [F]** | Add the current frame to selected frames |
+| **Seek Only Selected Frames** | Navigate only through selected frames |
+| **Auto-add Frames** | Bulk-add frames by random sample or fixed interval |
+
+### Annotations tab
+
+| Control | Action |
+|---------|--------|
+| **Label** | Text label applied to new annotations |
+| **Pick Point** | Enter single-click point annotation mode |
+| **Pick Polygon** | Enter multi-click polygon annotation mode |
+| **Cancel** | Exit annotation mode |
+| **Show Annotations [V]** | Toggle annotation overlay visibility |
 
 ### How it works
 
@@ -472,13 +542,16 @@ tongue_tracking/
 ├── transcode.py    # tt-transcode: batch transcode AVI/MKV to H.264 MP4
 ├── sam2_model.py   # SAM2 predictor wrapper for video segmentation
 └── label/          # tt-label: PySide6 annotation tool with SAM2 integration
-    ├── app.py
-    ├── canvas.py
+    ├── app.py      # MainWindow and UI construction
+    ├── app_model.py # AppModel: global state, sessions, SAM2 predictor, persistence
+    ├── canvas.py   # AnnotationCanvas: QGraphicsScene with overlay rendering
     ├── dataset.py  # DatasetStore: all labeled-data/ I/O
     ├── io.py
-    ├── models.py
+    ├── models.py   # Pydantic data models (CropROI, SAM2FrameState, Annotation)
+    ├── session.py  # VideoSession: per-video domain state with signals
     ├── tools.py    # Mouse interaction tools (Strategy pattern)
-    └── video.py
+    ├── video.py    # VideoManager: cv2.VideoCapture with LRU cache
+    └── worker.py   # BatchWorker: background thread for SAM2 inference and export
 
 labeled-data/       # VOC 1.1 dataset (see above)
   export.json       # per-video ROIs (rois key) + frame index/annotation data

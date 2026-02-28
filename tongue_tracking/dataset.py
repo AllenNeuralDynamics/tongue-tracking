@@ -1,6 +1,5 @@
 """Dataset and augmentation pipeline for tongue segmentation."""
 
-import json
 from pathlib import Path
 
 import albumentations as A
@@ -105,9 +104,8 @@ class TongueSegDataset(Dataset):
     additional labels always assigns the same frames to the same split.
     New frames are appended to the pool; they do NOT reshuffle existing pairs.
 
-    Images are stored full-frame on disk.  If ``export.json`` contains an ROI
-    for the source video, each image/mask pair is cropped to that region at
-    load time (before augmentation).
+    Images and masks are stored pre-cropped to the ROI on disk (by tt-label
+    and tt-extract), so no runtime cropping is needed.
 
     Args:
         dataset_dir: Root of the VOC-style dataset (contains JPEGImages/, SegmentationClass/).
@@ -143,23 +141,6 @@ class TongueSegDataset(Dataset):
 
         self.transforms = build_transforms(train, img_h, img_w)
 
-        # Load per-frame ROI crops from export.json
-        # Maps frame_id → (x, y, w, h) or absent if no crop
-        self._frame_rois: dict[str, tuple[int, int, int, int]] = {}
-        export_json = dataset_dir / "export.json"
-        if export_json.exists():
-            try:
-                export_data = json.loads(export_json.read_text(encoding="utf-8"))
-                rois = export_data.get("rois", {})
-                frames = export_data.get("frames", {})
-                for frame_id, frame_info in frames.items():
-                    video_path = frame_info.get("video", "")
-                    if video_path in rois:
-                        r = rois[video_path]
-                        self._frame_rois[frame_id] = (r["x"], r["y"], r["w"], r["h"])
-            except Exception:
-                pass
-
     def __len__(self) -> int:
         return len(self.image_paths)
 
@@ -169,13 +150,6 @@ class TongueSegDataset(Dataset):
 
         # Binary mask: 1 where the pixel matches the tongue colour
         mask = np.all(mask_rgb == TONGUE_RGB, axis=-1).astype(np.float32)
-
-        # Crop to ROI if one is defined for this frame
-        frame_id = self.image_paths[idx].stem
-        if frame_id in self._frame_rois:
-            x, y, w, h = self._frame_rois[frame_id]
-            image = image[y : y + h, x : x + w]
-            mask = mask[y : y + h, x : x + w]
 
         out = self.transforms(image=image, mask=mask)
         # mask shape after ToTensorV2: (H, W) → add channel dim → (1, H, W)

@@ -72,26 +72,11 @@ def _check_rois(dataset_dir: Path) -> None:
 
 
 def _infer_image_size(dataset_dir: Path) -> tuple[int, int] | None:
-    """Return (height, width) for training, preferring ROI dims from export.json.
+    """Return (height, width) from the first JPEG in the dataset.
 
-    If export.json contains ROI metadata, return the ROI dimensions since
-    the dataloader crops to the ROI at load time.  Otherwise fall back to
-    the first JPEG's pixel dimensions.
+    Images are stored pre-cropped to the ROI on disk, so the JPEG
+    dimensions already reflect the training resolution.
     """
-    # Check export.json for ROI dimensions first
-    export_json = dataset_dir / "export.json"
-    if export_json.exists():
-        try:
-            data = json.loads(export_json.read_text(encoding="utf-8"))
-            rois = data.get("rois", {})
-            if rois:
-                # All ROIs should have the same dimensions; take the first
-                roi = next(iter(rois.values()))
-                return roi["h"], roi["w"]
-        except Exception:
-            pass
-
-    # Fall back to first JPEG dimensions
     img_dir = dataset_dir / "JPEGImages"
     jpegs = sorted(img_dir.glob("*.jpg"))
     if not jpegs:
@@ -207,6 +192,10 @@ class TrainSettings(BaseSettings):
         "unet",
         description="Architecture. Checkpoints saved under checkpoints/<model>/",
     )
+    features: list[int] = Field(
+        [16, 32, 64, 128],
+        description="Channel widths per encoder level (length = network depth)",
+    )
     dataset: str = Field("labeled-data", description="Dataset directory")
     checkpoint_dir: Path | None = Field(
         None,
@@ -309,8 +298,9 @@ class TrainSettings(BaseSettings):
         )
 
         # ── Model + optimiser + scheduler ─────────────────────────────────────
-        model = build_model(arch).to(device)
-        print(f"Model: {arch}   Parameters: {count_parameters(model):,}")
+        features = tuple(self.features)
+        model = build_model(arch, features=features).to(device)
+        print(f"Model: {arch}  features={features}  Parameters: {count_parameters(model):,}")
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=self.lr, weight_decay=1e-4)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -325,15 +315,19 @@ class TrainSettings(BaseSettings):
         if self.resume:
             ckpt = torch.load(self.resume, map_location=device, weights_only=False)
 
-            saved_model = ckpt.get("cfg", {}).get("model", "unet")
-            if saved_model != arch:
+            saved_cfg = ckpt.get("cfg", {})
+            saved_model = saved_cfg.get("model", "unet")
+            saved_features = tuple(saved_cfg.get("features", [16, 32, 64, 128]))
+            if saved_model != arch or saved_features != features:
                 print(
-                    f"WARNING: checkpoint was trained with --model {saved_model!r}, "
-                    f"switching to match (ignoring --model {arch!r})"
+                    f"WARNING: checkpoint was trained with --model {saved_model!r} "
+                    f"features={saved_features}, switching to match"
                 )
                 arch = saved_model
+                features = saved_features
                 cfg["model"] = arch
-                model = build_model(arch).to(device)
+                cfg["features"] = list(features)
+                model = build_model(arch, features=features).to(device)
                 # Recreate optimizer/scheduler for the new model so their
                 # parameter groups align with the checkpoint before loading state.
                 optimizer = torch.optim.AdamW(

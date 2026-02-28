@@ -87,21 +87,11 @@ class AnnotationCanvas(QGraphicsScene):
         sam_mask_alpha: float = 0.4,
         annotations: list | None = None,
         polygon_in_progress: list | None = None,
-        canvas_offset: tuple[float, float] = (0.0, 0.0),
         crop_roi=None,
     ) -> None:
         """Rebuild SAM2 overlays, crop ROI, and user annotations.
 
-        Parameters
-        ----------
-        annotations:
-            list of ``Annotation`` objects to draw (full-frame coords).
-        polygon_in_progress:
-            list of ``[x, y]`` full-frame points currently being placed.
-        canvas_offset:
-            ``(ox, oy)`` to subtract from full-frame coords before drawing.
-        crop_roi:
-            optional ``CropROI`` to draw as a thin overlay rectangle.
+        All coordinates are in scene (= full-frame) pixels.
         """
         self._clear_overlays()
 
@@ -117,10 +107,10 @@ class AnnotationCanvas(QGraphicsScene):
             )
 
         if annotations:
-            self._draw_annotations(annotations, canvas_offset)
+            self._draw_annotations(annotations)
 
         if polygon_in_progress:
-            self._draw_polygon_in_progress(polygon_in_progress, canvas_offset)
+            self._draw_polygon_in_progress(polygon_in_progress)
 
     def _clear_overlays(self) -> None:
         for item in self._overlay_items:
@@ -213,27 +203,20 @@ class AnnotationCanvas(QGraphicsScene):
     # Annotations                                                          #
     # ------------------------------------------------------------------ #
 
-    def _draw_annotations(
-        self, annotations: list, canvas_offset: tuple[float, float]
-    ) -> None:
-        """Draw all saved annotations offset by *canvas_offset*."""
-        ox, oy = canvas_offset
+    def _draw_annotations(self, annotations: list) -> None:
+        """Draw all saved annotations in scene coordinates."""
         for ann in annotations:
             color = _label_color(ann.label)
-            pts_canvas = [[p[0] - ox, p[1] - oy] for p in ann.data]
-            if ann.kind == "point" and pts_canvas:
-                self._draw_ann_point(pts_canvas[0][0], pts_canvas[0][1], ann.label, color)
-            elif ann.kind == "polygon" and len(pts_canvas) >= 2:
-                self._draw_ann_polygon(pts_canvas, ann.label, color)
+            pts = ann.data
+            if ann.kind == "point" and pts:
+                self._draw_ann_point(pts[0][0], pts[0][1], ann.label, color)
+            elif ann.kind == "polygon" and len(pts) >= 2:
+                self._draw_ann_polygon(pts, ann.label, color)
 
-    def _draw_polygon_in_progress(
-        self, pts_fullframe: list, canvas_offset: tuple[float, float]
-    ) -> None:
+    def _draw_polygon_in_progress(self, pts: list) -> None:
         """Draw an unfinished polygon while the user is still placing vertices."""
-        if not pts_fullframe:
+        if not pts:
             return
-        ox, oy = canvas_offset
-        pts = [[p[0] - ox, p[1] - oy] for p in pts_fullframe]
         color = QColor("#FFFF00")
 
         pen = _make_pen(color, 1.5, dashed=True)

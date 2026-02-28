@@ -19,6 +19,7 @@ import numpy as np
 from PIL import Image
 from PySide6.QtCore import QObject, Signal
 
+from ..roi import crop_to_roi, ensure_landscape
 from .models import Annotation, CropROI
 
 TONGUE_COLOR = (250, 50, 83)  # RGB
@@ -77,10 +78,13 @@ class DatasetStore(QObject):
         mask: np.ndarray | None,
         roi: CropROI | None = None,
     ) -> bool:
-        """Write one full-frame + mask to the dataset. Idempotent. Returns True on success.
+        """Write one frame + mask to the dataset. Idempotent. Returns True on success.
 
-        Images are always saved full-frame. The ROI is stored as metadata in
-        export.json and applied at training time by the dataloader.
+        When *roi* is provided the image and mask are cropped to the ROI
+        before saving, so the on-disk dataset contains only the region of
+        interest.  Full-frame masks (from SAM2) are detected by comparing
+        their height to the uncropped frame and cropped accordingly;
+        already-cropped masks (from a previous export) are left as-is.
         """
         try:
             for d in [self._jpeg_dir, self._seg_class_dir, self._seg_obj_dir, self._imageset_dir]:
@@ -88,7 +92,19 @@ class DatasetStore(QObject):
 
             frame_id = self.make_frame_id(frame_idx, video_path)
 
-            # Save full-frame image
+            # Crop to ROI before saving
+            if roi is not None:
+                roi_dict = roi.model_dump()
+                orig_h = frame_bgr.shape[0]
+                frame_bgr = crop_to_roi(frame_bgr, roi_dict)
+                if mask is not None and mask.shape[0] == orig_h:
+                    mask = crop_to_roi(mask, roi_dict)
+
+            # Transpose portrait crops to landscape for the network
+            frame_bgr = ensure_landscape(frame_bgr)
+            if mask is not None:
+                mask = ensure_landscape(mask)
+
             jpeg_path = self._jpeg_dir / f"{frame_id}.jpg"
             cv2.imwrite(str(jpeg_path), frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
 
@@ -151,6 +167,17 @@ class DatasetStore(QObject):
                 pass
 
         self.frame_removed.emit(frame_idx, video_path)
+
+    def clear_mask(self, frame_idx: int, video_path: str) -> None:
+        """Overwrite the mask PNGs with all-black (no tongue). Keeps JPEG and index."""
+        frame_id = self.make_frame_id(frame_idx, video_path)
+        for subdir in (self._seg_class_dir, self._seg_obj_dir):
+            mask_path = subdir / f"{frame_id}.png"
+            if mask_path.exists():
+                old = np.array(Image.open(mask_path))
+                blank = np.zeros_like(old)
+                Image.fromarray(blank).save(mask_path)
+
 
     def load_mask(
         self,

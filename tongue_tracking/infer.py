@@ -52,13 +52,11 @@ from pydantic_settings import (
 )
 from tqdm import tqdm
 
+from .roi import crop_to_roi, ensure_landscape, undo_landscape
 from .unet import build_model
 
 _MEAN = (0.485, 0.456, 0.406)
 _STD = (0.229, 0.224, 0.225)
-
-
-# ── ROI utilities ──────────────────────────────────────────────────────────────
 
 
 _DEFAULT_EXPORT_JSON = Path("labeled-data/export.json")
@@ -110,12 +108,6 @@ def load_roi(video_path: Path, export_json: Path = _DEFAULT_EXPORT_JSON) -> dict
     return None
 
 
-def crop_to_roi(array: np.ndarray, roi: dict) -> np.ndarray:
-    """Crop a HxW or HxWxC numpy array to the ROI bounds."""
-    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
-    return array[y : y + h, x : x + w]
-
-
 # ── Model loading ──────────────────────────────────────────────────────────────
 
 
@@ -123,7 +115,8 @@ def load_model(checkpoint: Path, device: torch.device) -> tuple[nn.Module, dict]
     ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
     cfg = ckpt.get("cfg", {})
     model_name = cfg.get("model", "unet")
-    model = build_model(model_name)
+    features = tuple(cfg.get("features", [16, 32, 64, 128]))
+    model = build_model(model_name, features=features)
     model.load_state_dict(ckpt["model"])
     model.eval().to(device)
     print(
@@ -162,11 +155,16 @@ def predict(
         confidence:  Float32 confidence map (0.0-1.0) at the size of crop_rgb.
     """
     crop = crop_to_roi(image_rgb, roi) if roi is not None else image_rgb
-    crop_h, crop_w = crop.shape[:2]
-    tensor = transform(image=crop)["image"].unsqueeze(0).to(device)
+    was_portrait = crop.shape[0] > crop.shape[1]
+    model_input = ensure_landscape(crop)
+    inp_h, inp_w = model_input.shape[:2]
+
+    tensor = transform(image=model_input)["image"].unsqueeze(0).to(device)
     logit = model(tensor)
     prob = torch.sigmoid(logit).squeeze().cpu().numpy()
-    prob = cv2.resize(prob, (crop_w, crop_h), interpolation=cv2.INTER_LINEAR)
+    prob = cv2.resize(prob, (inp_w, inp_h), interpolation=cv2.INTER_LINEAR)
+    prob = undo_landscape(prob, was_portrait)
+
     confidence = prob.astype(np.float32)
     mask = (prob > threshold).astype(np.uint8)
     return crop, mask, confidence

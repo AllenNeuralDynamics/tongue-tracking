@@ -70,32 +70,11 @@ class SAM2Predictor:
         self.model_size = model_size
         model_id = MODEL_CONFIGS[model_size]
 
-        # Get HF token from environment if available
-        hf_token = os.environ.get("HF_TOKEN")
-
-        # Load processor and model from Hugging Face Hub
-        print("\n" + "=" * 60)
-        print(f"DOWNLOADING SAM2 MODEL: {model_size}")
-        print(f"Model ID: {model_id}")
-        print("This may take a few minutes on first run...")
-        print("=" * 60 + "\n")
+        # Load processor and model — prefer local cache, download only if needed
+        print(f"\nLoading SAM2 model: {model_size} ({model_id})")
 
         try:
-            print("Step 1/2: Loading processor...")
-            self.processor = Sam2Processor.from_pretrained(
-                model_id,
-                token=hf_token,
-            )
-            print("✓ Processor loaded\n")
-
-            print(f"Step 2/2: Loading model to {device}...")
-            print("(This is the large download - please wait...)")
-            self.model = Sam2Model.from_pretrained(
-                model_id,
-                token=hf_token,
-            ).to(device)
-            self.model.eval()
-            print("✓ Model loaded\n")
+            self.processor, self.model = self._load_model(model_id, device)
         except Exception as e:
             print(f"\n✗ ERROR loading model: {e}\n")
             if "gated" in str(e).lower() or "access" in str(e).lower():
@@ -106,14 +85,36 @@ class SAM2Predictor:
                 )
             raise
 
-        print("=" * 60)
-        print(f"✓ SAM2 MODEL READY: {model_size} on {device}")
-        print("=" * 60 + "\n")
+        print(f"✓ SAM2 ready: {model_size} on {device}\n")
 
         # State
         self.video_path: Optional[Path] = None
         self.video_frames: list[np.ndarray] = []
         self.total_frames: int = 0
+
+    @staticmethod
+    def _load_model(model_id: str, device: str):
+        """Load processor + model from local cache first, then HF Hub."""
+        # Try local cache first (no network access)
+        try:
+            processor = Sam2Processor.from_pretrained(
+                model_id, local_files_only=True
+            )
+            model = Sam2Model.from_pretrained(
+                model_id, local_files_only=True
+            ).to(device)
+            model.eval()
+            return processor, model
+        except OSError:
+            pass  # Not cached yet — fall through to download
+
+        # Download from Hugging Face Hub
+        hf_token = os.environ.get("HF_TOKEN")
+        print("Downloading from Hugging Face Hub (first time only)...")
+        processor = Sam2Processor.from_pretrained(model_id, token=hf_token)
+        model = Sam2Model.from_pretrained(model_id, token=hf_token).to(device)
+        model.eval()
+        return processor, model
 
     def init_video(self, video_path: Path) -> None:
         """
@@ -284,7 +285,7 @@ class SAM2Predictor:
         prev_mask = None
         iou_history = []
 
-        print(f"Note: Propagation re-runs SAM2 per frame (not true video tracking)")
+        print("Note: Propagation re-runs SAM2 per frame (not true video tracking)")
         print(f"Starting propagation from frame {start_frame}...")
 
         for offset in range(max_frames):

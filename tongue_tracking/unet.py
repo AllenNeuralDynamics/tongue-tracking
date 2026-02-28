@@ -4,7 +4,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
 # ── Shared building block ──────────────────────────────────────────────────────
 
 
@@ -219,15 +218,17 @@ class UNetPP(nn.Module):
 # ── Factory ───────────────────────────────────────────────────────────────────
 
 
-def build_model(name: str) -> nn.Module:
+def build_model(
+    name: str, features: tuple[int, ...] = (16, 32, 64, 128)
+) -> nn.Module:
     """Instantiate a segmentation model by name.
 
     Supported names: ``"unet"``, ``"unetpp"``.
     """
     if name == "unet":
-        return UNet()
+        return UNet(features=features)
     if name == "unetpp":
-        return UNetPP()
+        return UNetPP(features=features)
     raise ValueError(f"Unknown model {name!r}. Choose 'unet' or 'unetpp'.")
 
 
