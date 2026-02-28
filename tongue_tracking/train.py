@@ -141,7 +141,8 @@ def train_one_epoch(
     model.train()
     total_loss = 0.0
     for images, masks in tqdm(loader, desc="  train", leave=False):
-        images, masks = images.to(device), masks.to(device)
+        images = images.to(device, non_blocking=True)
+        masks = masks.to(device, non_blocking=True)
         optimizer.zero_grad()
         with torch.autocast(device_type=device.type, enabled=use_amp):
             loss = combined_loss(model(images), masks)
@@ -164,7 +165,8 @@ def eval_one_epoch(
     model.eval()
     total_loss, total_iou = 0.0, 0.0
     for images, masks in tqdm(loader, desc="  val  ", leave=False):
-        images, masks = images.to(device), masks.to(device)
+        images = images.to(device, non_blocking=True)
+        masks = masks.to(device, non_blocking=True)
         with torch.autocast(device_type=device.type, enabled=use_amp):
             logits = model(images)
         total_loss += combined_loss(logits, masks).item()
@@ -178,10 +180,12 @@ def eval_one_epoch(
 def save_checkpoint(
     path: Path, model, optimizer, scheduler, scaler, epoch, best_val_loss, cfg
 ):
+    # Unwrap torch.compile's OptimizedModule so checkpoints are portable
+    raw = getattr(model, "_orig_mod", model)
     torch.save(
         {
             "epoch": epoch,
-            "model": model.state_dict(),
+            "model": raw.state_dict(),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
             "scaler": scaler.state_dict(),
@@ -255,6 +259,9 @@ class TrainSettings(BaseSettings):
     def cli_cmd(self) -> None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         use_amp = device.type == "cuda"
+        if device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cudnn.benchmark = True
         print(f"Device: {device}  AMP: {use_amp}")
 
         # ── Resolve img size (from first JPEG if not specified) ────────────────
@@ -372,6 +379,9 @@ class TrainSettings(BaseSettings):
                 scaler.load_state_dict(ckpt["scaler"])
                 start_epoch = ckpt["epoch"] + 1
                 print(f"Resuming from epoch {start_epoch} → {self.epochs}")
+
+        # ── Compile ────────────────────────────────────────────────────────────
+        model = torch.compile(model)
 
         # ── Training loop ──────────────────────────────────────────────────────
         log_path = ckpt_dir / "train_log.jsonl"
