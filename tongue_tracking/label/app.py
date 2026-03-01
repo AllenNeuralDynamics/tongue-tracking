@@ -217,7 +217,7 @@ class MainWindow(QMainWindow):
         # Slider scrub debounce — only decode after user stops dragging
         self._scrub_timer = QTimer(self)
         self._scrub_timer.setSingleShot(True)
-        self._scrub_timer.setInterval(30)
+        self._scrub_timer.setInterval(100)
         self._scrub_timer.timeout.connect(self._on_scrub_settle)
 
         # Dataset store
@@ -400,7 +400,9 @@ class MainWindow(QMainWindow):
         self.only_selected_frames_cb.setToolTip(
             "Toggle between all frames and only selected frames frames"
         )
-        self.only_selected_frames_cb.stateChanged.connect(self._on_selected_frames_toggle)
+        self.only_selected_frames_cb.stateChanged.connect(
+            self._on_selected_frames_toggle
+        )
         layout.addWidget(self.only_selected_frames_cb)
 
         auto_group = QGroupBox("Auto-add Frames")
@@ -646,6 +648,7 @@ class MainWindow(QMainWindow):
 
     def _bind_session(self, session: VideoSession) -> None:
         session.frame_changed.connect(self._on_frame_changed)
+        session.frame_decoded.connect(self._on_frame_decoded)
         session.nav_indices_changed.connect(self._on_nav_indices_changed)
         session.selected_frames_changed.connect(self._refresh_selected_list)
         session.crop_roi_changed.connect(self._on_crop_roi_changed)
@@ -655,6 +658,7 @@ class MainWindow(QMainWindow):
 
     def _unbind_session(self, session: VideoSession) -> None:
         session.frame_changed.disconnect(self._on_frame_changed)
+        session.frame_decoded.disconnect(self._on_frame_decoded)
         session.nav_indices_changed.disconnect(self._on_nav_indices_changed)
         session.selected_frames_changed.disconnect(self._refresh_selected_list)
         session.crop_roi_changed.disconnect(self._on_crop_roi_changed)
@@ -766,7 +770,9 @@ class MainWindow(QMainWindow):
             return
         session = self.model.add_session(path)
         if session is None:
-            self.statusBar().showMessage(f"Video already loaded: {Path(path).name}", 3000)
+            self.statusBar().showMessage(
+                f"Video already loaded: {Path(path).name}", 3000
+            )
             return
         self.model.set_active_session(len(self.model.sessions) - 1)
 
@@ -891,9 +897,7 @@ class MainWindow(QMainWindow):
 
         if block:
             self._wait_save_worker()
-            self.dataset.save_frame(
-                fi, session.video_path, frame, fs.current_mask, roi
-            )
+            self.dataset.save_frame(fi, session.video_path, frame, fs.current_mask, roi)
         else:
             # Wait for previous background save before starting a new one
             self._wait_save_worker()
@@ -917,8 +921,12 @@ class MainWindow(QMainWindow):
         if fi is None:
             return
 
-        frame = session.vm.get_frame(fi)
-        if frame is None:
+        session.request_frame(fi)
+
+    def _on_frame_decoded(self, fi: int, frame: object) -> None:
+        """Slot for async frame decode — update the canvas if still relevant."""
+        session = self.model.active_session
+        if session is None or session.current_frame_index != fi:
             return
 
         self.canvas.set_image(frame)
@@ -1263,7 +1271,9 @@ class MainWindow(QMainWindow):
             show_sam_points=self.model.viz.show_sam_points,
             show_sam_masks=self.model.viz.show_sam_masks,
             sam_mask_alpha=self.model.viz.sam_mask_alpha,
-            annotations=session.annotations if self.model.viz.show_annotations else None,
+            annotations=session.annotations
+            if self.model.viz.show_annotations
+            else None,
             polygon_in_progress=polygon_verts,
             crop_roi=roi,
         )
@@ -1273,7 +1283,10 @@ class MainWindow(QMainWindow):
     def _update_selected_border(self) -> None:
         """Show a green border on the view when the current frame is selected."""
         session = self.model.active_session
-        if session is not None and session.current_frame_index in session.selected_frames:
+        if (
+            session is not None
+            and session.current_frame_index in session.selected_frames
+        ):
             self.view.setStyleSheet("QGraphicsView { border: 2px solid #00FF00; }")
         else:
             self.view.setStyleSheet("QGraphicsView { border: 2px solid #444; }")

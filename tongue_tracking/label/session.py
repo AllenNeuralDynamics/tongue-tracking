@@ -3,10 +3,82 @@
 from __future__ import annotations
 
 import random
-from PySide6.QtCore import QObject, Signal
+import threading
+
+from PySide6.QtCore import QObject, QThread, Signal
 
 from .models import Annotation, CropROI, SAM2FrameState
 from .video import VideoManager
+
+
+class _DecodeWorker(QThread):
+    """Background thread that decodes video frames for navigation display.
+
+    Owns a private ``VideoManager`` so decoding never touches the main thread's
+    capture object.  The worker sleeps on a ``threading.Event`` and wakes when
+    ``request()`` is called.  If a new request arrives while a decode is in
+    progress, the worker picks up the latest target on its next iteration,
+    effectively coalescing rapid scrub events.
+    """
+
+    frame_decoded = Signal(int, object)  # (frame_index, bgr_ndarray)
+
+    def __init__(self, video_path: str) -> None:
+        super().__init__()
+        self._video_path = video_path
+        self._target_fi: int | None = None
+        self._wake = threading.Event()
+        self._stop = False
+        self._lock = threading.Lock()
+
+    # -- public (called from main thread) ----------------------------------
+
+    def request(self, fi: int) -> None:
+        """Request decode of *fi*.  Supersedes any pending request."""
+        with self._lock:
+            self._target_fi = fi
+        self._wake.set()
+
+    def shutdown(self) -> None:
+        """Signal the worker to exit and wait for it to finish."""
+        self._stop = True
+        self._wake.set()
+        self.wait()
+
+    # -- QThread entry point -----------------------------------------------
+
+    def run(self) -> None:  # noqa: D401
+        vm = VideoManager(self._video_path)
+        try:
+            while True:
+                self._wake.wait()
+                if self._stop:
+                    break
+                self._wake.clear()
+
+                # Grab the latest requested frame index.
+                with self._lock:
+                    fi = self._target_fi
+                    self._target_fi = None
+
+                if fi is None:
+                    continue
+
+                try:
+                    frame = vm.get_frame(fi)
+                except Exception:
+                    continue
+
+                # Check for staleness *after* decode.
+                with self._lock:
+                    if self._target_fi is not None:
+                        # A newer request arrived while we were decoding —
+                        # skip emitting this result and loop immediately.
+                        continue
+
+                self.frame_decoded.emit(fi, frame)
+        finally:
+            vm.release()
 
 
 class VideoSession(QObject):
@@ -33,10 +105,18 @@ class VideoSession(QObject):
     sam2_frame_updated = Signal(int)  # frame index whose state changed
     sam2_mask_produced = Signal(int, object)  # frame_idx, mask
 
+    # Async frame decode (emitted by the background decode worker)
+    frame_decoded = Signal(int, object)  # (frame_index, bgr_ndarray)
+
     def __init__(self, video_path: str, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._video_path = video_path
         self._vm = VideoManager(video_path)
+
+        # Background decode worker for navigation display
+        self._decode_worker = _DecodeWorker(video_path)
+        self._decode_worker.frame_decoded.connect(self.frame_decoded)
+        self._decode_worker.start()
 
         # Navigation state
         self._subsampled_indices: list[int] = list(range(self._vm.total_frames))
@@ -349,6 +429,14 @@ class VideoSession(QObject):
             fi = self._subsampled_indices[self._current_frame_pos]
             self.frame_changed.emit(fi)
 
+    def request_frame(self, fi: int) -> None:
+        """Request an async frame decode for navigation display.
+
+        The result arrives via the ``frame_decoded`` signal.
+        """
+        self._decode_worker.request(fi)
+
     def release(self) -> None:
         """Release the underlying video capture."""
+        self._decode_worker.shutdown()
         self._vm.release()
