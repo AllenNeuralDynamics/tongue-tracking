@@ -8,23 +8,24 @@ Usage
 -----
   uv run tt-infer video.mp4
   uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
-  uv run tt-infer video.mp4 --save_masks masks.npz
-  uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save_masks masks.npz
+  uv run tt-infer video.mp4 --save_masks masks.bin
+  uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save_masks masks.bin
 
-Loading saved masks
--------------------
+Loading saved masks (.bin + .json sidecar, streaming format)
+-------------------------------------------------------------
+  import json, numpy as np
+  meta = json.load(open('masks.json'))
+  packed = np.fromfile('masks.bin', dtype=np.uint8)
+  n = np.prod(meta['shape'])
+  masks = np.unpackbits(packed)[:n].reshape(meta['shape'])  # (frames, h, w)
+
+Loading saved masks (.npz, compressed format)
+----------------------------------------------
   import numpy as np
   data = np.load('masks.npz')
   packed = data['packed_masks']
   shape = tuple(data['shape'])
-  masks = np.unpackbits(packed).reshape(shape)  # (frames, h, w) uint8
-
-  # Get mask for frame i
-  frame_mask = masks[i]  # Binary mask (0 or 1)
-
-  # Metadata
-  roi = data['roi'].item() if data['roi'].size > 0 else None
-  fps = float(data['fps'])
+  masks = np.unpackbits(packed)[:np.prod(shape)].reshape(shape)  # (frames, h, w)
 """
 
 import json
@@ -334,24 +335,24 @@ def _overlay_thread(
     fq: queue.Queue,
     profile_times: Optional[dict] = None,
 ) -> None:
-    """Composite overlay frames and pass rendered bytes to the ffmpeg queue.
+    """Composite overlay frames and pass rendered numpy arrays to the write queue.
 
     Receives lists of ``(frame_bgr, crop_gray, mask)`` from *oq*.
-    Puts ``bytes`` buffers into *fq*. ``None`` is the sentinel.
+    Puts lists of ``np.ndarray`` (BGR frames) into *fq*. ``None`` is the sentinel.
     """
     t_overlay = 0.0
     for batch in iter(oq.get, None):
-        bufs = []
+        frames = []
         for frame, crop_gray, mask in batch:
             t0 = time.perf_counter()
             if roi is not None:
                 crop_bgr = cv2.cvtColor(crop_gray, cv2.COLOR_GRAY2BGR)
                 vis_crop = overlay(crop_bgr, mask)
-                bufs.append(_embed_roi(frame, vis_crop, roi).tobytes())
+                frames.append(_embed_roi(frame, vis_crop, roi))
             else:
-                bufs.append(overlay(frame, mask).tobytes())
+                frames.append(overlay(frame, mask))
             t_overlay += time.perf_counter() - t0
-        fq.put(bufs)
+        fq.put(frames)
     fq.put(None)
     if profile_times is not None:
         profile_times["overlay"] = t_overlay
@@ -362,17 +363,36 @@ def _ffmpeg_writer(
     fq: queue.Queue,
     profile_times: Optional[dict] = None,
 ) -> None:
-    """Write rendered frame bytes to ffmpeg stdin.
+    """Write rendered frames to ffmpeg stdin.
 
-    Receives lists of ``bytes`` from *fq*. ``None`` is the sentinel.
+    Receives lists of ``np.ndarray`` from *fq*. ``None`` is the sentinel.
     """
     t_write = 0.0
     stdin = proc.stdin
     assert stdin is not None
-    for bufs in iter(fq.get, None):
-        for buf in bufs:
+    for frames in iter(fq.get, None):
+        for frame in frames:
             t0 = time.perf_counter()
-            stdin.write(buf)
+            stdin.write(frame.tobytes())
+            t_write += time.perf_counter() - t0
+    if profile_times is not None:
+        profile_times["write"] = t_write
+
+
+def _cv2_writer(
+    vw: cv2.VideoWriter,
+    fq: queue.Queue,
+    profile_times: Optional[dict] = None,
+) -> None:
+    """Write rendered frames via OpenCV VideoWriter.
+
+    Receives lists of ``np.ndarray`` from *fq*. ``None`` is the sentinel.
+    """
+    t_write = 0.0
+    for frames in iter(fq.get, None):
+        for frame in frames:
+            t0 = time.perf_counter()
+            vw.write(frame)
             t_write += time.perf_counter() - t0
     if profile_times is not None:
         profile_times["write"] = t_write
@@ -397,32 +417,47 @@ def infer_video(
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
     proc = None
+    cv2_vw = None
     overlay_th: threading.Thread | None = None
-    ffmpeg_th: threading.Thread | None = None
+    write_th: threading.Thread | None = None
     oq: queue.Queue | None = None  # inference → overlay thread
     writer_times: dict[str, float] = {}
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        proc = _open_ffmpeg_writer(output_path, vid_w, vid_h, fps)
         oq = queue.Queue(maxsize=2)
         fq: queue.Queue = queue.Queue(maxsize=2)
         pt = writer_times if profile else None
         overlay_th = threading.Thread(
             target=_overlay_thread, args=(roi, oq, fq, pt), daemon=True
         )
-        ffmpeg_th = threading.Thread(
-            target=_ffmpeg_writer, args=(proc, fq, pt), daemon=True
-        )
+        # Try ffmpeg first, fall back to OpenCV VideoWriter
+        if shutil.which("ffmpeg"):
+            proc = _open_ffmpeg_writer(output_path, vid_w, vid_h, fps)
+            write_th = threading.Thread(
+                target=_ffmpeg_writer, args=(proc, fq, pt), daemon=True
+            )
+        else:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            cv2_vw = cv2.VideoWriter(str(output_path), fourcc, fps, (vid_w, vid_h))
+            write_th = threading.Thread(
+                target=_cv2_writer, args=(cv2_vw, fq, pt), daemon=True
+            )
+            print("Warning: ffmpeg not found, using OpenCV VideoWriter (slower)")
         overlay_th.start()
-        ffmpeg_th.start()
+        write_th.start()
 
-    # Pre-allocate mask array if requested
+    # Mask output: .npz (in-memory, compressed) or .bin (streamed, packed bits + JSON sidecar)
+    masks_file = None
     masks_array: np.ndarray | None = None
-    mask_idx = 0
+    mask_count = 0
+    mask_h = roi["h"] if roi else vid_h
+    mask_w = roi["w"] if roi else vid_w
     if masks_output is not None:
-        mask_h = roi["h"] if roi else vid_h
-        mask_w = roi["w"] if roi else vid_w
-        masks_array = np.zeros((total, mask_h, mask_w), dtype=np.uint8)
+        masks_output.parent.mkdir(parents=True, exist_ok=True)
+        if masks_output.suffix == ".npz":
+            masks_array = np.zeros((total, mask_h, mask_w), dtype=np.uint8)
+        else:
+            masks_file = open(masks_output, "wb")
 
     # Prefetch batches so decode overlaps with GPU inference
     rq: queue.Queue = queue.Queue(maxsize=4)
@@ -458,9 +493,12 @@ def infer_video(
         for frame, crop_gray, (mask, _confidence) in zip(
             frames_bgr, crops_gray, results
         ):
-            if masks_array is not None:
-                masks_array[mask_idx] = mask
-                mask_idx += 1
+            if masks_file is not None:
+                masks_file.write(np.packbits(mask, axis=None).tobytes())
+                mask_count += 1
+            elif masks_array is not None:
+                masks_array[mask_count] = mask
+                mask_count += 1
             if oq is not None:
                 write_batch.append((frame, crop_gray, mask))
         if oq is not None and write_batch:
@@ -473,11 +511,11 @@ def infer_video(
     reader.join()
     cap.release()
     if oq is not None:
-        oq.put(None)  # signal overlay thread to stop (chains to ffmpeg thread)
+        oq.put(None)  # signal overlay thread to stop (chains to write thread)
     if overlay_th is not None:
         overlay_th.join()
-    if ffmpeg_th is not None:
-        ffmpeg_th.join()
+    if write_th is not None:
+        write_th.join()
 
     if profile:
         t_total = t_queue + t_predict + t_post
@@ -493,17 +531,33 @@ def infer_video(
     if proc is not None:
         proc.stdin.close()  # type: ignore[union-attr]
         proc.wait()
+    if cv2_vw is not None:
+        cv2_vw.release()
+    if output_path is not None:
         print(f"Saved overlay video → {output_path}")
 
-    # Save compressed binary masks
-    if masks_output is not None and masks_array is not None:
-        masks_output.parent.mkdir(parents=True, exist_ok=True)
-        masks_array = masks_array[:mask_idx]  # trim to actual frame count
-
-        # Pack bits for 8x compression (8 pixels per byte)
+    # Save masks
+    if masks_file is not None:
+        masks_file.close()
+        import math
+        sidecar = masks_output.with_suffix(".json")
+        meta = {
+            "shape": [mask_count, mask_h, mask_w],
+            "bytes_per_frame": math.ceil(mask_h * mask_w / 8),
+            "roi": roi,
+            "fps": fps,
+        }
+        sidecar.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        raw_mb = mask_count * mask_h * mask_w / (1024 * 1024)
+        packed_mb = masks_output.stat().st_size / (1024 * 1024)
+        print(
+            f"Saved binary masks → {masks_output} + {sidecar.name}  "
+            f"({mask_count} frames, {mask_h}×{mask_w}px)\n"
+            f"Packed: {raw_mb:.1f} MB → {packed_mb:.2f} MB ({raw_mb / packed_mb:.1f}x)"
+        )
+    elif masks_array is not None:
+        masks_array = masks_array[:mask_count]
         packed = np.packbits(masks_array, axis=None)
-
-        # Save with metadata to reconstruct
         np.savez_compressed(
             masks_output,
             packed_masks=packed,
@@ -511,14 +565,12 @@ def infer_video(
             roi=roi if roi else {},
             fps=fps,
         )
-
-        original_mb = masks_array.nbytes / (1024 * 1024)
+        raw_mb = masks_array.nbytes / (1024 * 1024)
         compressed_mb = masks_output.stat().st_size / (1024 * 1024)
-        ratio = original_mb / compressed_mb if compressed_mb > 0 else 0
         print(
             f"Saved binary masks → {masks_output}  "
-            f"({masks_array.shape[0]} frames, {masks_array.shape[1]}×{masks_array.shape[2]}px)\n"
-            f"Compression: {original_mb:.1f} MB → {compressed_mb:.2f} MB ({ratio:.1f}x)"
+            f"({mask_count} frames, {mask_h}×{mask_w}px)\n"
+            f"Compressed: {raw_mb:.1f} MB → {compressed_mb:.2f} MB ({raw_mb / compressed_mb:.1f}x)"
         )
 
 
@@ -575,7 +627,7 @@ class InferSettings(BaseSettings):
         description="Save overlay video to this path (e.g. predictions/overlay.mp4)",
     )
     save_masks: str | None = Field(
-        None, description="Save binary masks to compressed .npz file (e.g. masks.npz)"
+        None, description="Save packed binary masks to file (e.g. masks.bin)"
     )
     threshold: float = Field(0.5, description="Sigmoid threshold for binary mask")
     img_h: int | None = Field(
