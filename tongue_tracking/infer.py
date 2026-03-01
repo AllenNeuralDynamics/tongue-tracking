@@ -32,6 +32,7 @@ import queue
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -181,7 +182,7 @@ def predict(
         enabled=amp_dt is not None,
     ):
         logit = model(tensor)
-    prob = torch.sigmoid(logit).squeeze().cpu().numpy()
+    prob = torch.sigmoid(logit).squeeze().cpu().float().numpy()
     prob = cv2.resize(prob, (inp_w, inp_h), interpolation=cv2.INTER_LINEAR)
 
     confidence = prob.astype(np.float32)
@@ -192,17 +193,21 @@ def predict(
 @torch.no_grad()
 def predict_batch(
     model: nn.Module,
-    crops: list[np.ndarray],
-    transform: A.Compose,
+    tensors: list[torch.Tensor],
+    crop_sizes: list[tuple[int, int]],
     device: torch.device,
     threshold: float = 0.5,
+    batch_size: int = 0,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Run model on a batch of already-cropped grayscale frames.
+    """Run model on a batch of pre-transformed tensors.
 
-    Each crop is ``(H, W)`` uint8.  Returns a list of ``(mask, confidence)``
-    tuples, one per input crop.
+    *tensors*: list of ``(C, H, W)`` tensors (already transformed).
+    *crop_sizes*: original ``(h, w)`` of each crop for resizing output.
+    Returns a list of ``(mask, confidence)`` tuples.
     """
-    tensors = [transform(image=c[:, :, np.newaxis])["image"] for c in crops]
+    n = len(tensors)
+    if n < batch_size:
+        tensors = tensors + [tensors[-1]] * (batch_size - n)
     batch = torch.stack(tensors).pin_memory().to(device, non_blocking=True)
     amp_dt = _amp_dtype(device)
     with torch.autocast(
@@ -210,11 +215,10 @@ def predict_batch(
         dtype=amp_dt or torch.float32,
         enabled=amp_dt is not None,
     ):
-        probs = torch.sigmoid(model(batch)).squeeze(1).cpu().numpy()
+        probs = torch.sigmoid(model(batch)).squeeze(1).cpu().float().numpy()[:n]
 
     results: list[tuple[np.ndarray, np.ndarray]] = []
-    for i, crop in enumerate(crops):
-        inp_h, inp_w = crop.shape[:2]
+    for i, (inp_h, inp_w) in enumerate(crop_sizes):
         prob = cv2.resize(probs[i], (inp_w, inp_h), interpolation=cv2.INTER_LINEAR)
         mask = (prob > threshold).astype(np.uint8)
         confidence = prob.astype(np.float32)
@@ -222,48 +226,13 @@ def predict_batch(
     return results
 
 
-def _auto_batch_size(
-    model: nn.Module,
-    transform: A.Compose,
-    sample_hw: tuple[int, int],
-    device: torch.device,
-    cap: int = 128,
-) -> int:
-    """Determine the largest batch size that fits in GPU memory.
-
-    Runs a single trial forward pass, measures memory usage, and scales up
-    to fill ~80 % of free VRAM.  Returns 1 on CPU.
-    """
-    if device.type != "cuda":
-        return 1
-
-    dummy = np.zeros((sample_hw[0], sample_hw[1], 1), dtype=np.uint8)
-    tensor = transform(image=dummy)["image"].unsqueeze(0).to(device)
-
-    torch.cuda.reset_peak_memory_stats(device)
-    torch.cuda.synchronize(device)
-    mem_before = torch.cuda.memory_allocated(device)
-    with torch.no_grad():
-        model(tensor)
-    torch.cuda.synchronize(device)
-    mem_after = torch.cuda.peak_memory_allocated(device)
-
-    per_sample = max(mem_after - mem_before, 1)
-    free = torch.cuda.mem_get_info(device)[0]
-    batch = int(free * 0.8 / per_sample)
-    return max(1, min(batch, cap))
+_DEFAULT_BATCH_SIZE = 64
 
 
 def overlay(image_bgr: np.ndarray, mask: np.ndarray, alpha: float = 0.45) -> np.ndarray:
-    out = image_bgr.copy()
-    colour = np.array([50, 50, 220], dtype=np.float32)  # BGR: red
-    fg = mask == 1
-    out[fg] = (
-        ((1 - alpha) * out[fg].astype(np.float32) + alpha * colour)
-        .clip(0, 255)
-        .astype(np.uint8)
-    )
-    return out
+    colour = np.full_like(image_bgr, (50, 50, 220))
+    blended = cv2.addWeighted(image_bgr, 1 - alpha, colour, alpha, 0)
+    return np.where(mask[:, :, np.newaxis] == 1, blended, image_bgr)
 
 
 def _embed_roi(
@@ -335,25 +304,78 @@ def _open_ffmpeg_writer(
 def _frame_reader(
     cap: cv2.VideoCapture,
     roi: Optional[dict],
+    transform: A.Compose,
     batch_size: int,
     q: queue.Queue,
 ) -> None:
-    """Background thread: decode + crop batches and enqueue them.
+    """Background thread: decode, crop, and transform batches.
 
+    Each batch item is ``(frame_bgr, crop_gray, tensor)``.
     Puts ``None`` as a sentinel when the video is exhausted.
     """
     while True:
-        batch: list[tuple[np.ndarray, np.ndarray]] = []
+        batch: list[tuple[np.ndarray, np.ndarray, torch.Tensor]] = []
         for _ in range(batch_size):
             ret, frame = cap.read()
             if not ret:
                 break
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             crop = crop_to_roi(gray, roi) if roi is not None else gray
-            batch.append((frame, crop))
+            tensor = transform(image=crop[:, :, np.newaxis])["image"]
+            batch.append((frame, crop, tensor))
         q.put(batch if batch else None)
         if not batch:
             break
+
+
+def _overlay_thread(
+    roi: Optional[dict],
+    oq: queue.Queue,
+    fq: queue.Queue,
+    profile_times: Optional[dict] = None,
+) -> None:
+    """Composite overlay frames and pass rendered bytes to the ffmpeg queue.
+
+    Receives lists of ``(frame_bgr, crop_gray, mask)`` from *oq*.
+    Puts ``bytes`` buffers into *fq*. ``None`` is the sentinel.
+    """
+    t_overlay = 0.0
+    for batch in iter(oq.get, None):
+        bufs = []
+        for frame, crop_gray, mask in batch:
+            t0 = time.perf_counter()
+            if roi is not None:
+                crop_bgr = cv2.cvtColor(crop_gray, cv2.COLOR_GRAY2BGR)
+                vis_crop = overlay(crop_bgr, mask)
+                bufs.append(_embed_roi(frame, vis_crop, roi).tobytes())
+            else:
+                bufs.append(overlay(frame, mask).tobytes())
+            t_overlay += time.perf_counter() - t0
+        fq.put(bufs)
+    fq.put(None)
+    if profile_times is not None:
+        profile_times["overlay"] = t_overlay
+
+
+def _ffmpeg_writer(
+    proc: subprocess.Popen,
+    fq: queue.Queue,
+    profile_times: Optional[dict] = None,
+) -> None:
+    """Write rendered frame bytes to ffmpeg stdin.
+
+    Receives lists of ``bytes`` from *fq*. ``None`` is the sentinel.
+    """
+    t_write = 0.0
+    stdin = proc.stdin
+    assert stdin is not None
+    for bufs in iter(fq.get, None):
+        for buf in bufs:
+            t0 = time.perf_counter()
+            stdin.write(buf)
+            t_write += time.perf_counter() - t0
+    if profile_times is not None:
+        profile_times["write"] = t_write
 
 
 def infer_video(
@@ -366,6 +388,7 @@ def infer_video(
     roi: Optional[dict],
     masks_output: Optional[Path] = None,
     batch_size: int = 1,
+    profile: bool = False,
 ) -> None:
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -374,57 +397,108 @@ def infer_video(
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
     proc = None
+    overlay_th: threading.Thread | None = None
+    ffmpeg_th: threading.Thread | None = None
+    oq: queue.Queue | None = None  # inference → overlay thread
+    writer_times: dict[str, float] = {}
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         proc = _open_ffmpeg_writer(output_path, vid_w, vid_h, fps)
+        oq = queue.Queue(maxsize=2)
+        fq: queue.Queue = queue.Queue(maxsize=2)
+        pt = writer_times if profile else None
+        overlay_th = threading.Thread(
+            target=_overlay_thread, args=(roi, oq, fq, pt), daemon=True
+        )
+        ffmpeg_th = threading.Thread(
+            target=_ffmpeg_writer, args=(proc, fq, pt), daemon=True
+        )
+        overlay_th.start()
+        ffmpeg_th.start()
 
-    # Collect masks if requested
-    masks_list = [] if masks_output else None
+    # Pre-allocate mask array if requested
+    masks_array: np.ndarray | None = None
+    mask_idx = 0
+    if masks_output is not None:
+        mask_h = roi["h"] if roi else vid_h
+        mask_w = roi["w"] if roi else vid_w
+        masks_array = np.zeros((total, mask_h, mask_w), dtype=np.uint8)
 
-    # Prefetch up to 2 batches so decode overlaps with GPU inference
-    q: queue.Queue = queue.Queue(maxsize=2)
+    # Prefetch batches so decode overlaps with GPU inference
+    rq: queue.Queue = queue.Queue(maxsize=4)
     reader = threading.Thread(
-        target=_frame_reader, args=(cap, roi, batch_size, q), daemon=True
+        target=_frame_reader, args=(cap, roi, transform, batch_size, rq), daemon=True
     )
     reader.start()
 
+    t_queue = 0.0
+    t_predict = 0.0
+    t_post = 0.0
+
     pbar = tqdm(total=total, desc="Video inference")
     while True:
-        batch = q.get()
+        t0 = time.perf_counter()
+        batch = rq.get()
         if batch is None:
             break
+        t_queue += time.perf_counter() - t0
 
-        frames_bgr, crops_gray = zip(*batch)
-        results = predict_batch(model, list(crops_gray), transform, device, threshold)
+        t0 = time.perf_counter()
+        frames_bgr, crops_gray, tensors = zip(*batch)
+        crop_sizes = [(c.shape[0], c.shape[1]) for c in crops_gray]
+        if profile and device.type == "cuda":
+            torch.cuda.synchronize(device)
+        results = predict_batch(model, list(tensors), crop_sizes, device, threshold, batch_size)
+        if profile and device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t_predict += time.perf_counter() - t0
 
+        t0 = time.perf_counter()
+        write_batch = []
         for frame, crop_gray, (mask, _confidence) in zip(
             frames_bgr, crops_gray, results
         ):
-            if masks_list is not None:
-                masks_list.append(mask)
-
-            if proc is not None:
-                if roi is not None:
-                    crop_bgr = cv2.cvtColor(crop_gray, cv2.COLOR_GRAY2BGR)
-                    vis_crop = overlay(crop_bgr, mask)
-                    proc.stdin.write(_embed_roi(frame, vis_crop, roi).tobytes())  # type: ignore[union-attr]
-                else:
-                    proc.stdin.write(overlay(frame, mask).tobytes())  # type: ignore[union-attr]
+            if masks_array is not None:
+                masks_array[mask_idx] = mask
+                mask_idx += 1
+            if oq is not None:
+                write_batch.append((frame, crop_gray, mask))
+        if oq is not None and write_batch:
+            oq.put(write_batch)
+        t_post += time.perf_counter() - t0
 
         pbar.update(len(batch))
     pbar.close()
 
     reader.join()
     cap.release()
+    if oq is not None:
+        oq.put(None)  # signal overlay thread to stop (chains to ffmpeg thread)
+    if overlay_th is not None:
+        overlay_th.join()
+    if ffmpeg_th is not None:
+        ffmpeg_th.join()
+
+    if profile:
+        t_total = t_queue + t_predict + t_post
+        print(f"\n── Profile ({'with' if oq else 'without'} overlay) ──")
+        print(f"  Decode/queue wait: {t_queue:7.1f}s  ({t_queue/t_total*100:4.1f}%)")
+        print(f"  Transform + GPU:   {t_predict:7.1f}s  ({t_predict/t_total*100:4.1f}%)")
+        print(f"  Mask + enqueue:    {t_post:7.1f}s  ({t_post/t_total*100:4.1f}%)")
+        print(f"  Total:             {t_total:7.1f}s")
+        if oq is not None and writer_times:
+            print(f"  Writer thread:")
+            print(f"    Overlay:         {writer_times['overlay']:7.1f}s")
+            print(f"    ffmpeg write:    {writer_times['write']:7.1f}s")
     if proc is not None:
         proc.stdin.close()  # type: ignore[union-attr]
         proc.wait()
         print(f"Saved overlay video → {output_path}")
 
     # Save compressed binary masks
-    if masks_output and masks_list:
+    if masks_output is not None and masks_array is not None:
         masks_output.parent.mkdir(parents=True, exist_ok=True)
-        masks_array = np.array(masks_list, dtype=np.uint8)  # Shape: (frames, h, w)
+        masks_array = masks_array[:mask_idx]  # trim to actual frame count
 
         # Pack bits for 8x compression (8 pixels per byte)
         packed = np.packbits(masks_array, axis=None)
@@ -514,11 +588,17 @@ class InferSettings(BaseSettings):
         str(_DEFAULT_EXPORT_JSON),
         description="Path to labeled-data/export.json (used to read per-video ROIs)",
     )
+    roi: str | None = Field(
+        None, description="Manual ROI as 'x,y,w,h' (overrides export.json lookup)"
+    )
     no_roi: bool = Field(
         False, description="Disable ROI cropping and run inference on the full frame"
     )
     batch_size: int = Field(
-        0, description="Batch size for inference (0 = auto-detect from GPU memory)"
+        _DEFAULT_BATCH_SIZE, description="Batch size for inference"
+    )
+    profile: bool = Field(
+        False, description="Print per-stage timing breakdown (adds GPU sync overhead)"
     )
 
     @classmethod
@@ -531,7 +611,7 @@ class InferSettings(BaseSettings):
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (
-            CliSettingsSource(settings_cls, cli_parse_args=True),
+            CliSettingsSource(settings_cls, cli_parse_args=True, cli_implicit_flags=True),
             TomlConfigSettingsSource(settings_cls),
         )
 
@@ -543,12 +623,17 @@ class InferSettings(BaseSettings):
         print(f"Device: {device}")
 
         model, cfg = load_model(Path(self.checkpoint), device)
+        print("Compiling model (first batch will be slow)...", flush=True)
         model = torch.compile(model)
 
         video_path = Path(self.video)
-        active_roi = (
-            None if self.no_roi else load_roi(video_path, Path(self.export_json))
-        )
+        if self.roi is not None:
+            parts = [int(x) for x in self.roi.split(",")]
+            active_roi = {"x": parts[0], "y": parts[1], "w": parts[2], "h": parts[3]}
+        elif self.no_roi:
+            active_roi = None
+        else:
+            active_roi = load_roi(video_path, Path(self.export_json))
         if self.no_roi:
             print("ROI check: disabled (--no-roi)")
         elif active_roi is not None:
@@ -572,20 +657,7 @@ class InferSettings(BaseSettings):
             )
             return
 
-        if self.batch_size > 0:
-            bs = self.batch_size
-        else:
-            # Determine ROI crop size for the auto-sizing dummy tensor
-            if active_roi is not None:
-                sample_hw = (active_roi["h"], active_roi["w"])
-            else:
-                cap = cv2.VideoCapture(str(video_path))
-                sample_hw = (
-                    int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-                    int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                )
-                cap.release()
-            bs = _auto_batch_size(model, transform, sample_hw, device)
+        bs = self.batch_size
         print(f"Batch size: {bs}")
 
         infer_video(
@@ -598,6 +670,7 @@ class InferSettings(BaseSettings):
             active_roi,
             masks_output=masks_path,
             batch_size=bs,
+            profile=self.profile,
         )
 
 
