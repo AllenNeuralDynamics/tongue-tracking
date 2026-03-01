@@ -136,9 +136,9 @@ class SAM2PointTool(Tool):
         if fi is None:
             return
 
-        # Middle click (or Ctrl+right): delete nearby point
+        # Middle click (or Ctrl+left): delete nearby point
         if button == Qt.MouseButton.MiddleButton or (
-            button == Qt.MouseButton.RightButton
+            button == Qt.MouseButton.LeftButton
             and modifiers & Qt.KeyboardModifier.ControlModifier
         ):
             threshold = 15.0 / max(self.ctx.view_scale(), 0.01)

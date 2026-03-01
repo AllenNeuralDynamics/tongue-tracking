@@ -4,11 +4,51 @@ from __future__ import annotations
 
 import random
 import threading
+from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, QThread, Signal
 
 from .models import Annotation, CropROI, SAM2FrameState
 from .video import VideoManager
+
+_UNDO_LIMIT = 100
+
+
+@dataclass
+class UndoEntry:
+    """Snapshot of a single frame's SAM2 state before/after a mutation."""
+
+    frame_index: int
+    old_state: SAM2FrameState | None  # None = no state existed
+    new_state: SAM2FrameState | None  # None = state was deleted
+
+
+class UndoManager:
+    """Simple undo/redo stack for SAM2 prompt edits."""
+
+    def __init__(self) -> None:
+        self._undo: list[UndoEntry] = []
+        self._redo: list[UndoEntry] = []
+
+    def record(self, entry: UndoEntry) -> None:
+        self._undo.append(entry)
+        if len(self._undo) > _UNDO_LIMIT:
+            self._undo.pop(0)
+        self._redo.clear()
+
+    def undo(self) -> UndoEntry | None:
+        if not self._undo:
+            return None
+        entry = self._undo.pop()
+        self._redo.append(entry)
+        return entry
+
+    def redo(self) -> UndoEntry | None:
+        if not self._redo:
+            return None
+        entry = self._redo.pop()
+        self._undo.append(entry)
+        return entry
 
 
 class _DecodeWorker(QThread):
@@ -134,6 +174,7 @@ class VideoSession(QObject):
 
         # SAM2 per-frame state
         self._sam2_frame_states: dict[int, SAM2FrameState] = {}
+        self._undo_mgr = UndoManager()
 
     # ------------------------------------------------------------------
     # Properties (read-only)
@@ -325,12 +366,24 @@ class VideoSession(QObject):
             self._sam2_frame_states[fi] = SAM2FrameState()
         return self._sam2_frame_states[fi]
 
+    def _snapshot(self, fi: int) -> SAM2FrameState | None:
+        """Deep-copy the frame state (without mask) for undo, or None."""
+        fs = self._sam2_frame_states.get(fi)
+        if fs is None:
+            return None
+        copy = fs.model_copy(deep=True)
+        copy.current_mask = None
+        return copy
+
     def add_point(self, fi: int, x: float, y: float, negative: bool = False) -> None:
+        before = self._snapshot(fi)
         fs = self.get_or_create_frame_state(fi)
         if negative:
             fs.neg_points.append((x, y))
         else:
             fs.pos_points.append((x, y))
+        after = self._snapshot(fi)
+        self._undo_mgr.record(UndoEntry(fi, before, after))
         self.sam2_frame_updated.emit(fi)
 
     def remove_nearby_point(
@@ -342,17 +395,23 @@ class VideoSession(QObject):
             return False
         import math
 
+        before = self._snapshot(fi)
         for pts_list in [fs.pos_points, fs.neg_points]:
             for i, pt in enumerate(pts_list):
                 if math.sqrt((x - pt[0]) ** 2 + (y - pt[1]) ** 2) < threshold:
                     pts_list.pop(i)
+                    after = self._snapshot(fi)
+                    self._undo_mgr.record(UndoEntry(fi, before, after))
                     self.sam2_frame_updated.emit(fi)
                     return True
         return False
 
     def set_box(self, fi: int, box: list[float]) -> None:
+        before = self._snapshot(fi)
         fs = self.get_or_create_frame_state(fi)
         fs.box = box
+        after = self._snapshot(fi)
+        self._undo_mgr.record(UndoEntry(fi, before, after))
         self.sam2_frame_updated.emit(fi)
 
     def set_frame_mask(self, fi: int, mask: object) -> None:
@@ -364,10 +423,13 @@ class VideoSession(QObject):
     def clear_frame_prompts(self, fi: int) -> None:
         fs = self._sam2_frame_states.get(fi)
         if fs is not None:
+            before = self._snapshot(fi)
             fs.box = None
             fs.pos_points = []
             fs.neg_points = []
             fs.current_mask = None
+            after = self._snapshot(fi)
+            self._undo_mgr.record(UndoEntry(fi, before, after))
             self.sam2_frame_updated.emit(fi)
 
     def clear_all_propagated(self) -> list[int]:
@@ -382,10 +444,38 @@ class VideoSession(QObject):
     def delete_frame_state(self, fi: int) -> bool:
         """Remove SAM2 state for a frame entirely. Returns True if removed."""
         if fi in self._sam2_frame_states:
+            before = self._snapshot(fi)
             del self._sam2_frame_states[fi]
+            self._undo_mgr.record(UndoEntry(fi, before, None))
             self.sam2_frame_updated.emit(fi)
             return True
         return False
+
+    def undo(self) -> int | None:
+        """Undo the last SAM2 prompt mutation. Returns affected frame index."""
+        entry = self._undo_mgr.undo()
+        if entry is None:
+            return None
+        self._restore_state(entry.frame_index, entry.old_state)
+        return entry.frame_index
+
+    def redo(self) -> int | None:
+        """Redo the last undone SAM2 prompt mutation. Returns affected frame index."""
+        entry = self._undo_mgr.redo()
+        if entry is None:
+            return None
+        self._restore_state(entry.frame_index, entry.new_state)
+        return entry.frame_index
+
+    def _restore_state(self, fi: int, state: SAM2FrameState | None) -> None:
+        """Replace frame state from an undo/redo snapshot and notify."""
+        if state is None:
+            self._sam2_frame_states.pop(fi, None)
+        else:
+            restored = state.model_copy(deep=True)
+            restored.current_mask = None
+            self._sam2_frame_states[fi] = restored
+        self.sam2_frame_updated.emit(fi)
 
     def frames_with_masks(self) -> list[int]:
         """Return sorted frame indices that have a current mask."""

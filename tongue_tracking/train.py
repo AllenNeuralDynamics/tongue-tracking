@@ -431,6 +431,7 @@ class TrainSettings(BaseSettings):
                 print(f"Resuming from epoch {start_epoch} → {self.epochs}")
 
         # ── Compile ────────────────────────────────────────────────────────────
+        print("Compiling model (first epoch will be slow)...", flush=True)
         model = torch.compile(model)
 
         # ── Training loop ──────────────────────────────────────────────────────

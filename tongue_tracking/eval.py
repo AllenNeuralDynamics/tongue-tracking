@@ -56,11 +56,11 @@ def evaluate(
     results: list[dict] = []
     smooth = 1.0
 
+    amp_dt = _amp_dtype(device)
     for images, masks in tqdm(loader, desc="  eval", leave=False):
         images = images.to(device, non_blocking=True)
         masks = masks.to(device, non_blocking=True)
 
-        amp_dt = _amp_dtype(device)
         with torch.autocast(
             device_type=device.type,
             dtype=amp_dt or torch.float32,
@@ -160,7 +160,6 @@ class EvalSettings(BaseSettings):
         for ckpt_path_str in self.checkpoint:
             ckpt_path = Path(ckpt_path_str)
             model, cfg = load_model(ckpt_path, device)
-            model = torch.compile(model)
 
             img_h = cfg.get("img_h", 384)
             img_w = cfg.get("img_w", 512)
@@ -185,8 +184,9 @@ class EvalSettings(BaseSettings):
             print(f"Val split: {len(val_ds)} samples  ({img_w}x{img_h})")
 
             results = evaluate(model, val_loader, device)
-            avg = _print_summary(ckpt_path.name, results)
-            all_avgs.append((ckpt_path.name, avg))
+            display_name = str(ckpt_path)
+            avg = _print_summary(display_name, results)
+            all_avgs.append((display_name, avg))
 
         # Side-by-side comparison when multiple checkpoints are given
         if len(all_avgs) > 1:

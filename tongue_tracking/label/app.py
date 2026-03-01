@@ -10,7 +10,7 @@ from typing import Optional
 import numpy as np
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -193,7 +193,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("tt-label (SAM2-only)")
+        self.setWindowTitle("Tongue Tracking — Label")
 
         # Domain model
         self.model = AppModel()
@@ -638,6 +638,8 @@ class MainWindow(QMainWindow):
             (QKeySequence("C"), self._sam2_clear),
             (QKeySequence("V"), self._toggle_annotations),
             (QKeySequence(Qt.Key.Key_Escape), self.restore_default_tool),
+            (QKeySequence("Ctrl+Z"), self._undo),
+            (QKeySequence("Ctrl+Shift+Z"), self._redo),
         ]
         for seq, slot in shortcuts:
             QShortcut(seq, self).activated.connect(slot)
@@ -1408,6 +1410,30 @@ class MainWindow(QMainWindow):
         self._refresh_sam2_prop_list()
         self._refresh_canvas()
 
+    def _undo(self) -> None:
+        session = self.model.active_session
+        if session is None:
+            return
+        fi = session.undo()
+        if fi is None:
+            self.statusBar().showMessage("Nothing to undo", 2000)
+            return
+        self.statusBar().showMessage("Undo", 1500)
+        if session.current_frame_index == fi:
+            self._sam2_predict()
+
+    def _redo(self) -> None:
+        session = self.model.active_session
+        if session is None:
+            return
+        fi = session.redo()
+        if fi is None:
+            self.statusBar().showMessage("Nothing to redo", 2000)
+            return
+        self.statusBar().showMessage("Redo", 1500)
+        if session.current_frame_index == fi:
+            self._sam2_predict()
+
     def _sam2_add_propagated_to_labeled(self) -> None:
         session = self.model.active_session
         if session is None:
@@ -1697,7 +1723,14 @@ class MainWindow(QMainWindow):
 
 
 def main() -> None:
+    QApplication.setDesktopFileName("tt-label")
     app = QApplication(sys.argv)
+    app.setApplicationName("Tongue Tracking — Label")
+    app.setApplicationDisplayName("Tongue Tracking — Label")
+    # Simple red/white icon for alt-tab / taskbar
+    px = QPixmap(64, 64)
+    px.fill(QColor(220, 50, 50))
+    app.setWindowIcon(QIcon(px))
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
