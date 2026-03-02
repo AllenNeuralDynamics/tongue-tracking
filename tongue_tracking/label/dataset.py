@@ -197,10 +197,10 @@ class DatasetStore(QObject):
                 pass
 
         for vp, roi in rois.items():
-            export_data["rois"][vp] = roi.model_dump()
+            export_data["rois"][os.path.relpath(vp)] = roi.model_dump()
         for vp, anns in annotations.items():
             if anns:
-                export_data["annotations"][vp] = [a.model_dump() for a in anns]
+                export_data["annotations"][os.path.relpath(vp)] = [a.model_dump() for a in anns]
 
         self._atomic_write_json(self._export_json, export_data)
 

@@ -29,6 +29,7 @@ Loading saved masks (.npz, compressed format)
 """
 
 import json
+import os
 import queue
 import shutil
 import subprocess
@@ -100,16 +101,19 @@ def load_roi(video_path: Path, export_json: Path = _DEFAULT_EXPORT_JSON) -> dict
 
     needle = _norm(str(video_path))
     needle_abs = _norm(str(video_path.resolve()))
+    needle_rel = _norm(os.path.relpath(video_path))
 
     for key, roi in rois.items():
         k = _norm(key)
-        if k == needle or k == needle_abs:
+        if k == needle or k == needle_abs or k == needle_rel:
             return roi
 
     # Last-resort: resolve the stored key and compare
     for key, roi in rois.items():
         try:
             if _norm(str(Path(key).resolve())) == needle_abs:
+                return roi
+            if _norm(os.path.relpath(key)) == needle_rel:
                 return roi
         except Exception:
             pass

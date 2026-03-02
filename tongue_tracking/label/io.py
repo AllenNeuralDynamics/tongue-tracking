@@ -48,4 +48,14 @@ def load_roi_json(path: Path = Path("roi.json")) -> dict[str, CropROI]:
         return {}
 
     # New format: {video_path: {x, y, w, h}}
-    return {video_path: CropROI(**roi_dict) for video_path, roi_dict in raw.items()}
+    # Normalise keys to relative paths, but keep originals as fallbacks
+    # so that old absolute-path files still match during resolve-based lookup.
+    result: dict[str, CropROI] = {}
+    for video_path, roi_dict in raw.items():
+        roi = CropROI(**roi_dict)
+        result[video_path] = roi
+        # Also register the relative form if the stored key is absolute
+        rel = os.path.relpath(video_path)
+        if rel != video_path:
+            result[rel] = roi
+    return result

@@ -90,12 +90,21 @@ class AppModel(QObject):
         """Create a new session for *video_path*, apply persisted ROI.
 
         Returns None if the video is already loaded.
+        The path is stored relative to cwd for portability.
         """
+        video_path = os.path.relpath(video_path)
         if any(s.video_path == video_path for s in self._sessions):
             return None
         session = VideoSession(video_path, parent=self)
-        # Apply persisted ROI if available
+        # Apply persisted ROI if available — try relative key first, then
+        # resolve-based matching for old absolute-path roi.json files.
         roi = self._persisted_rois.get(video_path)
+        if roi is None:
+            resolved = str(Path(video_path).resolve())
+            for key, r in self._persisted_rois.items():
+                if str(Path(key).resolve()) == resolved:
+                    roi = r
+                    break
         if roi is not None:
             session.set_crop_roi(roi)
         idx = len(self._sessions)
@@ -253,26 +262,65 @@ class AppModel(QObject):
                 if video_path in seen:
                     continue
                 seen.add(video_path)
-                if Path(video_path).exists() and video_path not in existing_paths:
-                    self.add_session(video_path)
+                # Accept both relative (new) and absolute (old) paths
+                p = Path(video_path)
+                if p.exists():
+                    rel = os.path.relpath(video_path)
+                    if rel not in existing_paths:
+                        self.add_session(video_path)
+                elif p.is_absolute():
+                    # Old absolute path no longer valid — skip
+                    continue
 
-            # Restore per-session state
+            # Restore per-session state.
+            # Build a lookup from resolved path → session.video_path so we
+            # can match old absolute-path keys to new relative sessions.
             saved_selections = data.get(
                 "selected_frames", data.get("label_stack", {})
             )
             sam2_prompts = data.get("sam2_prompts", {})
             annotations_data = data.get("annotations", {})
 
+            def _find_vp(stored_key: str) -> str | None:
+                """Map a stored (possibly absolute) key to a loaded session's video_path."""
+                for s in self._sessions:
+                    if s.video_path == stored_key:
+                        return s.video_path
+                # Resolve-based fallback for old absolute keys
+                try:
+                    resolved = str(Path(stored_key).resolve())
+                    for s in self._sessions:
+                        if str(Path(s.video_path).resolve()) == resolved:
+                            return s.video_path
+                except Exception:
+                    pass
+                return None
+
             for s in self._sessions:
                 vp = s.video_path
 
                 # Restore selected frames
-                if vp in saved_selections:
-                    s.set_selected_frames(saved_selections[vp])
+                sel = saved_selections.get(vp) or saved_selections.get(
+                    str(Path(vp).resolve())
+                )
+                if sel is None:
+                    # Try matching any stored key to this session
+                    for k, v in saved_selections.items():
+                        if _find_vp(k) == vp:
+                            sel = v
+                            break
+                if sel is not None:
+                    s.set_selected_frames(sel)
 
                 # Restore SAM2 prompts (masks loaded from dataset on demand)
-                if vp in sam2_prompts:
-                    for frame_idx_str, prompt_dict in sam2_prompts[vp].items():
+                prompts = sam2_prompts.get(vp)
+                if prompts is None:
+                    for k, v in sam2_prompts.items():
+                        if _find_vp(k) == vp:
+                            prompts = v
+                            break
+                if prompts is not None:
+                    for frame_idx_str, prompt_dict in prompts.items():
                         fi = int(frame_idx_str)
                         fs = SAM2FrameState(
                             box=prompt_dict.get("box"),
@@ -282,8 +330,14 @@ class AppModel(QObject):
                         s.sam2_frame_states[fi] = fs
 
                 # Restore annotations
-                if vp in annotations_data:
-                    s.set_annotations([Annotation(**a) for a in annotations_data[vp]])
+                anns = annotations_data.get(vp)
+                if anns is None:
+                    for k, v in annotations_data.items():
+                        if _find_vp(k) == vp:
+                            anns = v
+                            break
+                if anns is not None:
+                    s.set_annotations([Annotation(**a) for a in anns])
 
             # Restore active session
             active_idx = data.get("active_video_index")
