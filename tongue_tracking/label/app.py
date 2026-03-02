@@ -1016,15 +1016,28 @@ class MainWindow(QMainWindow):
             fi = self._last_displayed_fi
         if fi is None:
             return
+
+        # In review mode, auto-mark frames with SAM2 edits as EDITED
+        # so the user doesn't have to manually press Y after editing.
+        session = self.model.active_session
+        if session is not None and session.review_mode and session.review is not None:
+            fs = session.sam2_frame_states.get(fi)
+            if fs is not None and (fs.pos_points or fs.neg_points or fs.box is not None):
+                if session.review.curation_of(fi) == CurationStatus.PENDING:
+                    session.set_curation(fi, CurationStatus.EDITED)
+                    self._update_review_info()
+                    self._update_selected_border()
+
         self._do_save_frame(fi, block=True)
 
     def _do_save_frame(self, fi: int, *, block: bool) -> None:
-        """Gather args and save — synchronously if *block*, else via _SaveWorker."""
+        """Gather args and save — synchronously if *block*, else via _SaveWorker.
+
+        In review mode, only frames with SAM2 prompts (user-edited) are saved.
+        Prediction-only frames (no prompts) are skipped.
+        """
         session = self.model.active_session
         if session is None:
-            return
-        # Never auto-save to labeled-data/ while reviewing predictions
-        if session.review_mode:
             return
         fs = session.sam2_frame_states.get(fi)
         if fs is None or fs.current_mask is None:
@@ -1860,6 +1873,12 @@ class MainWindow(QMainWindow):
             self.dataset.update_metadata(
                 self.model.collect_rois(), self.model.collect_annotations()
             )
+            # Tag false positives in export.json for training prioritization
+            session = self.model.active_session
+            if session is not None and session.review is not None:
+                fp_indices = sorted(session.review.false_positives)
+                if fp_indices:
+                    self.dataset.tag_false_positives(fp_indices, session.video_path)
             self.statusBar().showMessage(
                 f"Exported {count} reviewed frames to labeled-data/", 5000
             )

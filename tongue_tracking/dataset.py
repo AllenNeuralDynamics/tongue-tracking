@@ -94,27 +94,31 @@ def _find_pairs(dataset_dir: Path) -> list[tuple[Path, Path]]:
     return pairs
 
 
-def _build_roi_map(dataset_dir: Path) -> dict[str, dict]:
-    """Return a mapping of frame_id → ROI dict from export.json.
+def _parse_export_json(dataset_dir: Path) -> tuple[dict[str, dict], set[str]]:
+    """Parse export.json and return (roi_map, false_positive_ids).
 
-    If export.json is missing or a frame has no ROI, the frame_id is
-    simply absent from the returned dict.
+    *roi_map* maps frame_id → ROI dict.
+    *false_positive_ids* is the set of frame IDs tagged as false positives.
+    Both are empty when export.json is missing or unparseable.
     """
     export_path = dataset_dir / "export.json"
     if not export_path.exists():
-        return {}
+        return {}, set()
     try:
         data = json.loads(export_path.read_text(encoding="utf-8"))
     except Exception:
-        return {}
+        return {}, set()
     frames = data.get("frames", {})
     rois = data.get("rois", {})
     roi_map: dict[str, dict] = {}
+    fp_ids: set[str] = set()
     for frame_id, meta in frames.items():
         roi = rois.get(meta.get("video", ""))
         if roi is not None:
             roi_map[frame_id] = roi
-    return roi_map
+        if meta.get("false_positive", False):
+            fp_ids.add(frame_id)
+    return roi_map, fp_ids
 
 
 class TongueSegDataset(Dataset):
@@ -160,7 +164,7 @@ class TongueSegDataset(Dataset):
         selected = [pairs[i] for i in (idx[n_val:] if train else idx[:n_val])]
         self.image_paths, self.mask_paths = zip(*selected)
 
-        self._roi_map = _build_roi_map(dataset_dir)
+        self._roi_map, self._fp_ids = _parse_export_json(dataset_dir)
         self.transforms = build_transforms(train, img_h, img_w)
 
         # Cache per-sample "has tongue pixels" flag (used by weighted sampler)
@@ -177,6 +181,13 @@ class TongueSegDataset(Dataset):
                 mask_rgb = np.array(Image.open(mask_path).convert("RGB"))
                 self._has_positive.append(bool(np.any(np.all(mask_rgb == TONGUE_RGB, axis=-1))))
         return self._has_positive
+
+    def false_positive_mask(self) -> list[bool]:
+        """Return per-sample flag: True if the frame is tagged as a false positive.
+
+        Falls back to all-False for datasets without false-positive metadata.
+        """
+        return [p.stem in self._fp_ids for p in self.image_paths]
 
     def __len__(self) -> int:
         return len(self.image_paths)

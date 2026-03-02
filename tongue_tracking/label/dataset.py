@@ -180,6 +180,24 @@ class DatasetStore(QObject):
             print(f"Failed to load mask from {mask_path}: {e}")
             return None
 
+    def tag_false_positives(self, frame_indices: list[int], video_path: str) -> None:
+        """Mark frames as false positives in export.json."""
+        if not self._export_json.exists():
+            return
+        try:
+            export_data = json.loads(self._export_json.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        frames = export_data.get("frames", {})
+        changed = False
+        for fi in frame_indices:
+            fid = self.make_frame_id(fi, video_path)
+            if fid in frames:
+                frames[fid]["false_positive"] = True
+                changed = True
+        if changed:
+            self._atomic_write_json(self._export_json, export_data)
+
     def update_metadata(
         self,
         rois: dict[str, CropROI],
