@@ -238,6 +238,18 @@ class AppModel(QObject):
                     if prompts:
                         data["sam2_prompts"][s.video_path] = prompts
 
+            # Save prediction review state
+            predictions: dict = {}
+            for s in self._sessions:
+                if s.has_predictions and s.review is not None:
+                    curation = s.review.curation_map()
+                    predictions[s.video_path] = {
+                        "dir": str(s.review.predictions_dir),
+                        "curation": curation,
+                    }
+            if predictions:
+                data["predictions"] = predictions
+
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
             os.replace(tmp, path)
@@ -338,6 +350,24 @@ class AppModel(QObject):
                             break
                 if anns is not None:
                     s.set_annotations([Annotation(**a) for a in anns])
+
+            # Restore prediction review state
+            predictions_data = data.get("predictions", {})
+            for s in self._sessions:
+                vp = s.video_path
+                pred_info = predictions_data.get(vp)
+                if pred_info is None:
+                    for k, v in predictions_data.items():
+                        if _find_vp(k) == vp:
+                            pred_info = v
+                            break
+                if pred_info is not None:
+                    pred_dir = Path(pred_info["dir"])
+                    if pred_dir.exists() and (pred_dir / "export.json").exists():
+                        s.import_predictions(pred_dir)
+                        curation_map = pred_info.get("curation", {})
+                        if curation_map and s.review is not None:
+                            s.review.restore_curation(curation_map)
 
             # Restore active session
             active_idx = data.get("active_video_index")

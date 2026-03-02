@@ -19,6 +19,7 @@ import numpy as np
 from PIL import Image
 from PySide6.QtCore import QObject, Signal
 
+from ..frame_id import make_frame_id as _make_frame_id
 from .models import Annotation, CropROI
 
 TONGUE_COLOR = (250, 50, 83)  # RGB
@@ -49,8 +50,7 @@ class DatasetStore(QObject):
     @staticmethod
     def make_frame_id(frame_idx: int, video_path: str) -> str:
         """Return a collision-safe frame ID: {idx:06d}_{sha256(video_path)[:8].hex()}."""
-        digest = hashlib.sha256(video_path.encode()).digest()[:8].hex()
-        return f"{frame_idx:06d}_{digest}"
+        return _make_frame_id(frame_idx, video_path)
 
     def has_frame(self, frame_idx: int, video_path: str) -> bool:
         """Check whether a frame is in the dataset."""
@@ -196,11 +196,15 @@ class DatasetStore(QObject):
             except Exception:
                 pass
 
-        for vp, roi in rois.items():
-            export_data["rois"][os.path.relpath(vp)] = roi.model_dump()
-        for vp, anns in annotations.items():
-            if anns:
-                export_data["annotations"][os.path.relpath(vp)] = [a.model_dump() for a in anns]
+        # Replace rois/annotations wholesale so stale keys are removed.
+        export_data["rois"] = {
+            os.path.relpath(vp): roi.model_dump() for vp, roi in rois.items()
+        }
+        export_data["annotations"] = {
+            os.path.relpath(vp): [a.model_dump() for a in anns]
+            for vp, anns in annotations.items()
+            if anns
+        }
 
         self._atomic_write_json(self._export_json, export_data)
 
@@ -244,12 +248,13 @@ class DatasetStore(QObject):
             except Exception:
                 pass
 
+        rel_video = os.path.relpath(video_path)
         export_data["frames"][frame_id] = {
-            "video": video_path,
+            "video": rel_video,
             "frame_index": frame_idx,
         }
         if roi is not None:
-            export_data["rois"][video_path] = roi.model_dump()
+            export_data["rois"][rel_video] = roi.model_dump()
 
         self._atomic_write_json(self._export_json, export_data)
 

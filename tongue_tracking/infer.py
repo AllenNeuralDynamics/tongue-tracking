@@ -57,6 +57,8 @@ from pydantic_settings import (
 )
 from tqdm import tqdm
 
+from . import qa
+from .frame_id import make_frame_id
 from .roi import crop_to_roi
 from .unet import build_model
 
@@ -253,6 +255,34 @@ def _embed_roi(
     return out
 
 
+# ── Dataset export helpers ─────────────────────────────────────────────────────
+
+TONGUE_COLOR = (250, 50, 83)  # RGB — matches label/dataset.py
+
+
+def _embed_mask_in_frame(
+    mask: np.ndarray, roi: dict | None, frame_h: int, frame_w: int
+) -> np.ndarray:
+    """Place a crop-sized binary mask into a full-frame-sized image at ROI coords.
+
+    Returns *mask* unchanged if *roi* is None.
+    """
+    if roi is None:
+        return mask
+    full = np.zeros((frame_h, frame_w), dtype=np.uint8)
+    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
+    resized = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+    full[y : y + h, x : x + w] = resized
+    return full
+
+
+def _mask_to_rgb(mask: np.ndarray) -> np.ndarray:
+    """Convert a binary (0/1) mask to an RGB image using TONGUE_COLOR."""
+    rgb = np.zeros((mask.shape[0], mask.shape[1], 3), dtype=np.uint8)
+    rgb[mask > 0] = TONGUE_COLOR
+    return rgb
+
+
 # ── Video encoding ─────────────────────────────────────────────────────────────
 
 
@@ -413,6 +443,10 @@ def infer_video(
     masks_output: Optional[Path] = None,
     batch_size: int = 1,
     profile: bool = False,
+    export_dataset_dir: Optional[Path] = None,
+    stride: int = 0,
+    skip_empty: bool = True,
+    gt_dataset_dir: Optional[Path] = None,
 ) -> None:
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -463,6 +497,37 @@ def infer_video(
         else:
             masks_file = open(masks_output, "wb")
 
+    # Dataset export setup
+    export_frames: dict[str, dict] = {}
+    export_qa_stats: list[tuple[str, dict]] = []  # (frame_id, stats)
+    rel_video = os.path.relpath(str(video_path))
+    if export_dataset_dir is not None:
+        for subdir in ("JPEGImages", "SegmentationClass", "SegmentationObject",
+                        "ImageSets/Segmentation"):
+            (export_dataset_dir / subdir).mkdir(parents=True, exist_ok=True)
+    if stride <= 0:
+        stride = max(1, round(fps))
+
+    # Ground truth masks for IoU comparison
+    gt_masks: dict[int, Path] = {}
+    if gt_dataset_dir is not None and export_dataset_dir is not None:
+        gt_seg_dir = gt_dataset_dir / "SegmentationClass"
+        if gt_seg_dir.exists():
+            gt_export_json = gt_dataset_dir / "export.json"
+            if gt_export_json.exists():
+                gt_data = json.loads(gt_export_json.read_text(encoding="utf-8"))
+                for fid, finfo in gt_data.get("frames", {}).items():
+                    if finfo.get("video") == rel_video:
+                        gt_path = gt_seg_dir / f"{fid}.png"
+                        if gt_path.exists():
+                            gt_masks[finfo["frame_index"]] = gt_path
+            if gt_masks:
+                print(f"Ground truth: {len(gt_masks)} masks from {gt_dataset_dir}")
+    skipped_empty = 0
+    export_candidate_count = 0  # counts frames that pass filters (for stride)
+
+    frame_counter = 0
+
     # Prefetch batches so decode overlaps with GPU inference
     rq: queue.Queue = queue.Queue(maxsize=4)
     reader = threading.Thread(
@@ -494,7 +559,7 @@ def infer_video(
 
         t0 = time.perf_counter()
         write_batch = []
-        for frame, crop_gray, (mask, _confidence) in zip(
+        for frame, crop_gray, (mask, confidence) in zip(
             frames_bgr, crops_gray, results
         ):
             if masks_file is not None:
@@ -505,6 +570,59 @@ def infer_video(
                 mask_count += 1
             if oq is not None:
                 write_batch.append((frame, crop_gray, mask))
+
+            # Dataset export: filter by content first, then downsample with stride
+            if export_dataset_dir is not None:
+                area = int(mask.sum())
+                has_gt = frame_counter in gt_masks
+                if skip_empty and area == 0 and not has_gt:
+                    skipped_empty += 1
+                    frame_counter += 1
+                    continue
+                # Stride downsamples the candidate frames, not raw video frames
+                export_candidate_count += 1
+                if (export_candidate_count - 1) % stride != 0:
+                    frame_counter += 1
+                    continue
+                fid = make_frame_id(frame_counter, rel_video)
+                # Save full-frame JPEG
+                jpeg_path = export_dataset_dir / "JPEGImages" / f"{fid}.jpg"
+                cv2.imwrite(str(jpeg_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                # Embed crop mask into full frame, convert to RGB PNG
+                full_mask = _embed_mask_in_frame(mask, roi, vid_h, vid_w)
+                mask_rgb = _mask_to_rgb(full_mask)
+                seg_class = export_dataset_dir / "SegmentationClass" / f"{fid}.png"
+                Image.fromarray(mask_rgb).save(seg_class)
+                seg_obj = export_dataset_dir / "SegmentationObject" / f"{fid}.png"
+                shutil.copy(seg_class, seg_obj)
+                # Collect frame metadata + QA stats
+                export_frames[fid] = {
+                    "video": rel_video,
+                    "frame_index": frame_counter,
+                }
+                stats = qa.frame_stats(mask, confidence)
+                # IoU against ground truth if available
+                if frame_counter in gt_masks:
+                    gt_rgb = np.array(Image.open(gt_masks[frame_counter]))
+                    gt_bin = np.any(gt_rgb > 0, axis=-1).astype(np.uint8)
+                    # GT masks are cropped to ROI; prediction full_mask
+                    # is full-frame — crop full_mask to ROI for comparison
+                    if roi is not None:
+                        pred_crop = full_mask[
+                            roi["y"]:roi["y"] + roi["h"],
+                            roi["x"]:roi["x"] + roi["w"],
+                        ]
+                    else:
+                        pred_crop = full_mask
+                    # Ensure shapes match
+                    if pred_crop.shape == gt_bin.shape:
+                        intersection = int((pred_crop & gt_bin).sum())
+                        union = int((pred_crop | gt_bin).sum())
+                        iou = intersection / max(union, 1)
+                        stats["gt_iou"] = round(iou, 4)
+                export_qa_stats.append((fid, stats))
+
+            frame_counter += 1
         if oq is not None and write_batch:
             oq.put(write_batch)
         t_post += time.perf_counter() - t0
@@ -576,6 +694,43 @@ def infer_video(
             f"({mask_count} frames, {mask_h}×{mask_w}px)\n"
             f"Compressed: {raw_mb:.1f} MB → {compressed_mb:.2f} MB ({raw_mb / compressed_mb:.1f}x)"
         )
+
+    # Write dataset export (default.txt + export.json with QA)
+    if export_dataset_dir is not None and export_qa_stats:
+        frame_ids = [fid for fid, _ in export_qa_stats]
+        stats_list = [s for _, s in export_qa_stats]
+        qa.temporal_stats(stats_list)
+        qa.flag_frames(stats_list)
+
+        # Write default.txt
+        default_txt = export_dataset_dir / "ImageSets" / "Segmentation" / "default.txt"
+        content = "".join(f"{fid}\n" for fid in sorted(frame_ids))
+        tmp = default_txt.with_suffix(".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, default_txt)
+
+        # Build and write export.json
+        for fid, s in zip(frame_ids, stats_list):
+            export_frames[fid]["qa"] = s
+        export_data = {
+            "frames": export_frames,
+            "rois": {rel_video: roi} if roi else {},
+            "annotations": {},
+            "qa": qa.qa_summary(stats_list, frame_ids),
+        }
+        export_json = export_dataset_dir / "export.json"
+        tmp = export_json.with_suffix(".tmp")
+        tmp.write_text(json.dumps(export_data, indent=2), encoding="utf-8")
+        os.replace(tmp, export_json)
+
+        flagged = export_data["qa"]["flagged_count"]
+        gt_count = sum(1 for _, s in export_qa_stats if "gt_iou" in s)
+        parts = [f"{len(frame_ids)} frames", f"{flagged} flagged"]
+        if skipped_empty:
+            parts.append(f"{skipped_empty} empty skipped")
+        if gt_count:
+            parts.append(f"{gt_count} with ground truth IoU")
+        print(f"Saved dataset → {export_dataset_dir}  ({', '.join(parts)})")
 
 
 def infer_frames(
@@ -656,6 +811,21 @@ class InferSettings(BaseSettings):
     profile: bool = Field(
         False, description="Print per-stage timing breakdown (adds GPU sync overhead)"
     )
+    export_dataset: str | None = Field(
+        None,
+        description="Export predictions as a VOC dataset to this directory (e.g. predictions/)",
+    )
+    stride: int | None = Field(
+        None,
+        description="Keep every Nth candidate frame after filtering (default: round(fps))",
+    )
+    include_empty: bool = Field(
+        False, description="Include frames with no detected tongue in the export"
+    )
+    gt_dataset: str | None = Field(
+        None,
+        description="Ground truth dataset dir for IoU comparison (default: labeled-data/)",
+    )
 
     @classmethod
     def settings_customise_sources(
@@ -667,7 +837,7 @@ class InferSettings(BaseSettings):
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (
-            CliSettingsSource(settings_cls, cli_parse_args=True, cli_implicit_flags=True),
+            CliSettingsSource(settings_cls, cli_parse_args=True, cli_implicit_flags=True, cli_kebab_case=True),
             TomlConfigSettingsSource(settings_cls),
         )
 
@@ -706,15 +876,25 @@ class InferSettings(BaseSettings):
         transform = get_transform(img_h, img_w)
         overlay_path = Path(self.overlay) if self.overlay else None
         masks_path = Path(self.save_masks) if self.save_masks else None
+        export_dir = Path(self.export_dataset) if self.export_dataset else None
 
-        if overlay_path is None and masks_path is None:
+        if overlay_path is None and masks_path is None and export_dir is None:
             print(
-                "No output requested. Use --overlay and/or --save_masks. Run with -h for help."
+                "No output requested. Use --overlay, --save_masks, and/or "
+                "--export_dataset. Run with -h for help."
             )
             return
 
         bs = self.batch_size
         print(f"Batch size: {bs}")
+
+        # Ground truth dataset for IoU comparison
+        gt_dir: Path | None = None
+        if export_dir is not None:
+            if self.gt_dataset is not None:
+                gt_dir = Path(self.gt_dataset)
+            elif Path("labeled-data/export.json").exists():
+                gt_dir = Path("labeled-data")
 
         infer_video(
             model,
@@ -727,6 +907,10 @@ class InferSettings(BaseSettings):
             masks_output=masks_path,
             batch_size=bs,
             profile=self.profile,
+            export_dataset_dir=export_dir,
+            stride=self.stride or 0,
+            skip_empty=not self.include_empty,
+            gt_dataset_dir=gt_dir,
         )
 
 

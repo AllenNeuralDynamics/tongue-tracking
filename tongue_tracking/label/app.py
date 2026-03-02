@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 from .app_model import AppModel
 from .canvas import AnnotationCanvas
 from .dataset import DatasetStore
+from .models import CurationStatus
 from .session import VideoSession
 from .tools import (
     AnnotationPointTool,
@@ -383,6 +384,9 @@ class MainWindow(QMainWindow):
         ann_tab = self._build_annotations_tab()
         self.tab_widget.addTab(ann_tab, "Annotations")
 
+        review_tab = self._build_review_tab()
+        self.tab_widget.addTab(review_tab, "Review")
+
         return w
 
     def _build_selected_tab(self) -> QWidget:
@@ -576,6 +580,82 @@ class MainWindow(QMainWindow):
 
         return w
 
+    def _build_review_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(6)
+
+        btn_import = QPushButton("Import Predictions...")
+        btn_import.clicked.connect(self._import_predictions_dialog)
+        layout.addWidget(btn_import)
+
+        # Filter
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("Filter:"))
+        self.review_filter_combo = QComboBox()
+        self.review_filter_combo.addItems(["All", "Flagged", "Pending"])
+        self.review_filter_combo.currentTextChanged.connect(self._on_review_filter_changed)
+        filter_row.addWidget(self.review_filter_combo)
+        layout.addLayout(filter_row)
+
+        # Frame info
+        info_group = QGroupBox("Frame Info")
+        info_layout = QVBoxLayout(info_group)
+        info_layout.setContentsMargins(4, 4, 4, 4)
+        self.review_id_label = QLabel("ID: —")
+        info_layout.addWidget(self.review_id_label)
+        self.review_origin_label = QLabel("Origin: —")
+        info_layout.addWidget(self.review_origin_label)
+        self.review_flags_label = QLabel("Flags: none")
+        info_layout.addWidget(self.review_flags_label)
+        self.review_stats_label = QLabel("Area: —  Conf: —")
+        info_layout.addWidget(self.review_stats_label)
+        self.review_status_label = QLabel("Status: —")
+        info_layout.addWidget(self.review_status_label)
+        layout.addWidget(info_group)
+
+        # Accept / Reject
+        btn_row = QHBoxLayout()
+        btn_accept = QPushButton("Accept [Y]")
+        btn_accept.clicked.connect(self._review_accept)
+        btn_row.addWidget(btn_accept)
+        btn_reject = QPushButton("Reject [N]")
+        btn_reject.clicked.connect(self._review_reject)
+        btn_row.addWidget(btn_reject)
+        layout.addLayout(btn_row)
+
+        # Progress
+        self.review_progress_label = QLabel("Progress: — / —")
+        layout.addWidget(self.review_progress_label)
+
+        btn_accept_unflagged = QPushButton("Accept All Unflagged")
+        btn_accept_unflagged.clicked.connect(self._review_accept_all_unflagged)
+        layout.addWidget(btn_accept_unflagged)
+
+        btn_export = QPushButton("Export Accepted to Dataset")
+        btn_export.clicked.connect(self._review_export_accepted)
+        layout.addWidget(btn_export)
+
+        # Flagged navigation
+        flag_row = QHBoxLayout()
+        btn_prev_flag = QPushButton("< Prev Flagged")
+        btn_prev_flag.clicked.connect(self._review_prev_flagged)
+        flag_row.addWidget(btn_prev_flag)
+        btn_next_flag = QPushButton("Next Flagged >")
+        btn_next_flag.clicked.connect(self._review_next_flagged)
+        flag_row.addWidget(btn_next_flag)
+        layout.addLayout(flag_row)
+
+        # Review mode toggle
+        self.review_mode_cb = QCheckBox("Review Mode")
+        self.review_mode_cb.setToolTip("Toggle between review and normal navigation")
+        self.review_mode_cb.stateChanged.connect(self._on_review_mode_toggled)
+        layout.addWidget(self.review_mode_cb)
+
+        layout.addStretch()
+        return w
+
     def _build_timeline(self) -> QWidget:
         w = QWidget()
         w.setFixedHeight(44)
@@ -640,6 +720,10 @@ class MainWindow(QMainWindow):
             (QKeySequence(Qt.Key.Key_Escape), self.restore_default_tool),
             (QKeySequence("Ctrl+Z"), self._undo),
             (QKeySequence("Ctrl+Shift+Z"), self._redo),
+            (QKeySequence("Y"), self._review_accept),
+            (QKeySequence("N"), self._review_reject),
+            (QKeySequence("Shift+Right"), self._review_next_flagged),
+            (QKeySequence("Shift+Left"), self._review_prev_flagged),
         ]
         for seq, slot in shortcuts:
             QShortcut(seq, self).activated.connect(slot)
@@ -656,6 +740,7 @@ class MainWindow(QMainWindow):
         session.crop_roi_changed.connect(self._on_crop_roi_changed)
         session.annotations_changed.connect(self._refresh_annotations_list)
         session.sam2_frame_updated.connect(self._on_sam2_frame_updated)
+        session.curation_changed.connect(self._update_review_info)
         self._bound_session = session
 
     def _unbind_session(self, session: VideoSession) -> None:
@@ -666,6 +751,7 @@ class MainWindow(QMainWindow):
         session.crop_roi_changed.disconnect(self._on_crop_roi_changed)
         session.annotations_changed.disconnect(self._refresh_annotations_list)
         session.sam2_frame_updated.disconnect(self._on_sam2_frame_updated)
+        session.curation_changed.disconnect(self._update_review_info)
         self._bound_session = None
 
     # ======================================================================
@@ -698,6 +784,17 @@ class MainWindow(QMainWindow):
         # Refresh panels
         self._refresh_selected_list()
         self._refresh_annotations_list()
+        self._update_review_info()
+
+        # Auto-switch to Review tab if session has predictions in review mode
+        if session.review_mode:
+            for i in range(self.tab_widget.count()):
+                if self.tab_widget.tabText(i) == "Review":
+                    self.tab_widget.setCurrentIndex(i)
+                    break
+            self.review_mode_cb.blockSignals(True)
+            self.review_mode_cb.setChecked(True)
+            self.review_mode_cb.blockSignals(False)
 
         # Update ROI spinbox ranges for this video's frame size
         self._roi_w_spin.setMaximum(session.vm.width)
@@ -736,6 +833,8 @@ class MainWindow(QMainWindow):
         self.frame_spinbox.blockSignals(True)
         self.frame_spinbox.setValue(pos)
         self.frame_spinbox.blockSignals(False)
+
+        self._update_review_info()
 
         # Skip decode if the scrub timer is running — it will decode
         # once the user stops dragging the slider.
@@ -790,7 +889,10 @@ class MainWindow(QMainWindow):
     def _refresh_video_list(self) -> None:
         self.video_list.clear()
         for s in self.model.sessions:
-            item = QListWidgetItem(Path(s.video_path).name)
+            name = Path(s.video_path).name
+            if s.has_predictions:
+                name += " [Review]"
+            item = QListWidgetItem(name)
             item.setData(Qt.ItemDataRole.UserRole, s.video_path)
             self.video_list.addItem(item)
 
@@ -886,6 +988,9 @@ class MainWindow(QMainWindow):
         """Gather args and save — synchronously if *block*, else via _SaveWorker."""
         session = self.model.active_session
         if session is None:
+            return
+        # Never auto-save to labeled-data/ while reviewing predictions
+        if session.review_mode:
             return
         fs = session.sam2_frame_states.get(fi)
         if fs is None or fs.current_mask is None:
@@ -1249,19 +1354,24 @@ class MainWindow(QMainWindow):
 
         sam2_fs = session.get_or_create_frame_state(fi)
 
-        # Load mask from dataset if not in memory.
-        # On-disk masks are cropped to ROI; embed back into full frame
-        # so the mask aligns with the full-frame canvas.
+        # Load mask from dataset or predictions if not in memory.
+        # Dataset masks are cropped to ROI — embed back into full frame.
+        # Prediction masks are already full-frame — use as-is.
         if sam2_fs.current_mask is None:
-            loaded_mask = self.dataset.load_mask(fi, session.video_path)
+            from_predictions = session.review_mode and session.review is not None
+            if from_predictions:
+                loaded_mask = session.review.load_mask(fi)
+            else:
+                loaded_mask = self.dataset.load_mask(fi, session.video_path)
             if loaded_mask is not None:
-                roi = session.crop_roi
-                if roi is not None:
-                    full = np.zeros(
-                        (session.vm.height, session.vm.width), dtype=loaded_mask.dtype
-                    )
-                    full[roi.y : roi.y + roi.h, roi.x : roi.x + roi.w] = loaded_mask
-                    loaded_mask = full
+                if not from_predictions:
+                    roi = session.crop_roi
+                    if roi is not None:
+                        full = np.zeros(
+                            (session.vm.height, session.vm.width), dtype=loaded_mask.dtype
+                        )
+                        full[roi.y : roi.y + roi.h, roi.x : roi.x + roi.w] = loaded_mask
+                        loaded_mask = full
                 sam2_fs.current_mask = loaded_mask
 
         polygon_verts = (
@@ -1283,12 +1393,23 @@ class MainWindow(QMainWindow):
         self._update_selected_border()
 
     def _update_selected_border(self) -> None:
-        """Show a green border on the view when the current frame is selected."""
+        """Show a colored border based on context: curation status or selection."""
         session = self.model.active_session
-        if (
-            session is not None
-            and session.current_frame_index in session.selected_frames
-        ):
+        if session is None:
+            self.view.setStyleSheet("QGraphicsView { border: 2px solid #444; }")
+            return
+
+        fi = session.current_frame_index
+        if session.review_mode and session.review is not None and fi is not None:
+            status = session.review.curation_of(fi)
+            color = {
+                CurationStatus.PENDING: "#CCCC00",   # yellow
+                CurationStatus.ACCEPTED: "#00FF00",   # green
+                CurationStatus.REJECTED: "#FF4444",   # red
+                CurationStatus.EDITED: "#4488FF",     # blue
+            }.get(status, "#444")
+            self.view.setStyleSheet(f"QGraphicsView {{ border: 2px solid {color}; }}")
+        elif fi is not None and fi in session.selected_frames:
             self.view.setStyleSheet("QGraphicsView { border: 2px solid #00FF00; }")
         else:
             self.view.setStyleSheet("QGraphicsView { border: 2px solid #444; }")
@@ -1394,8 +1515,20 @@ class MainWindow(QMainWindow):
             return
         fi = session.current_frame_index
         if fi is not None:
-            session.delete_frame_state(fi)
-            self.dataset.clear_mask(fi, session.video_path)
+            # Set an explicit empty mask so the prediction mask doesn't reload
+            fs = session.get_or_create_frame_state(fi)
+            fs.current_mask = np.zeros(
+                (session.vm.height, session.vm.width), dtype=np.float32
+            )
+            fs.pos_points = []
+            fs.neg_points = []
+            fs.box = None
+            if session.review_mode:
+                # "No tongue here" — mark as edited with empty mask
+                session.set_curation(fi, CurationStatus.EDITED)
+                self._update_review_info()
+            else:
+                self.dataset.clear_mask(fi, session.video_path)
             self._refresh_canvas()
 
     def _sam2_clear_propagated(self) -> None:
@@ -1403,10 +1536,11 @@ class MainWindow(QMainWindow):
         if session is None:
             return
         cleared = session.clear_all_propagated()
-        self.dataset.blockSignals(True)
-        for fi in cleared:
-            self.dataset.remove_frame(fi, session.video_path)
-        self.dataset.blockSignals(False)
+        if not session.review_mode:
+            self.dataset.blockSignals(True)
+            for fi in cleared:
+                self.dataset.remove_frame(fi, session.video_path)
+            self.dataset.blockSignals(False)
         self._refresh_sam2_prop_list()
         self._refresh_canvas()
 
@@ -1437,6 +1571,11 @@ class MainWindow(QMainWindow):
     def _sam2_add_propagated_to_labeled(self) -> None:
         session = self.model.active_session
         if session is None:
+            return
+        if session.review_mode:
+            self.statusBar().showMessage(
+                "Use 'Export Accepted to Dataset' in the Review tab", 3000
+            )
             return
 
         propagated_frames = session.frames_with_masks()
@@ -1564,7 +1703,8 @@ class MainWindow(QMainWindow):
         if session is None:
             return
         if session.delete_frame_state(frame_index):
-            self.dataset.remove_frame(frame_index, session.video_path)
+            if not session.review_mode:
+                self.dataset.remove_frame(frame_index, session.video_path)
             self.statusBar().showMessage(f"Removed SAM2 frame {frame_index}", 2000)
 
     def _on_sam_show_points_toggled(self, checked: bool) -> None:
@@ -1609,8 +1749,8 @@ class MainWindow(QMainWindow):
     def _on_batch_progress(self, current: int, total: int, desc: str) -> None:
         if self._batch_progress is not None:
             self._batch_progress.setMaximum(total)
-            self._batch_progress.setValue(current)
             self._batch_progress.setLabelText(desc)
+            self._batch_progress.setValue(current)
 
     def _on_mask_ready(self, fi: int, mask: object) -> None:
         """Handle a mask produced by propagation or refresh."""
@@ -1620,7 +1760,7 @@ class MainWindow(QMainWindow):
         session.set_frame_mask(fi, mask)
 
         # For refresh jobs, also save the frame to the dataset
-        if self._batch_job_type is RefreshJob:
+        if self._batch_job_type is RefreshJob and not session.review_mode:
             roi = session.crop_roi
             frame = session.vm.get_frame(fi)
             if frame is not None:
@@ -1631,7 +1771,7 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Handle a frame read by the export worker — write to disk on main thread."""
         session = self.model.active_session
-        if session is None:
+        if session is None or session.review_mode:
             return
         self.dataset.save_frame(fi, session.video_path, frame_bgr, mask, roi)
 
@@ -1689,6 +1829,11 @@ class MainWindow(QMainWindow):
         session = self.model.active_session
         if session is None:
             return
+        if session.review_mode:
+            self.statusBar().showMessage(
+                "Use 'Export Accepted to Dataset' in the Review tab", 3000
+            )
+            return
 
         stack = sorted(session.selected_frames)
         if not stack:
@@ -1703,6 +1848,259 @@ class MainWindow(QMainWindow):
             dataset=self.dataset,
         )
         self._start_batch(job)
+
+    # ======================================================================
+    # Prediction review
+    # ======================================================================
+
+    def _import_predictions_dialog(self) -> None:
+        dir_path = QFileDialog.getExistingDirectory(self, "Select Predictions Directory")
+        if not dir_path:
+            return
+        predictions_dir = Path(dir_path)
+        export_json = predictions_dir / "export.json"
+        if not export_json.exists():
+            QMessageBox.warning(
+                self, "Import Error", f"No export.json found in {predictions_dir}"
+            )
+            return
+
+        # Read video path from export.json
+        import json
+
+        export_data = json.loads(export_json.read_text(encoding="utf-8"))
+        frames = export_data.get("frames", {})
+        if not frames:
+            QMessageBox.warning(self, "Import Error", "No frames in export.json")
+            return
+
+        first_frame = next(iter(frames.values()))
+        video_path = first_frame.get("video", "")
+        if not video_path or not Path(video_path).exists():
+            QMessageBox.warning(
+                self,
+                "Import Error",
+                f"Video not found: {video_path}",
+            )
+            return
+
+        # Find or create session for this video
+        session = None
+        for idx, s in enumerate(self.model.sessions):
+            if s.video_path == video_path:
+                session = s
+                self.model.set_active_session(idx)
+                break
+        if session is None:
+            session = self.model.add_session(video_path)
+            if session is not None:
+                self.model.set_active_session(len(self.model.sessions) - 1)
+
+        if session is None:
+            return
+
+        if session.has_predictions:
+            reply = QMessageBox.question(
+                self,
+                "Replace Predictions?",
+                "This video already has imported predictions. Replace them?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        count = session.import_predictions(predictions_dir)
+        self._refresh_video_list()
+        self.statusBar().showMessage(
+            f"Imported {count} prediction frames from {predictions_dir.name}", 5000
+        )
+
+        # Switch to Review tab
+        for i in range(self.tab_widget.count()):
+            if self.tab_widget.tabText(i) == "Review":
+                self.tab_widget.setCurrentIndex(i)
+                break
+        self.review_mode_cb.blockSignals(True)
+        self.review_mode_cb.setChecked(True)
+        self.review_mode_cb.blockSignals(False)
+
+    def _on_review_filter_changed(self, text: str) -> None:
+        session = self.model.active_session
+        if session is not None:
+            session.set_review_filter(text.lower())
+
+    def _on_review_mode_toggled(self, state: int) -> None:
+        session = self.model.active_session
+        if session is not None:
+            session.set_review_mode(bool(state))
+            self._update_review_info()
+
+    def _review_accept(self) -> None:
+        session = self.model.active_session
+        if session is None or not session.review_mode:
+            return
+        fi = session.current_frame_index
+        if fi is None:
+            return
+        # If user has edited the mask with SAM2, mark as EDITED
+        fs = session.sam2_frame_states.get(fi)
+        has_sam2_edits = fs is not None and (
+            fs.pos_points or fs.neg_points or fs.box is not None
+        )
+        status = CurationStatus.EDITED if has_sam2_edits else CurationStatus.ACCEPTED
+        session.set_curation(fi, status)
+        self._update_review_info()
+        self._update_selected_border()
+        session.next_frame()
+
+    def _review_reject(self) -> None:
+        session = self.model.active_session
+        if session is None or not session.review_mode:
+            return
+        fi = session.current_frame_index
+        if fi is None:
+            return
+        session.set_curation(fi, CurationStatus.REJECTED)
+        self._update_review_info()
+        self._update_selected_border()
+        session.next_frame()
+
+    def _review_accept_all_unflagged(self) -> None:
+        session = self.model.active_session
+        if session is None or session.review is None:
+            return
+        count = session.review.accept_all_unflagged()
+        session.curation_changed.emit()
+        self._update_review_info()
+        self._update_selected_border()
+        self.statusBar().showMessage(f"Accepted {count} unflagged frames", 3000)
+
+    def _review_export_accepted(self) -> None:
+        session = self.model.active_session
+        if session is None or session.review is None:
+            return
+
+        accepted = session.review.accepted_frames()
+        if not accepted:
+            QMessageBox.information(self, "Export", "No accepted frames to export.")
+            return
+
+        roi = session.crop_roi
+        exported = 0
+        skipped = 0
+        for entry in accepted:
+            fi = entry["fi"]
+            video_path = entry["video_path"]
+            if self.dataset.has_frame(fi, video_path):
+                skipped += 1
+                continue
+
+            frame = session.vm.get_frame(fi)
+            if frame is None:
+                continue
+
+            # Prefer SAM2-edited mask, fall back to prediction mask
+            fs = session.sam2_frame_states.get(fi)
+            if fs is not None and fs.current_mask is not None:
+                mask = fs.current_mask
+            else:
+                mask = session.review.load_mask(fi)
+
+            if self.dataset.save_frame(fi, video_path, frame, mask, roi):
+                exported += 1
+
+        # Update metadata
+        self.dataset.update_metadata(
+            self.model.collect_rois(), self.model.collect_annotations()
+        )
+
+        QMessageBox.information(
+            self,
+            "Export Complete",
+            f"Exported {exported} frames to labeled-data/\n"
+            f"Skipped {skipped} (already in dataset)",
+        )
+
+    def _review_next_flagged(self) -> None:
+        session = self.model.active_session
+        if session is None or session.review is None:
+            return
+        fi = session.current_frame_index
+        if fi is None:
+            return
+        next_fi = session.review.next_flagged(fi)
+        if next_fi is not None:
+            session.navigate_to_frame(next_fi)
+        else:
+            self.statusBar().showMessage("No more flagged frames", 2000)
+
+    def _review_prev_flagged(self) -> None:
+        session = self.model.active_session
+        if session is None or session.review is None:
+            return
+        fi = session.current_frame_index
+        if fi is None:
+            return
+        prev_fi = session.review.prev_flagged(fi)
+        if prev_fi is not None:
+            session.navigate_to_frame(prev_fi)
+        else:
+            self.statusBar().showMessage("No previous flagged frames", 2000)
+
+    def _update_review_info(self) -> None:
+        """Update the Review tab labels with current frame info and progress."""
+        session = self.model.active_session
+        if session is None or session.review is None:
+            self.review_id_label.setText("ID: —")
+            self.review_origin_label.setText("Origin: —")
+            self.review_flags_label.setText("Flags: none")
+            self.review_flags_label.setStyleSheet("")
+            self.review_stats_label.setText("Area: —  Conf: —")
+            self.review_status_label.setText("Status: —")
+            self.review_progress_label.setText("Progress: — / —")
+            return
+
+        review = session.review
+        fi = session.current_frame_index
+        info = review.frame_info(fi) if fi is not None else None
+
+        if info is not None:
+            self.review_id_label.setText(f"ID: {info['frame_id']}")
+            self.review_origin_label.setText(
+                f"Origin: {Path(info['video']).name} frame {info['frame_index']}"
+            )
+
+            flags = info.get("flags", [])
+            if flags:
+                self.review_flags_label.setText(f"Flags: {', '.join(flags)}")
+                self.review_flags_label.setStyleSheet("color: #FF8800; font-weight: bold;")
+            else:
+                self.review_flags_label.setText("Flags: none")
+                self.review_flags_label.setStyleSheet("color: #888;")
+
+            qa = info.get("qa", {})
+            area = qa.get("area", "—")
+            conf = qa.get("confidence_mean", "—")
+            if isinstance(conf, float):
+                conf = f"{conf:.2f}"
+            self.review_stats_label.setText(f"Area: {area}  Conf: {conf}")
+
+            status = review.curation_of(fi)
+            self.review_status_label.setText(f"Status: {status.value}")
+        else:
+            self.review_id_label.setText("ID: —")
+            self.review_origin_label.setText("Origin: —")
+            self.review_flags_label.setText("Flags: none")
+            self.review_flags_label.setStyleSheet("")
+            self.review_stats_label.setText("Area: —  Conf: —")
+            self.review_status_label.setText("Status: —")
+
+        summary = review.summary()
+        reviewed = summary["accepted"] + summary["rejected"] + summary["edited"]
+        self.review_progress_label.setText(
+            f"Progress: {reviewed} / {summary['total']} reviewed "
+            f"({summary['flagged']} flagged)"
+        )
 
     # ======================================================================
     # Close

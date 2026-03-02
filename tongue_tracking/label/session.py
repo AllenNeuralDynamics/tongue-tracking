@@ -5,10 +5,12 @@ from __future__ import annotations
 import random
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal
 
-from .models import Annotation, CropROI, SAM2FrameState
+from .models import Annotation, CropROI, CurationStatus, SAM2FrameState
+from .review import PredictionReview
 from .video import VideoManager
 
 _UNDO_LIMIT = 100
@@ -148,6 +150,9 @@ class VideoSession(QObject):
     # Async frame decode (emitted by the background decode worker)
     frame_decoded = Signal(int, object)  # (frame_index, bgr_ndarray)
 
+    # Prediction review
+    curation_changed = Signal()
+
     def __init__(self, video_path: str, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._video_path = video_path
@@ -175,6 +180,10 @@ class VideoSession(QObject):
         # SAM2 per-frame state
         self._sam2_frame_states: dict[int, SAM2FrameState] = {}
         self._undo_mgr = UndoManager()
+
+        # Prediction review
+        self._review: PredictionReview | None = None
+        self._review_mode: bool = False
 
     # ------------------------------------------------------------------
     # Properties (read-only)
@@ -223,6 +232,54 @@ class VideoSession(QObject):
     @property
     def sam2_frame_states(self) -> dict[int, SAM2FrameState]:
         return self._sam2_frame_states
+
+    # ------------------------------------------------------------------
+    # Prediction review
+    # ------------------------------------------------------------------
+
+    @property
+    def has_predictions(self) -> bool:
+        return self._review is not None
+
+    @property
+    def review(self) -> PredictionReview | None:
+        return self._review
+
+    @property
+    def review_mode(self) -> bool:
+        return self._review is not None and self._review_mode
+
+    def import_predictions(self, predictions_dir: Path) -> int:
+        """Load predictions and enter review mode. Returns frame count."""
+        self._review = PredictionReview(predictions_dir)
+        self._review_mode = True
+        if self._crop_roi is None and self._review.roi is not None:
+            self.set_crop_roi(CropROI(**self._review.roi))
+        self._rebuild_nav_indices()
+        return len(self._review.frame_indices)
+
+    def clear_predictions(self) -> None:
+        """Remove prediction state and exit review mode."""
+        self._review = None
+        self._review_mode = False
+        self._rebuild_nav_indices()
+
+    def set_review_mode(self, enabled: bool) -> None:
+        """Toggle between review mode and normal mode."""
+        if enabled and self._review is None:
+            return
+        self._review_mode = enabled
+        self._rebuild_nav_indices()
+
+    def set_review_filter(self, mode: str) -> None:
+        if self._review is not None:
+            self._review.review_filter = mode
+            self._rebuild_nav_indices()
+
+    def set_curation(self, fi: int, status: CurationStatus) -> None:
+        if self._review is not None:
+            self._review.set_curation(fi, status)
+            self.curation_changed.emit()
 
     # ------------------------------------------------------------------
     # Navigation
@@ -503,7 +560,9 @@ class VideoSession(QObject):
         Single source of truth that eliminates duplicated slider/spinbox/label
         update boilerplate.
         """
-        if self._only_selected_frames and self._selected_frames:
+        if self._review_mode and self._review is not None:
+            self._subsampled_indices = self._review.filtered_indices()
+        elif self._only_selected_frames and self._selected_frames:
             self._subsampled_indices = sorted(self._selected_frames)
         else:
             self._subsampled_indices = list(range(self._vm.total_frames))

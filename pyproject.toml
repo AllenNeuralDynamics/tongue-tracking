@@ -36,6 +36,7 @@ tt-label    = "tongue_tracking.label.app:main"
 tt-train    = "tongue_tracking.train:main"
 tt-eval       = "tongue_tracking.eval:main"
 tt-infer      = "tongue_tracking.infer:main"
+tt-qa         = "tongue_tracking.qa_cmd:main"
 
 # Route torch + torchvision through the CUDA 12.6 index so we get GPU wheels.
 # Works with any driver that supports CUDA >= 12.6 (driver >= 525).
