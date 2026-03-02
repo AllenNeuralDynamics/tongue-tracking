@@ -53,7 +53,7 @@ from .tools import (
     Tool,
     build_clamped_roi,
 )
-from .worker import BatchWorker, ExportJob, PropagateJob, RefreshJob
+from .worker import BatchWorker, ExportJob, PropagateJob, RefreshJob, ReviewExportJob
 
 
 class FrameListItem(QWidget):
@@ -1721,7 +1721,7 @@ class MainWindow(QMainWindow):
     # Batch worker helpers
     # ======================================================================
 
-    def _start_batch(self, job: PropagateJob | RefreshJob | ExportJob) -> None:
+    def _start_batch(self, job: PropagateJob | RefreshJob | ExportJob | ReviewExportJob) -> None:
         """Launch a BatchWorker with a modal progress dialog."""
         if self._batch_worker is not None:
             QMessageBox.warning(self, "Busy", "A batch operation is already running.")
@@ -1771,7 +1771,10 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Handle a frame read by the export worker — write to disk on main thread."""
         session = self.model.active_session
-        if session is None or session.review_mode:
+        if session is None:
+            return
+        # Allow writes from ReviewExportJob, block other review-mode writes
+        if session.review_mode and self._batch_job_type is not ReviewExportJob:
             return
         self.dataset.save_frame(fi, session.video_path, frame_bgr, mask, roi)
 
@@ -1807,6 +1810,18 @@ class MainWindow(QMainWindow):
                 f"- Total frames in dataset: {total_count}\n"
                 f"- Annotations exported: {ann_count}\n"
                 f"- ROIs exported: {roi_count}",
+            )
+        elif job_type is ReviewExportJob:
+            self.dataset.update_metadata(
+                self.model.collect_rois(), self.model.collect_annotations()
+            )
+            self.statusBar().showMessage(
+                f"Exported {count} reviewed frames to labeled-data/", 5000
+            )
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                f"Exported {count} reviewed frames to labeled-data/",
             )
 
     def _on_batch_error(self, msg: str) -> None:
@@ -1985,41 +2000,15 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Export", "No accepted frames to export.")
             return
 
-        roi = session.crop_roi
-        exported = 0
-        skipped = 0
-        for entry in accepted:
-            fi = entry["fi"]
-            video_path = entry["video_path"]
-            if self.dataset.has_frame(fi, video_path):
-                skipped += 1
-                continue
-
-            frame = session.vm.get_frame(fi)
-            if frame is None:
-                continue
-
-            # Prefer SAM2-edited mask, fall back to prediction mask
-            fs = session.sam2_frame_states.get(fi)
-            if fs is not None and fs.current_mask is not None:
-                mask = fs.current_mask
-            else:
-                mask = session.review.load_mask(fi)
-
-            if self.dataset.save_frame(fi, video_path, frame, mask, roi):
-                exported += 1
-
-        # Update metadata
-        self.dataset.update_metadata(
-            self.model.collect_rois(), self.model.collect_annotations()
+        job = ReviewExportJob(
+            video_path=session.video_path,
+            entries=accepted,
+            frame_states=dict(session.sam2_frame_states),
+            crop_roi=session.crop_roi,
+            review=session.review,
+            dataset=self.dataset,
         )
-
-        QMessageBox.information(
-            self,
-            "Export Complete",
-            f"Exported {exported} frames to labeled-data/\n"
-            f"Skipped {skipped} (already in dataset)",
-        )
+        self._start_batch(job)
 
     def _review_next_flagged(self) -> None:
         session = self.model.active_session

@@ -10,6 +10,7 @@ from PySide6.QtCore import QThread, Signal
 
 from .dataset import DatasetStore
 from .models import CropROI, SAM2FrameState
+from .review import PredictionReview
 from .video import VideoManager
 
 
@@ -51,11 +52,23 @@ class ExportJob:
     dataset: DatasetStore  # for load_mask (read-only)
 
 
+@dataclass
+class ReviewExportJob:
+    """Export accepted predictions to the training dataset."""
+
+    video_path: str
+    entries: list[dict]  # [{fi, frame_id, video_path, status}, ...]
+    frame_states: dict[int, SAM2FrameState]
+    crop_roi: CropROI | None
+    review: PredictionReview  # for load_mask (read-only)
+    dataset: DatasetStore  # for has_frame check (read-only)
+
+
 # ======================================================================
 # Worker
 # ======================================================================
 
-Job = PropagateJob | RefreshJob | ExportJob
+Job = PropagateJob | RefreshJob | ExportJob | ReviewExportJob
 
 
 class BatchWorker(QThread):
@@ -95,6 +108,8 @@ class BatchWorker(QThread):
                 count = self._run_refresh(self._job)
             elif isinstance(self._job, ExportJob):
                 count = self._run_export(self._job)
+            elif isinstance(self._job, ReviewExportJob):
+                count = self._run_review_export(self._job)
             else:
                 self.error.emit(f"Unknown job type: {type(self._job)}")
                 return
@@ -203,6 +218,48 @@ class BatchWorker(QThread):
                             mask = loaded
 
                 frame_bgr = vm.get_frame(fi)
+                self.frame_ready.emit(fi, frame_bgr, mask, job.crop_roi)
+                count += 1
+        finally:
+            vm.release()
+
+        return count
+
+    # ------------------------------------------------------------------
+    # Review export (read frames + resolve masks for accepted predictions)
+    # ------------------------------------------------------------------
+
+    def _run_review_export(self, job: ReviewExportJob) -> int:
+        vm = VideoManager(job.video_path)
+        total = len(job.entries)
+        count = 0
+
+        try:
+            for i, entry in enumerate(job.entries):
+                if self._cancelled:
+                    break
+
+                fi = entry["fi"]
+                video_path = entry["video_path"]
+
+                self.progress.emit(i, total, f"Exporting frame {fi}...")
+
+                # Skip frames already in dataset
+                if job.dataset.has_frame(fi, video_path):
+                    continue
+
+                frame_bgr = vm.get_frame(fi)
+                if frame_bgr is None:
+                    continue
+
+                # Prefer SAM2-edited mask, fall back to prediction mask
+                mask = None
+                fs = job.frame_states.get(fi)
+                if fs is not None and fs.current_mask is not None:
+                    mask = fs.current_mask
+                else:
+                    mask = job.review.load_mask(fi)
+
                 self.frame_ready.emit(fi, frame_bgr, mask, job.crop_roi)
                 count += 1
         finally:
