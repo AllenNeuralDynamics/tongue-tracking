@@ -17,7 +17,7 @@ Resuming
 
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import torch
 import torch.nn as nn
@@ -30,7 +30,7 @@ from pydantic_settings import (
     SettingsConfigDict,
     TomlConfigSettingsSource,
 )
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm import tqdm
 
 from PIL import Image as _PILImage
@@ -123,14 +123,61 @@ def dice_loss(
     logits: torch.Tensor, targets: torch.Tensor, smooth: float = 1.0
 ) -> torch.Tensor:
     probs = torch.sigmoid(logits).view(-1)
-    targets = targets.view(-1)
-    inter = (probs * targets).sum()
-    return 1.0 - (2.0 * inter + smooth) / (probs.sum() + targets.sum() + smooth)
+    tgt = targets.view(-1)
+    inter = (probs * tgt).sum()
+    return 1.0 - (2.0 * inter + smooth) / (probs.sum() + tgt.sum() + smooth)
 
 
-def combined_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    bce = nn.functional.binary_cross_entropy_with_logits(logits, targets)
-    return 0.5 * bce + 0.5 * dice_loss(logits, targets)
+def focal_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    alpha: float = 0.75,
+    gamma: float = 2.0,
+) -> torch.Tensor:
+    """Focal loss: downweights easy pixels, concentrates gradient on hard ones.
+
+    *alpha* balances positive vs negative (higher → more weight on positives).
+    *gamma* controls how aggressively easy pixels are downweighted (0 = plain BCE).
+    """
+    bce = nn.functional.binary_cross_entropy_with_logits(
+        logits, targets, reduction="none"
+    )
+    probs = torch.sigmoid(logits)
+    p_t = probs * targets + (1 - probs) * (1 - targets)
+    alpha_t = alpha * targets + (1 - alpha) * (1 - targets)
+    return (alpha_t * (1 - p_t) ** gamma * bce).mean()
+
+
+def make_loss_fn(
+    loss: str = "bce",
+    pos_weight: float = 1.0,
+    focal_alpha: float = 0.75,
+    focal_gamma: float = 2.0,
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Return a ``(logits, targets) -> scalar`` loss function.
+
+    All modes compute ``0.5 * pixel_loss + 0.5 * dice_loss``.
+    """
+    if loss == "focal":
+
+        def _focal_combined(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            return 0.5 * focal_loss(logits, targets, focal_alpha, focal_gamma) + 0.5 * dice_loss(
+                logits, targets
+            )
+
+        return _focal_combined
+
+    # Default: BCE (optionally weighted)
+    pw = torch.tensor([pos_weight]) if pos_weight != 1.0 else None
+
+    def _bce_combined(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        pw_dev = pw.to(logits.device) if pw is not None else None
+        bce = nn.functional.binary_cross_entropy_with_logits(
+            logits, targets, pos_weight=pw_dev
+        )
+        return 0.5 * bce + 0.5 * dice_loss(logits, targets)
+
+    return _bce_combined
 
 
 @torch.no_grad()
@@ -152,6 +199,7 @@ def train_one_epoch(
     optimizer: torch.optim.Optimizer,
     device: torch.device,
     amp_dtype: torch.dtype | None,
+    loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     scaler: torch.amp.GradScaler | None = None,
 ) -> float:
     model.train()
@@ -165,7 +213,7 @@ def train_one_epoch(
             dtype=amp_dtype or torch.float32,
             enabled=amp_dtype is not None,
         ):
-            loss = combined_loss(model(images), masks)
+            loss = loss_fn(model(images), masks)
         if scaler is not None:
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -186,6 +234,7 @@ def eval_one_epoch(
     loader: DataLoader,
     device: torch.device,
     amp_dtype: torch.dtype | None,
+    loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
 ) -> tuple[float, float]:
     model.eval()
     total_loss, total_iou = 0.0, 0.0
@@ -198,7 +247,7 @@ def eval_one_epoch(
             enabled=amp_dtype is not None,
         ):
             logits = model(images)
-        total_loss += combined_loss(logits, masks).item()
+        total_loss += loss_fn(logits, masks).item()
         total_iou += iou_score(logits, masks)
     return total_loss / len(loader), total_iou / len(loader)
 
@@ -269,6 +318,24 @@ class TrainSettings(BaseSettings):
         4, description="Parallel data-loading workers (0 = synchronous)"
     )
     seed: int = Field(42, description="Seed for train/val split")
+    loss: Literal["bce", "focal"] = Field(
+        "bce", description="Loss function: 'bce' (optionally weighted) or 'focal'"
+    )
+    pos_weight: float = Field(
+        1.0,
+        description="Positive class weight for BCE loss (e.g. 50.0 to upweight tongue pixels)",
+    )
+    focal_alpha: float = Field(
+        0.75, description="Focal loss alpha (positive class weight, 0-1)"
+    )
+    focal_gamma: float = Field(
+        2.0, description="Focal loss gamma (easy-pixel downweighting strength)"
+    )
+    neg_ratio: float = Field(
+        0.2,
+        description="Ratio of negative (blank) to positive (tongue) frames per epoch. "
+        "0.2 = 1 blank per 5 positive. Set -1 to disable (uniform shuffle).",
+    )
 
     @classmethod
     def settings_customise_sources(
@@ -326,6 +393,19 @@ class TrainSettings(BaseSettings):
             "in_channels": in_channels,
         }
 
+        # ── Loss function ──────────────────────────────────────────────────────
+        loss_fn = make_loss_fn(
+            self.loss, self.pos_weight, self.focal_alpha, self.focal_gamma
+        )
+        if self.loss == "focal":
+            print(
+                f"Loss: focal+dice  alpha={self.focal_alpha}  gamma={self.focal_gamma}"
+            )
+        elif self.pos_weight != 1.0:
+            print(f"Loss: bce+dice  pos_weight={self.pos_weight}")
+        else:
+            print("Loss: bce+dice")
+
         # ── Dataset ────────────────────────────────────────────────────────────
         shared_kwargs = dict(
             val_fraction=self.val_fraction,
@@ -338,10 +418,26 @@ class TrainSettings(BaseSettings):
         print(f"Train: {len(train_ds)} samples   Val: {len(val_ds)} samples")
         _check_rois(dataset_dir)
 
+        # ── Weighted sampler ──────────────────────────────────────────────────
+        sampler = None
+        if self.neg_ratio >= 0:
+            pos_flags = train_ds.positive_mask()
+            n_pos = sum(pos_flags)
+            n_neg = len(pos_flags) - n_pos
+            weights = [1.0 if is_pos else self.neg_ratio for is_pos in pos_flags]
+            sampler = WeightedRandomSampler(
+                weights, num_samples=len(train_ds), replacement=True
+            )
+            print(
+                f"Sampler: {n_pos} positive, {n_neg} negative frames  "
+                f"neg_ratio={self.neg_ratio}"
+            )
+
         train_loader = DataLoader(
             train_ds,
             batch_size=self.batch_size,
-            shuffle=True,
+            shuffle=(sampler is None),
+            sampler=sampler,
             num_workers=self.workers,
             pin_memory=(device.type == "cuda"),
             persistent_workers=self.workers > 0,
@@ -440,9 +536,11 @@ class TrainSettings(BaseSettings):
         for epoch in range(start_epoch, self.epochs):
             lr_now = optimizer.param_groups[0]["lr"]
             train_loss = train_one_epoch(
-                model, train_loader, optimizer, device, amp_dtype, scaler
+                model, train_loader, optimizer, device, amp_dtype, loss_fn, scaler
             )
-            val_loss, val_iou = eval_one_epoch(model, val_loader, device, amp_dtype)
+            val_loss, val_iou = eval_one_epoch(
+                model, val_loader, device, amp_dtype, loss_fn
+            )
             scheduler.step()
 
             improved = val_loss < best_val_loss

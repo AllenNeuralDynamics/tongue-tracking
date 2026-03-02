@@ -163,6 +163,21 @@ class TongueSegDataset(Dataset):
         self._roi_map = _build_roi_map(dataset_dir)
         self.transforms = build_transforms(train, img_h, img_w)
 
+        # Cache per-sample "has tongue pixels" flag (used by weighted sampler)
+        self._has_positive: list[bool] | None = None
+
+    def positive_mask(self) -> list[bool]:
+        """Return per-sample flag: True if the mask contains any tongue pixels.
+
+        Result is cached after first call.
+        """
+        if self._has_positive is None:
+            self._has_positive = []
+            for mask_path in self.mask_paths:
+                mask_rgb = np.array(Image.open(mask_path).convert("RGB"))
+                self._has_positive.append(bool(np.any(np.all(mask_rgb == TONGUE_RGB, axis=-1))))
+        return self._has_positive
+
     def __len__(self) -> int:
         return len(self.image_paths)
 
