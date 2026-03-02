@@ -506,7 +506,7 @@ def infer_video(
                         "ImageSets/Segmentation"):
             (export_dataset_dir / subdir).mkdir(parents=True, exist_ok=True)
     if stride <= 0:
-        stride = max(1, round(fps))
+        stride = 1
 
     # Ground truth masks for IoU comparison
     gt_masks: dict[int, Path] = {}
@@ -817,7 +817,7 @@ class InferSettings(BaseSettings):
     )
     stride: int | None = Field(
         None,
-        description="Keep every Nth candidate frame after filtering (default: round(fps))",
+        description="Keep every Nth candidate frame after filtering (default: 1, no downsampling)",
     )
     include_empty: bool = Field(
         False, description="Include frames with no detected tongue in the export"
