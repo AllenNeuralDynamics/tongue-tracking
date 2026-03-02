@@ -52,6 +52,9 @@ class PredictionReview:
             fi: CurationStatus.PENDING for fi in self.frames
         }
 
+        # Frames where a positive prediction was marked as "no tongue"
+        self.false_positives: set[int] = set()
+
         # Extract ROI from predictions export (first entry)
         rois = export_data.get("rois", {})
         self.roi: dict | None = next(iter(rois.values()), None) if rois else None
@@ -129,6 +132,12 @@ class PredictionReview:
     # Curation
     # ------------------------------------------------------------------
 
+    def mark_false_positive(self, fi: int) -> None:
+        """Record that a predicted-positive frame actually has no tongue."""
+        info = self.frames.get(fi)
+        if info and info["qa"].get("area", 0) > 0:
+            self.false_positives.add(fi)
+
     def set_curation(self, fi: int, status: CurationStatus) -> None:
         """Set curation status for a frame."""
         if fi in self.curation:
@@ -184,6 +193,7 @@ class PredictionReview:
             "rejected": counts[CurationStatus.REJECTED],
             "edited": counts[CurationStatus.EDITED],
             "flagged": len(self.flagged_indices),
+            "false_positives": len(self.false_positives),
         }
 
     def curation_map(self) -> dict[str, str]:
@@ -196,7 +206,13 @@ class PredictionReview:
                     result[fid] = status.value
         return result
 
-    def restore_curation(self, curation_map: dict[str, str]) -> None:
+    def false_positive_ids(self) -> list[str]:
+        """Return frame IDs of false positives (for persistence)."""
+        return [self._fi_to_fid[fi] for fi in sorted(self.false_positives)
+                if fi in self._fi_to_fid]
+
+    def restore_curation(self, curation_map: dict[str, str],
+                         false_positive_ids: list[str] | None = None) -> None:
         """Restore curation from a saved {frame_id: status_value} dict."""
         for fid, status_str in curation_map.items():
             fi = self._fid_to_fi.get(fid)
@@ -205,6 +221,11 @@ class PredictionReview:
                     self.curation[fi] = CurationStatus(status_str)
                 except ValueError:
                     pass
+        if false_positive_ids:
+            for fid in false_positive_ids:
+                fi = self._fid_to_fi.get(fid)
+                if fi is not None:
+                    self.false_positives.add(fi)
 
     def accepted_frames(self) -> list[dict]:
         """Return list of {fi, frame_id, video_path, status} for ACCEPTED + EDITED frames."""

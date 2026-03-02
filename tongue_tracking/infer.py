@@ -524,6 +524,7 @@ def infer_video(
             if gt_masks:
                 print(f"Ground truth: {len(gt_masks)} masks from {gt_dataset_dir}")
     skipped_empty = 0
+    skipped_labeled = 0
     export_candidate_count = 0  # counts frames that pass filters (for stride)
 
     frame_counter = 0
@@ -571,11 +572,15 @@ def infer_video(
             if oq is not None:
                 write_batch.append((frame, crop_gray, mask))
 
-            # Dataset export: filter by content first, then downsample with stride
+            # Dataset export: skip labeled, filter by content, then stride
             if export_dataset_dir is not None:
+                # Skip frames that already have labels — no need to re-predict
+                if frame_counter in gt_masks:
+                    skipped_labeled += 1
+                    frame_counter += 1
+                    continue
                 area = int(mask.sum())
-                has_gt = frame_counter in gt_masks
-                if skip_empty and area == 0 and not has_gt:
+                if skip_empty and area == 0:
                     skipped_empty += 1
                     frame_counter += 1
                     continue
@@ -724,12 +729,11 @@ def infer_video(
         os.replace(tmp, export_json)
 
         flagged = export_data["qa"]["flagged_count"]
-        gt_count = sum(1 for _, s in export_qa_stats if "gt_iou" in s)
         parts = [f"{len(frame_ids)} frames", f"{flagged} flagged"]
+        if skipped_labeled:
+            parts.append(f"{skipped_labeled} already-labeled skipped")
         if skipped_empty:
             parts.append(f"{skipped_empty} empty skipped")
-        if gt_count:
-            parts.append(f"{gt_count} with ground truth IoU")
         print(f"Saved dataset → {export_dataset_dir}  ({', '.join(parts)})")
 
 

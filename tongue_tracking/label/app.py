@@ -308,14 +308,6 @@ class MainWindow(QMainWindow):
         self._roi_h_spin.valueChanged.connect(self._on_roi_h_changed)
         self.toolbar.addWidget(self._roi_h_spin)
 
-        # --- Hide / Clear ROI ---
-        hide_roi_btn = QPushButton("Hide ROI")
-        hide_roi_btn.setCheckable(True)
-        hide_roi_btn.setToolTip("Toggle ROI visualization (keeps ROI record)")
-        hide_roi_btn.clicked.connect(self._toggle_hide_roi)
-        self.toolbar.addWidget(hide_roi_btn)
-        self._hide_roi_btn = hide_roi_btn
-
         clear_roi_btn = QPushButton("Clear ROI")
         clear_roi_btn.setToolTip("Remove ROI for current video")
         clear_roi_btn.clicked.connect(self._clear_roi)
@@ -326,6 +318,78 @@ class MainWindow(QMainWindow):
         export_btn = QPushButton("Export Dataset")
         export_btn.clicked.connect(self._export_dataset)
         self.toolbar.addWidget(export_btn)
+
+        # --- Visualization controls ---
+        self.toolbar.addSeparator()
+
+        self._hide_roi_btn = QCheckBox("ROI")
+        self._hide_roi_btn.setChecked(True)
+        self._hide_roi_btn.setToolTip("Toggle ROI visualization")
+        self._hide_roi_btn.toggled.connect(lambda checked: self.model.set_roi_hidden(not checked))
+        self.toolbar.addWidget(self._hide_roi_btn)
+
+        self.ann_show_cb = QCheckBox("Annotations")
+        self.ann_show_cb.setChecked(True)
+        self.ann_show_cb.toggled.connect(self.model.set_show_annotations)
+        self.toolbar.addWidget(self.ann_show_cb)
+
+        self.sam2_show_points_cb = QCheckBox("Points")
+        self.sam2_show_points_cb.setChecked(True)
+        self.sam2_show_points_cb.toggled.connect(self._on_sam_show_points_toggled)
+        self.toolbar.addWidget(self.sam2_show_points_cb)
+
+        self.sam2_show_masks_cb = QCheckBox("Masks")
+        self.sam2_show_masks_cb.setChecked(True)
+        self.sam2_show_masks_cb.toggled.connect(self._on_sam_show_masks_toggled)
+        self.toolbar.addWidget(self.sam2_show_masks_cb)
+
+        self.toolbar.addWidget(QLabel(" Alpha:"))
+        self.sam_alpha_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sam_alpha_slider.setRange(0, 100)
+        self.sam_alpha_slider.setValue(40)
+        self.sam_alpha_slider.setFixedWidth(80)
+        self.sam_alpha_slider.valueChanged.connect(self._on_sam_alpha_changed)
+        self.toolbar.addWidget(self.sam_alpha_slider)
+        self.sam_alpha_label = QLabel("40%")
+        self.toolbar.addWidget(self.sam_alpha_label)
+
+        # --- Help ---
+        self.toolbar.addSeparator()
+        help_btn = QPushButton("?")
+        help_btn.setFixedWidth(28)
+        help_btn.setToolTip("Show keyboard shortcuts")
+        help_btn.clicked.connect(self._show_help)
+        self.toolbar.addWidget(help_btn)
+
+    def _show_help(self) -> None:
+        text = (
+            "<h3>Keyboard Shortcuts</h3>"
+            "<table cellpadding='4'>"
+            "<tr><td><b>Left / A</b></td><td>Previous frame</td></tr>"
+            "<tr><td><b>Right / D</b></td><td>Next frame</td></tr>"
+            "<tr><td><b>F</b></td><td>Select / deselect current frame</td></tr>"
+            "<tr><td><b>V</b></td><td>Toggle annotation visibility</td></tr>"
+            "<tr><td><b>Esc</b></td><td>Cancel current tool</td></tr>"
+            "<tr><td><b>Ctrl+Z</b></td><td>Undo</td></tr>"
+            "<tr><td><b>Ctrl+Shift+Z</b></td><td>Redo</td></tr>"
+            "<tr><td colspan='2'><hr></td></tr>"
+            "<tr><td colspan='2'><b>SAM2</b></td></tr>"
+            "<tr><td><b>Click</b></td><td>Positive point</td></tr>"
+            "<tr><td><b>Ctrl+Click</b></td><td>Negative point</td></tr>"
+            "<tr><td><b>Right-click</b></td><td>Remove nearest point</td></tr>"
+            "<tr><td><b>P</b></td><td>Propagate</td></tr>"
+            "<tr><td><b>C</b></td><td>Clear prompts / mask</td></tr>"
+            "<tr><td colspan='2'><hr></td></tr>"
+            "<tr><td colspan='2'><b>Review Mode</b></td></tr>"
+            "<tr><td><b>Y</b></td><td>Accept frame (next pending)</td></tr>"
+            "<tr><td><b>N</b></td><td>Reject frame (next pending)</td></tr>"
+            "<tr><td><b>Shift+Right</b></td><td>Next flagged frame</td></tr>"
+            "<tr><td><b>Shift+Left</b></td><td>Previous flagged frame</td></tr>"
+            "<tr><td colspan='2'><hr></td></tr>"
+            "<tr><td><b>Scroll wheel</b></td><td>Zoom canvas</td></tr>"
+            "</table>"
+        )
+        QMessageBox.information(self, "Keyboard Shortcuts", text)
 
     def _build_left_panel(self) -> QWidget:
         w = QWidget()
@@ -367,8 +431,8 @@ class MainWindow(QMainWindow):
 
     def _build_right_panel(self) -> QWidget:
         w = QWidget()
-        w.setMinimumWidth(220)
-        w.setMaximumWidth(360)
+        w.setMinimumWidth(280)
+        w.setMaximumWidth(440)
         layout = QVBoxLayout(w)
         layout.setContentsMargins(4, 4, 4, 4)
 
@@ -463,34 +527,6 @@ class MainWindow(QMainWindow):
         self.btn_sam2_draw_box.clicked.connect(self._sam2_toggle_draw_box)
         layout.addWidget(self.btn_sam2_draw_box)
 
-        # Visualization controls
-        vis_group = QGroupBox("Visualization")
-        vis_layout = QVBoxLayout()
-
-        self.sam2_show_points_cb = QCheckBox("Show Points")
-        self.sam2_show_points_cb.setChecked(True)
-        self.sam2_show_points_cb.toggled.connect(self._on_sam_show_points_toggled)
-        vis_layout.addWidget(self.sam2_show_points_cb)
-
-        self.sam2_show_masks_cb = QCheckBox("Show Masks")
-        self.sam2_show_masks_cb.setChecked(True)
-        self.sam2_show_masks_cb.toggled.connect(self._on_sam_show_masks_toggled)
-        vis_layout.addWidget(self.sam2_show_masks_cb)
-
-        alpha_layout = QHBoxLayout()
-        alpha_layout.addWidget(QLabel("Mask Alpha:"))
-        self.sam_alpha_slider = QSlider(Qt.Orientation.Horizontal)
-        self.sam_alpha_slider.setRange(0, 100)
-        self.sam_alpha_slider.setValue(40)
-        self.sam_alpha_slider.valueChanged.connect(self._on_sam_alpha_changed)
-        alpha_layout.addWidget(self.sam_alpha_slider)
-        self.sam_alpha_label = QLabel("40%")
-        alpha_layout.addWidget(self.sam_alpha_label)
-        vis_layout.addLayout(alpha_layout)
-
-        vis_group.setLayout(vis_layout)
-        layout.addWidget(vis_group)
-
         form = QFormLayout()
         self.sam2_max_frames_spin = QSpinBox()
         self.sam2_max_frames_spin.setRange(1, 10000)
@@ -568,11 +604,6 @@ class MainWindow(QMainWindow):
         cancel_btn.clicked.connect(self._cancel_annotation_mode)
         poly_row.addWidget(cancel_btn)
         layout.addLayout(poly_row)
-
-        self.ann_show_cb = QCheckBox("Show Annotations [V]")
-        self.ann_show_cb.setChecked(True)
-        self.ann_show_cb.toggled.connect(self.model.set_show_annotations)
-        layout.addWidget(self.ann_show_cb)
 
         layout.addWidget(QLabel("Annotations:"))
         self.ann_list = QListWidget()
@@ -1187,9 +1218,7 @@ class MainWindow(QMainWindow):
         session.set_crop_roi(roi)
 
     def _toggle_hide_roi(self) -> None:
-        self.model.set_roi_hidden(self._hide_roi_btn.isChecked())
-        status = "hidden" if self.model.viz.roi_hidden else "visible"
-        self.statusBar().showMessage(f"ROI overlay {status}", 2000)
+        self._hide_roi_btn.setChecked(not self._hide_roi_btn.isChecked())
 
     def _clear_roi(self) -> None:
         session = self.model.active_session
@@ -1532,6 +1561,8 @@ class MainWindow(QMainWindow):
             fs.box = None
             if session.review_mode:
                 # "No tongue here" — mark as edited with empty mask
+                if session.review is not None:
+                    session.review.mark_false_positive(fi)
                 session.set_curation(fi, CurationStatus.EDITED)
                 self._update_review_info()
             else:
@@ -1975,7 +2006,7 @@ class MainWindow(QMainWindow):
         session.set_curation(fi, status)
         self._update_review_info()
         self._update_selected_border()
-        session.next_frame()
+        session.next_pending_frame()
 
     def _review_reject(self) -> None:
         session = self.model.active_session
@@ -1987,7 +2018,7 @@ class MainWindow(QMainWindow):
         session.set_curation(fi, CurationStatus.REJECTED)
         self._update_review_info()
         self._update_selected_border()
-        session.next_frame()
+        session.next_pending_frame()
 
     def _review_accept_all_unflagged(self) -> None:
         session = self.model.active_session

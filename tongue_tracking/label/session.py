@@ -318,6 +318,24 @@ class VideoSession(QObject):
             fi = self._subsampled_indices[self._current_frame_pos]
             self.frame_changed.emit(fi)
 
+    def next_pending_frame(self) -> bool:
+        """Advance to the next PENDING frame in the current nav list.
+
+        Returns True if a pending frame was found, False otherwise.
+        Falls back to normal next_frame if not in review mode.
+        """
+        if self._review is None or not self._review_mode:
+            self.next_frame()
+            return True
+        from .models import CurationStatus
+        for pos in range(self._current_frame_pos + 1, len(self._subsampled_indices)):
+            fi = self._subsampled_indices[pos]
+            if self._review.curation_of(fi) == CurationStatus.PENDING:
+                self._current_frame_pos = pos
+                self.frame_changed.emit(fi)
+                return True
+        return False
+
     def set_only_selected_frames(self, enabled: bool) -> bool:
         """Toggle between all frames and selected-frames-only navigation.
 

@@ -243,10 +243,14 @@ class AppModel(QObject):
             for s in self._sessions:
                 if s.has_predictions and s.review is not None:
                     curation = s.review.curation_map()
-                    predictions[s.video_path] = {
+                    fp_ids = s.review.false_positive_ids()
+                    pred_data: dict = {
                         "dir": str(s.review.predictions_dir),
                         "curation": curation,
                     }
+                    if fp_ids:
+                        pred_data["false_positives"] = fp_ids
+                    predictions[s.video_path] = pred_data
             if predictions:
                 data["predictions"] = predictions
 
@@ -366,8 +370,9 @@ class AppModel(QObject):
                     if pred_dir.exists() and (pred_dir / "export.json").exists():
                         s.import_predictions(pred_dir)
                         curation_map = pred_info.get("curation", {})
-                        if curation_map and s.review is not None:
-                            s.review.restore_curation(curation_map)
+                        fp_ids = pred_info.get("false_positives", [])
+                        if (curation_map or fp_ids) and s.review is not None:
+                            s.review.restore_curation(curation_map, fp_ids)
 
             # Restore active session
             active_idx = data.get("active_video_index")
