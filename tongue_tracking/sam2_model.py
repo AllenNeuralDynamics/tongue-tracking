@@ -1,15 +1,15 @@
 """
-SAM2 model wrapper for video segmentation using Hugging Face transformers.
+SAM2 video model wrapper for segmentation using Hugging Face transformers.
 
-Provides a simplified interface for:
-- Loading SAM2 checkpoints from Hugging Face
-- Single-frame prediction with prompts (box, positive/negative points)
-- Video propagation with quality monitoring
+Uses Sam2VideoModel with streaming inference sessions for:
+- Single-frame interactive prediction with prompts (box, positive/negative points)
+- Video propagation with temporal memory (true tracking across frames)
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Optional
 
@@ -20,13 +20,13 @@ from PIL import Image
 
 # Hugging Face transformers imports
 try:
-    from transformers import Sam2Processor, Sam2Model
+    from transformers import Sam2VideoModel, Sam2VideoProcessor
 
     SAM2_AVAILABLE = True
 except ImportError:
     SAM2_AVAILABLE = False
-    Sam2Processor = None
-    Sam2Model = None
+    Sam2VideoModel = None
+    Sam2VideoProcessor = None
 
 
 # Model configurations (Hugging Face Hub IDs)
@@ -39,7 +39,7 @@ MODEL_CONFIGS = {
 
 
 class SAM2Predictor:
-    """Wrapper around Hugging Face SAM2 for video segmentation."""
+    """Wrapper around Hugging Face SAM2 Video Model for segmentation."""
 
     def __init__(
         self,
@@ -47,17 +47,9 @@ class SAM2Predictor:
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         checkpoint_dir: Optional[Path] = None,  # Unused, kept for API compatibility
     ):
-        """
-        Initialize SAM2 predictor using Hugging Face transformers.
-
-        Args:
-            model_size: Model size ("tiny", "small", "base-plus", "large")
-            device: Device to run inference on
-            checkpoint_dir: Unused (models come from Hugging Face Hub)
-        """
         if not SAM2_AVAILABLE:
             raise ImportError(
-                "transformers is not installed. Install with: pip install transformers"
+                "transformers is not installed. Install with: uv pip install transformers"
             )
 
         if model_size not in MODEL_CONFIGS:
@@ -70,8 +62,7 @@ class SAM2Predictor:
         self.model_size = model_size
         model_id = MODEL_CONFIGS[model_size]
 
-        # Load processor and model — prefer local cache, download only if needed
-        print(f"\nLoading SAM2 model: {model_size} ({model_id})")
+        print(f"\nLoading SAM2 video model: {model_size} ({model_id})")
 
         try:
             self.processor, self.model = self._load_model(model_id, device)
@@ -87,20 +78,20 @@ class SAM2Predictor:
 
         print(f"✓ SAM2 ready: {model_size} on {device}\n")
 
-        # State
+        # Video state
         self.video_path: Optional[Path] = None
-        self.video_frames: list[np.ndarray] = []
         self.total_frames: int = 0
+        self.video_height: int = 0
+        self.video_width: int = 0
 
     @staticmethod
     def _load_model(model_id: str, device: str):
         """Load processor + model from local cache first, then HF Hub."""
-        # Try local cache first (no network access)
         try:
-            processor = Sam2Processor.from_pretrained(
+            processor = Sam2VideoProcessor.from_pretrained(
                 model_id, local_files_only=True
             )
-            model = Sam2Model.from_pretrained(
+            model = Sam2VideoModel.from_pretrained(
                 model_id, local_files_only=True
             ).to(device)
             model.eval()
@@ -108,41 +99,50 @@ class SAM2Predictor:
         except OSError:
             pass  # Not cached yet — fall through to download
 
-        # Download from Hugging Face Hub
         hf_token = os.environ.get("HF_TOKEN")
         print("Downloading from Hugging Face Hub (first time only)...")
-        processor = Sam2Processor.from_pretrained(model_id, token=hf_token)
-        model = Sam2Model.from_pretrained(model_id, token=hf_token).to(device)
+        processor = Sam2VideoProcessor.from_pretrained(model_id, token=hf_token)
+        model = Sam2VideoModel.from_pretrained(model_id, token=hf_token).to(device)
         model.eval()
         return processor, model
 
     def init_video(self, video_path: Path) -> None:
-        """
-        Initialize SAM2 for a new video (lazy loading - frames loaded on demand).
-
-        Args:
-            video_path: Path to video file
-        """
+        """Initialize for a new video — reads dimensions and frame count."""
         if not video_path.exists():
             raise FileNotFoundError(f"Video not found: {video_path}")
 
-        # Suppress FFmpeg threading warnings (the "async_lock" assertion)
         os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "threads;1"
 
-        # Get total frame count without loading all frames
         cap = cv2.VideoCapture(str(video_path))
         self.total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         cap.release()
 
         self.video_path = video_path
-        self.video_frames = []  # Will load frames on-demand
 
         print(
-            f"✓ Initialized video: {video_path.name} ({self.total_frames} frames, lazy loading)"
+            f"✓ Initialized video: {video_path.name} "
+            f"({self.total_frames} frames, {self.video_width}x{self.video_height})"
         )
 
+    def _create_session(self, *, video_storage_device: str | None = None):
+        """Create a fresh streaming inference session."""
+        return self.processor.init_video_session(
+            video=None,
+            inference_device=self.device,
+            video_storage_device=video_storage_device or self.device,
+            dtype=torch.bfloat16,
+        )
+
+    def _preprocess_frame(self, frame_rgb: np.ndarray) -> torch.Tensor:
+        """Preprocess an RGB frame for the model. Returns (3, 1024, 1024) tensor."""
+        image = Image.fromarray(frame_rgb)
+        result = self.processor(images=[image], return_tensors="pt")
+        return result["pixel_values"][0]
+
     def _load_frame(self, frame_idx: int) -> np.ndarray:
-        """Load a specific frame from video file."""
+        """Load a specific frame from video file as RGB."""
         cap = cv2.VideoCapture(str(self.video_path))
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
         ret, frame = cap.read()
@@ -151,8 +151,26 @@ class SAM2Predictor:
         if not ret:
             raise ValueError(f"Failed to read frame {frame_idx}")
 
-        # Convert BGR to RGB
         return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+    def _load_frames_sequential(
+        self, start_idx: int, count: int
+    ) -> Iterator[tuple[int, np.ndarray]]:
+        """Yield (frame_idx, rgb_array) for sequential frames using one VideoCapture."""
+        cap = cv2.VideoCapture(str(self.video_path))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_idx)
+
+        try:
+            for offset in range(count):
+                fi = start_idx + offset
+                if fi >= self.total_frames:
+                    break
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                yield fi, cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        finally:
+            cap.release()
 
     def predict_frame(
         self,
@@ -162,7 +180,7 @@ class SAM2Predictor:
         neg_points: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """
-        Predict mask for a single frame with prompts.
+        Predict mask for a single frame with prompts (no temporal memory).
 
         Args:
             frame_idx: Frame index to predict
@@ -178,189 +196,123 @@ class SAM2Predictor:
                 f"Frame index {frame_idx} out of range (0-{self.total_frames - 1})"
             )
 
-        # Load frame on-demand
         frame_rgb = self._load_frame(frame_idx)
-        image = Image.fromarray(frame_rgb)
+        h, w = frame_rgb.shape[:2]
+        pixel_values = self._preprocess_frame(frame_rgb)
 
-        # Prepare prompts for SAM2
-        input_boxes = None
-        input_points = None
-        input_labels = None
+        # Fresh session per interactive prediction (no temporal memory)
+        session = self._create_session()
+
+        # Build prompt kwargs for add_inputs_to_inference_session
+        prompt_kwargs: dict = {}
 
         if box is not None:
-            # Box format: SAM2 expects [batch, boxes, coordinates] = 3 levels
-            input_boxes = [[box.reshape(-1).tolist()]]
+            prompt_kwargs["input_boxes"] = [[[float(x) for x in box.reshape(-1)]]]
 
-        # Combine positive and negative points
         if pos_points is not None or neg_points is not None:
-            points = []
-            labels = []
+            points: list[list[float]] = []
+            labels: list[int] = []
 
             if pos_points is not None and len(pos_points) > 0:
-                points.extend(pos_points.tolist())
+                points.extend([float(x) for x in p] for p in pos_points)
                 labels.extend([1] * len(pos_points))
 
             if neg_points is not None and len(neg_points) > 0:
-                points.extend(neg_points.tolist())
+                points.extend([float(x) for x in p] for p in neg_points)
                 labels.extend([0] * len(neg_points))
 
             if points:
-                # SAM2 expects 4 levels: [batch, object, points, coordinates]
-                input_points = [[points]]
-                input_labels = [[labels]]
+                prompt_kwargs["input_points"] = [[points]]
+                prompt_kwargs["input_labels"] = [[labels]]
 
-        # Process inputs
-        inputs = self.processor(
-            image,
-            input_boxes=input_boxes,
-            input_points=input_points,
-            input_labels=input_labels,
-            return_tensors="pt",
+        # Add prompts to session (sets video_height/width via original_size)
+        self.processor.add_inputs_to_inference_session(
+            inference_session=session,
+            frame_idx=0,
+            obj_ids=[1],
+            original_size=(h, w),
+            **prompt_kwargs,
         )
 
-        # Move tensors to device
-        inputs = {
-            k: v.to(self.device) if isinstance(v, torch.Tensor) else v
-            for k, v in inputs.items()
-        }
-
-        # Run inference
+        # Run model
         with torch.no_grad():
-            outputs = self.model(**inputs)
+            output = self.model(inference_session=session, frame=pixel_values)
 
-        # Get the mask - directly use the output without post-processing
-        # outputs.pred_masks shape: (batch, num_queries, height, width)
-        pred_masks = outputs.pred_masks.cpu()
+        # Post-process to original resolution
+        masks = self.processor.post_process_masks(
+            masks=[output.pred_masks],
+            original_sizes=[[h, w]],
+            binarize=True,
+        )
 
-        # Extract first batch and first query
-        mask_tensor = pred_masks[0, 0]
+        # masks[0] shape: (num_objects, 1, H, W) — extract first object
+        return masks[0][0, 0].cpu().numpy().astype(np.uint8)
 
-        # Apply sigmoid and threshold
-        mask_probs = torch.sigmoid(mask_tensor).numpy()
-
-        # Ensure it's 2D - take first channel if multi-channel
-        if mask_probs.ndim == 3:
-            mask_probs = mask_probs[0]
-        elif mask_probs.ndim != 2:
-            mask_probs = mask_probs.squeeze()
-
-        # Resize mask to original image size if needed
-        h, w = image.size[1], image.size[0]  # PIL Image is (width, height)
-        if mask_probs.shape != (h, w):
-            mask_probs = cv2.resize(mask_probs, (w, h), interpolation=cv2.INTER_LINEAR)
-
-        mask = (mask_probs > 0.5).astype(np.uint8)
-
-        return mask
-
-    def propagate_forward(
+    def propagate_video(
         self,
-        start_frame: int,
-        max_frames: int = 100,
-        quality_threshold: float = 0.75,
-        smoothing_window: int = 3,
-    ) -> list[tuple[int, np.ndarray, float]]:
+        seed_frame_idx: int,
+        seed_mask: np.ndarray,
+        max_frames: int,
+        on_frame: Callable[[int, np.ndarray], bool],
+    ) -> None:
         """
-        Propagate mask forward from start_frame with quality monitoring.
-
-        Note: This is a simplified implementation that re-runs SAM2 on each frame
-        using the previous mask to generate box prompts. For true video tracking,
-        use the official SAM2 video predictor.
-
-        Stops when:
-        - Quality (smoothed IoU) drops below threshold
-        - Reached max_frames
-        - Reached end of video
+        Propagate a seed mask forward using SAM2 temporal memory.
 
         Args:
-            start_frame: Frame index to start propagation from
+            seed_frame_idx: Frame index of the seed mask
+            seed_mask: Binary mask (H, W) uint8 for the seed frame
             max_frames: Maximum number of frames to propagate
-            quality_threshold: Stop if smoothed IoU < this value
-            smoothing_window: Window size for IoU smoothing
-
-        Returns:
-            List of (frame_idx, mask, quality_score) tuples
+            on_frame: Callback(fi, mask) → bool; return False to stop
         """
-        results = []
-        prev_mask = None
-        iou_history = []
+        h, w = self.video_height, self.video_width
 
-        print("Note: Propagation re-runs SAM2 per frame (not true video tracking)")
-        print(f"Starting propagation from frame {start_frame}...")
+        # Create session with frames stored on CPU to save VRAM
+        session = self._create_session(video_storage_device="cpu")
 
-        for offset in range(max_frames):
-            frame_idx = start_frame + offset
+        # --- Seed frame: condition on the provided mask ---
+        seed_rgb = self._load_frame(seed_frame_idx)
+        seed_pixels = self._preprocess_frame(seed_rgb)
 
-            if frame_idx >= self.total_frames:
+        # Set video dimensions and add mask conditioning
+        session.video_height = h
+        session.video_width = w
+
+        mask_tensor = torch.from_numpy(seed_mask.astype(bool))
+        self.processor.add_inputs_to_inference_session(
+            inference_session=session,
+            frame_idx=0,
+            obj_ids=[1],
+            input_masks=[mask_tensor],
+        )
+
+        # Run model on seed frame to populate memory
+        with torch.no_grad():
+            self.model(inference_session=session, frame=seed_pixels)
+
+        # --- Propagation: iterate subsequent frames ---
+        remaining = min(max_frames, self.total_frames - seed_frame_idx - 1)
+        for fi, frame_rgb in self._load_frames_sequential(
+            seed_frame_idx + 1, remaining
+        ):
+            pixel_values = self._preprocess_frame(frame_rgb)
+
+            with torch.no_grad():
+                output = self.model(inference_session=session, frame=pixel_values)
+
+            masks = self.processor.post_process_masks(
+                masks=[output.pred_masks],
+                original_sizes=[[h, w]],
+                binarize=True,
+            )
+            mask = masks[0][0, 0].cpu().numpy().astype(np.uint8)
+
+            if not on_frame(fi, mask):
                 break
-
-            # For the first frame, we need prompts (should already be set)
-            # For subsequent frames, generate box from previous mask
-            if prev_mask is not None:
-                # Get bounding box from previous mask
-                ys, xs = np.where(prev_mask > 0)
-                if len(xs) == 0:
-                    print(f"Lost object at frame {frame_idx}")
-                    break
-
-                x0, y0 = xs.min(), ys.min()
-                x1, y1 = xs.max(), ys.max()
-                box = np.array([[x0, y0, x1, y1]], dtype=np.float32)
-
-                try:
-                    mask = self.predict_frame(frame_idx, box=box)
-                except Exception as e:
-                    print(f"Prediction failed at frame {frame_idx}: {e}")
-                    break
-            else:
-                # First frame - should already have a mask
-                # Skip for now, user should provide it
-                print(f"Warning: No previous mask for frame {frame_idx}, skipping")
-                continue
-
-            # Calculate quality metrics
-            if prev_mask is not None:
-                iou = _compute_iou(prev_mask, mask)
-                iou_history.append(iou)
-
-                # Compute smoothed IoU
-                recent_ious = iou_history[-smoothing_window:]
-                smoothed_iou = sum(recent_ious) / len(recent_ious)
-
-                # Check stopping criteria
-                if (
-                    smoothed_iou < quality_threshold
-                    and len(iou_history) >= smoothing_window
-                ):
-                    print(
-                        f"Stopping propagation at frame {frame_idx}: "
-                        f"quality {smoothed_iou:.3f} < {quality_threshold}"
-                    )
-                    break
-            else:
-                smoothed_iou = 1.0
-
-            results.append((frame_idx, mask, smoothed_iou))
-            prev_mask = mask
-
-        print(f"✓ Propagated {len(results)} frames (start frame {start_frame})")
-        return results
 
     def reset_video_state(self) -> None:
         """Reset video state."""
-        pass  # No persistent state in HuggingFace version
+        pass
 
     def cleanup(self) -> None:
         """Clean up resources."""
-        self.video_frames = []
-
-
-def _compute_iou(mask1: np.ndarray, mask2: np.ndarray) -> float:
-    """Compute Intersection over Union between two binary masks."""
-    intersection = np.logical_and(mask1, mask2).sum()
-    union = np.logical_or(mask1, mask2).sum()
-
-    if union == 0:
-        return 0.0
-
-    return float(intersection) / float(union)
+        pass

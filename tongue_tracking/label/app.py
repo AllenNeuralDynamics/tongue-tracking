@@ -1745,9 +1745,7 @@ class MainWindow(QMainWindow):
             video_path=session.video_path,
             seed_fi=fi,
             seed_mask=fs.current_mask,
-            seed_fs=fs,
             max_frames=self.sam2_max_frames_spin.value(),
-            total_video_frames=session.vm.total_frames,
         )
         self._start_batch(job)
 

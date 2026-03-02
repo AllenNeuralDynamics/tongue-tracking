@@ -27,9 +27,7 @@ class PropagateJob:
     video_path: str
     seed_fi: int
     seed_mask: object  # np.ndarray — mask of the seed frame
-    seed_fs: SAM2FrameState  # prompts for the seed frame (frame 0 only)
     max_frames: int
-    total_video_frames: int
 
 
 @dataclass
@@ -123,42 +121,23 @@ class BatchWorker(QThread):
     # ------------------------------------------------------------------
 
     def _run_propagate(self, job: PropagateJob) -> int:
-        predictor = job.predictor
-        prev_mask = job.seed_mask
         count = 0
 
-        for i in range(job.max_frames):
+        def on_frame(fi: int, mask: np.ndarray) -> bool:
+            nonlocal count
             if self._cancelled:
-                break
-
-            next_fi = job.seed_fi + i + 1
-            if next_fi >= job.total_video_frames:
-                break
-
-            self.progress.emit(i, job.max_frames, f"Propagating to frame {next_fi + 1}...")
-
-            if prev_mask is None:
-                break
-
-            # Only use explicit prompts for the first iteration
-            if i == 0:
-                fs = job.seed_fs
-                box = np.array(fs.box) if fs.box is not None else None
-                pos_points = np.array(fs.pos_points) if fs.pos_points else None
-                neg_points = np.array(fs.neg_points) if fs.neg_points else None
-            else:
-                box = None
-                pos_points = None
-                neg_points = None
-
-            mask = predictor.predict_frame(
-                next_fi, box=box, pos_points=pos_points, neg_points=neg_points
-            )
-
-            self.mask_ready.emit(next_fi, mask)
-            prev_mask = mask
+                return False
+            self.progress.emit(count, job.max_frames, f"Propagating to frame {fi + 1}...")
+            self.mask_ready.emit(fi, mask)
             count += 1
+            return True
 
+        job.predictor.propagate_video(
+            seed_frame_idx=job.seed_fi,
+            seed_mask=job.seed_mask,
+            max_frames=job.max_frames,
+            on_frame=on_frame,
+        )
         return count
 
     # ------------------------------------------------------------------
