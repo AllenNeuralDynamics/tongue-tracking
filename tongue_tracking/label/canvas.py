@@ -85,6 +85,8 @@ class AnnotationCanvas(QGraphicsScene):
         show_sam_points: bool = True,
         show_sam_masks: bool = True,
         sam_mask_alpha: float = 0.4,
+        mask_color: QColor | None = None,
+        display_mask: object | None = None,
         annotations: list | None = None,
         polygon_in_progress: list | None = None,
         crop_roi=None,
@@ -92,6 +94,7 @@ class AnnotationCanvas(QGraphicsScene):
         """Rebuild SAM2 overlays, crop ROI, and user annotations.
 
         All coordinates are in scene (= full-frame) pixels.
+        *display_mask* overrides ``fs.current_mask`` for rendering when set.
         """
         self._clear_overlays()
 
@@ -104,6 +107,8 @@ class AnnotationCanvas(QGraphicsScene):
                 show_sam_points,
                 show_sam_masks,
                 sam_mask_alpha,
+                mask_color,
+                display_mask,
             )
 
         if annotations:
@@ -129,6 +134,8 @@ class AnnotationCanvas(QGraphicsScene):
         show_points: bool,
         show_masks: bool,
         mask_alpha: float,
+        mask_color: QColor | None = None,
+        display_mask: object | None = None,
     ) -> None:
         # Box (cyan dashed)
         if fs.box is not None:
@@ -163,10 +170,16 @@ class AnnotationCanvas(QGraphicsScene):
                 dot.setPos(nx, ny)  # Position in scene coordinates
                 self._add(dot, _Z_PROMPTS)
 
-        # Mask overlay (red)
-        if show_masks and fs.current_mask is not None:
+        # Mask overlay — display_mask overrides fs.current_mask when set
+        mask = display_mask if display_mask is not None else fs.current_mask
+        if show_masks and mask is not None:
             alpha = int(mask_alpha * 255)
-            self._draw_mask_overlay(fs.current_mask, QColor(255, 0, 0, alpha))
+            if mask_color is not None:
+                color = QColor(mask_color)
+                color.setAlpha(alpha)
+            else:
+                color = QColor(255, 0, 0, alpha)
+            self._draw_mask_overlay(mask, color)
 
     def _draw_crop_roi(self, roi) -> None:
         """Draw the crop ROI as a thin yellow rectangle overlay."""

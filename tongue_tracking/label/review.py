@@ -6,6 +6,7 @@ and export.json but never writes to the predictions directory.
 
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
 
@@ -110,7 +111,11 @@ class PredictionReview:
         return p if p.exists() else None
 
     def load_mask(self, fi: int) -> np.ndarray | None:
-        """Load prediction mask as binary float32 array."""
+        """Load prediction mask as binary float32 array (LRU-cached)."""
+        return self._load_mask_cached(fi)
+
+    @functools.lru_cache(maxsize=64)
+    def _load_mask_cached(self, fi: int) -> np.ndarray | None:
         p = self.mask_path(fi)
         if p is None:
             return None

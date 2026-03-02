@@ -437,7 +437,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(auto_group)
 
         self.stack_list = QListWidget()
-        self.stack_list.itemClicked.connect(self._on_stack_item_clicked)
+        self.stack_list.currentItemChanged.connect(self._on_stack_item_selected)
         layout.addWidget(self.stack_list)
 
         return w
@@ -526,7 +526,7 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(QLabel("Propagated frames:"))
         self.sam2_prop_list = QListWidget()
-        self.sam2_prop_list.itemClicked.connect(self._on_prop_item_clicked)
+        self.sam2_prop_list.currentItemChanged.connect(self._on_prop_item_selected)
         layout.addWidget(self.sam2_prop_list)
 
         return w
@@ -1055,23 +1055,25 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Added frame {fi} to selected frames", 2000)
 
     def _refresh_selected_list(self) -> None:
+        self.stack_list.blockSignals(True)
         self.stack_list.clear()
         session = self.model.active_session
-        if session is None:
-            return
-
-        for fi in sorted(session.selected_frames):
-            item = QListWidgetItem(self.stack_list)
-            widget = FrameListItem(fi)
-            widget.delete_clicked.connect(self._deselect_frame)
-            item.setSizeHint(widget.sizeHint())
-            self.stack_list.addItem(item)
-            self.stack_list.setItemWidget(item, widget)
+        if session is not None:
+            for fi in sorted(session.selected_frames):
+                item = QListWidgetItem(self.stack_list)
+                widget = FrameListItem(fi)
+                widget.delete_clicked.connect(self._deselect_frame)
+                item.setSizeHint(widget.sizeHint())
+                self.stack_list.addItem(item)
+                self.stack_list.setItemWidget(item, widget)
+        self.stack_list.blockSignals(False)
 
         self._update_selected_border()
 
-    def _on_stack_item_clicked(self, item: QListWidgetItem) -> None:
-        widget = self.stack_list.itemWidget(item)
+    def _on_stack_item_selected(self, current: QListWidgetItem, previous: QListWidgetItem) -> None:
+        if current is None:
+            return
+        widget = self.stack_list.itemWidget(current)
         if widget is None:
             return
         session = self.model.active_session
@@ -1344,6 +1346,9 @@ class MainWindow(QMainWindow):
     # Canvas refresh
     # ======================================================================
 
+    _MASK_COLOR_LABEL = QColor(255, 0, 0)       # red — user labels
+    _MASK_COLOR_PREDICTION = QColor(0, 120, 255)  # blue — predictions
+
     def _refresh_canvas(self) -> None:
         session = self.model.active_session
         if session is None:
@@ -1354,25 +1359,25 @@ class MainWindow(QMainWindow):
 
         sam2_fs = session.get_or_create_frame_state(fi)
 
-        # Load mask from dataset or predictions if not in memory.
-        # Dataset masks are cropped to ROI — embed back into full frame.
-        # Prediction masks are already full-frame — use as-is.
-        if sam2_fs.current_mask is None:
-            from_predictions = session.review_mode and session.review is not None
-            if from_predictions:
-                loaded_mask = session.review.load_mask(fi)
-            else:
-                loaded_mask = self.dataset.load_mask(fi, session.video_path)
-            if loaded_mask is not None:
-                if not from_predictions:
-                    roi = session.crop_roi
-                    if roi is not None:
-                        full = np.zeros(
-                            (session.vm.height, session.vm.width), dtype=loaded_mask.dtype
-                        )
-                        full[roi.y : roi.y + roi.h, roi.x : roi.x + roi.w] = loaded_mask
-                        loaded_mask = full
-                sam2_fs.current_mask = loaded_mask
+        # Resolve which mask to display and its colour.
+        #  1. SAM2-generated mask (current_mask with prompts) — always wins
+        #  2. Review mode → prediction mask from LRU cache (blue)
+        #  3. Normal mode → dataset mask from disk (red)
+        # Only SAM2 masks live in sam2_fs.current_mask; prediction and
+        # dataset masks are passed via display_mask so they never pollute
+        # the frame state cache.
+        display_mask = None
+        from_predictions = session.review_mode and session.review is not None
+
+        if sam2_fs.current_mask is not None:
+            # SAM2-generated or user-edited mask
+            mask_color = self._MASK_COLOR_LABEL
+        elif from_predictions:
+            display_mask = session.review.load_mask(fi)
+            mask_color = self._MASK_COLOR_PREDICTION
+        else:
+            display_mask = self.dataset.load_mask(fi, session.video_path)
+            mask_color = self._MASK_COLOR_LABEL
 
         polygon_verts = (
             self._active_tool.polygon_in_progress if self._active_tool else None
@@ -1383,6 +1388,8 @@ class MainWindow(QMainWindow):
             show_sam_points=self.model.viz.show_sam_points,
             show_sam_masks=self.model.viz.show_sam_masks,
             sam_mask_alpha=self.model.viz.sam_mask_alpha,
+            mask_color=mask_color,
+            display_mask=display_mask,
             annotations=session.annotations
             if self.model.viz.show_annotations
             else None,
@@ -1673,21 +1680,23 @@ class MainWindow(QMainWindow):
         self._start_batch(job)
 
     def _refresh_sam2_prop_list(self) -> None:
+        self.sam2_prop_list.blockSignals(True)
         self.sam2_prop_list.clear()
         session = self.model.active_session
-        if session is None:
+        if session is not None:
+            for fi in session.frames_with_masks():
+                item = QListWidgetItem(self.sam2_prop_list)
+                widget = FrameListItem(fi)
+                widget.delete_clicked.connect(self._delete_from_sam2_frames)
+                item.setSizeHint(widget.sizeHint())
+                self.sam2_prop_list.addItem(item)
+                self.sam2_prop_list.setItemWidget(item, widget)
+        self.sam2_prop_list.blockSignals(False)
+
+    def _on_prop_item_selected(self, current: QListWidgetItem, previous: QListWidgetItem) -> None:
+        if current is None:
             return
-
-        for fi in session.frames_with_masks():
-            item = QListWidgetItem(self.sam2_prop_list)
-            widget = FrameListItem(fi)
-            widget.delete_clicked.connect(self._delete_from_sam2_frames)
-            item.setSizeHint(widget.sizeHint())
-            self.sam2_prop_list.addItem(item)
-            self.sam2_prop_list.setItemWidget(item, widget)
-
-    def _on_prop_item_clicked(self, item: QListWidgetItem) -> None:
-        widget = self.sam2_prop_list.itemWidget(item)
+        widget = self.sam2_prop_list.itemWidget(current)
         if widget is None:
             return
         session = self.model.active_session

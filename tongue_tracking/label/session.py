@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import random
 import threading
 from dataclasses import dataclass
@@ -558,8 +559,14 @@ class VideoSession(QObject):
         """Rebuild subsampled_indices from the current mode.
 
         Single source of truth that eliminates duplicated slider/spinbox/label
-        update boilerplate.
+        update boilerplate.  Preserves the currently viewed frame (or snaps to
+        the nearest frame) when the index list changes.
         """
+        # Remember which frame we're on before rebuilding
+        old_fi = None
+        if self._subsampled_indices and self._current_frame_pos < len(self._subsampled_indices):
+            old_fi = self._subsampled_indices[self._current_frame_pos]
+
         if self._review_mode and self._review is not None:
             self._subsampled_indices = self._review.filtered_indices()
         elif self._only_selected_frames and self._selected_frames:
@@ -567,9 +574,23 @@ class VideoSession(QObject):
         else:
             self._subsampled_indices = list(range(self._vm.total_frames))
 
-        # Clamp position
-        if self._current_frame_pos >= len(self._subsampled_indices):
-            self._current_frame_pos = max(0, len(self._subsampled_indices) - 1)
+        # Restore position: exact match or nearest frame
+        if old_fi is not None and self._subsampled_indices:
+            pos = bisect.bisect_left(self._subsampled_indices, old_fi)
+            if pos < len(self._subsampled_indices) and self._subsampled_indices[pos] == old_fi:
+                self._current_frame_pos = pos
+            else:
+                # Snap to nearest neighbour
+                if pos >= len(self._subsampled_indices):
+                    pos = len(self._subsampled_indices) - 1
+                elif pos > 0:
+                    before = self._subsampled_indices[pos - 1]
+                    after = self._subsampled_indices[pos]
+                    if abs(old_fi - before) <= abs(old_fi - after):
+                        pos -= 1
+                self._current_frame_pos = pos
+        elif self._subsampled_indices:
+            self._current_frame_pos = 0
 
         self.nav_indices_changed.emit(len(self._subsampled_indices))
 
