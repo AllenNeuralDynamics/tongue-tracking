@@ -336,6 +336,11 @@ class TrainSettings(BaseSettings):
         description="Ratio of negative (blank) to positive (tongue) frames per epoch. "
         "0.2 = 1 blank per 5 positive. Set -1 to disable (uniform shuffle).",
     )
+    context_frames: int = Field(
+        0,
+        description="Number of temporal context frames on each side (0 = single-frame, "
+        "2 = 5-channel input with 2 preceding + 2 following).",
+    )
 
     @classmethod
     def settings_customise_sources(
@@ -384,13 +389,14 @@ class TrainSettings(BaseSettings):
         ckpt_dir = self.checkpoint_dir or Path("checkpoints") / arch
         ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-        in_channels = 1
+        in_channels = 1 + 2 * self.context_frames
         cfg = {
             **self.model_dump(),
             "img_h": img_h,
             "img_w": img_w,
             "model": arch,
             "in_channels": in_channels,
+            "context_frames": self.context_frames,
         }
 
         # ── Loss function ──────────────────────────────────────────────────────
@@ -412,10 +418,12 @@ class TrainSettings(BaseSettings):
             img_h=img_h,
             img_w=img_w,
             seed=self.seed,
+            context_frames=self.context_frames,
         )
         train_ds = TongueSegDataset(dataset_dir, train=True, **shared_kwargs)
         val_ds = TongueSegDataset(dataset_dir, train=False, **shared_kwargs)
-        print(f"Train: {len(train_ds)} samples   Val: {len(val_ds)} samples")
+        ctx_label = f"  context_frames={self.context_frames}" if self.context_frames else ""
+        print(f"Train: {len(train_ds)} samples   Val: {len(val_ds)} samples{ctx_label}")
         _check_rois(dataset_dir)
 
         # ── Weighted sampler ──────────────────────────────────────────────────

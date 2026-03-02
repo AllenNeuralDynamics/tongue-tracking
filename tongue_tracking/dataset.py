@@ -1,10 +1,13 @@
 """Dataset and augmentation pipeline for tongue segmentation."""
 
 import json
+import random
 from pathlib import Path
 
 import albumentations as A
+import cv2
 import numpy as np
+import torch
 from albumentations.pytorch import ToTensorV2
 from PIL import Image
 from torch.utils.data import Dataset
@@ -18,19 +21,35 @@ TONGUE_RGB = np.array([250, 50, 83], dtype=np.uint8)
 _MEAN = (0.449,)
 _STD = (0.226,)
 
+# Value of a black pixel after normalisation (used for boundary padding)
+_NORM_ZERO = -_MEAN[0] / _STD[0]
 
-def build_transforms(train: bool, img_h: int = 384, img_w: int = 512) -> A.Compose:
+
+def build_transforms(
+    train: bool, img_h: int = 384, img_w: int = 512, context_frames: int = 0
+) -> A.Compose:
     """Build albumentations pipeline.
 
     For training: resize + heavy geometric & colour augmentation.
     For validation: resize + normalise only.
+
+    When *context_frames* > 0, additional targets are registered so that
+    all context frames receive the same spatial and intensity transforms.
     """
+    additional_targets: dict[str, str] = {}
+    for i in range(1, context_frames + 1):
+        additional_targets[f"ctx_m{i}"] = "image"
+        additional_targets[f"ctx_p{i}"] = "image"
+
     resize = A.Resize(img_h, img_w)
     normalise = A.Normalize(mean=_MEAN, std=_STD)
     to_tensor = ToTensorV2()
 
     if not train:
-        return A.Compose([resize, normalise, to_tensor])
+        return A.Compose(
+            [resize, normalise, to_tensor],
+            additional_targets=additional_targets,
+        )
 
     return A.Compose(
         [
@@ -67,7 +86,8 @@ def build_transforms(train: bool, img_h: int = 384, img_w: int = 512) -> A.Compo
             ),
             normalise,
             to_tensor,
-        ]
+        ],
+        additional_targets=additional_targets,
     )
 
 
@@ -94,31 +114,39 @@ def _find_pairs(dataset_dir: Path) -> list[tuple[Path, Path]]:
     return pairs
 
 
-def _parse_export_json(dataset_dir: Path) -> tuple[dict[str, dict], set[str]]:
-    """Parse export.json and return (roi_map, false_positive_ids).
+def _parse_export_json(
+    dataset_dir: Path,
+) -> tuple[dict[str, dict], set[str], dict[str, tuple[str, int]]]:
+    """Parse export.json and return (roi_map, false_positive_ids, frame_video_info).
 
     *roi_map* maps frame_id → ROI dict.
     *false_positive_ids* is the set of frame IDs tagged as false positives.
-    Both are empty when export.json is missing or unparseable.
+    *frame_video_info* maps frame_id → (video_path, frame_index).
+    All are empty when export.json is missing or unparseable.
     """
     export_path = dataset_dir / "export.json"
     if not export_path.exists():
-        return {}, set()
+        return {}, set(), {}
     try:
         data = json.loads(export_path.read_text(encoding="utf-8"))
     except Exception:
-        return {}, set()
+        return {}, set(), {}
     frames = data.get("frames", {})
     rois = data.get("rois", {})
     roi_map: dict[str, dict] = {}
     fp_ids: set[str] = set()
+    video_info: dict[str, tuple[str, int]] = {}
     for frame_id, meta in frames.items():
         roi = rois.get(meta.get("video", ""))
         if roi is not None:
             roi_map[frame_id] = roi
         if meta.get("false_positive", False):
             fp_ids.add(frame_id)
-    return roi_map, fp_ids
+        video = meta.get("video", "")
+        fi = meta.get("frame_index", -1)
+        if video and fi >= 0:
+            video_info[frame_id] = (video, fi)
+    return roi_map, fp_ids, video_info
 
 
 class TongueSegDataset(Dataset):
@@ -132,12 +160,18 @@ class TongueSegDataset(Dataset):
     cropping is applied at load time using metadata from ``export.json``,
     so changing the ROI never invalidates saved data.
 
+    When *context_frames* > 0, neighbouring frames are decoded from the
+    source video and stacked along the channel dimension.  The model
+    receives ``(1 + 2*context_frames)`` input channels; the label applies
+    only to the centre frame.
+
     Args:
         dataset_dir: Root of the VOC-style dataset (contains JPEGImages/, SegmentationClass/).
         train: If True, return the training split; otherwise the validation split.
         val_fraction: Fraction of samples held out for validation.
         img_h, img_w: Spatial size fed to the network (must be divisible by 32).
         seed: Fixed seed for the train/val split.
+        context_frames: Number of context frames on each side (0 = single-frame).
     """
 
     def __init__(
@@ -148,6 +182,7 @@ class TongueSegDataset(Dataset):
         img_h: int = 384,
         img_w: int = 512,
         seed: int = 42,
+        context_frames: int = 0,
     ) -> None:
         pairs = _find_pairs(dataset_dir)
         if not pairs:
@@ -164,8 +199,12 @@ class TongueSegDataset(Dataset):
         selected = [pairs[i] for i in (idx[n_val:] if train else idx[:n_val])]
         self.image_paths, self.mask_paths = zip(*selected)
 
-        self._roi_map, self._fp_ids = _parse_export_json(dataset_dir)
-        self.transforms = build_transforms(train, img_h, img_w)
+        self._roi_map, self._fp_ids, self._video_info = _parse_export_json(
+            dataset_dir
+        )
+        self._context_frames = context_frames
+        self._train = train
+        self.transforms = build_transforms(train, img_h, img_w, context_frames)
 
         # Cache per-sample "has tongue pixels" flag (used by weighted sampler)
         self._has_positive: list[bool] | None = None
@@ -192,6 +231,76 @@ class TongueSegDataset(Dataset):
     def __len__(self) -> int:
         return len(self.image_paths)
 
+    # -- Context frame helpers ------------------------------------------------
+
+    def _get_cap(self, video_path: str) -> cv2.VideoCapture:
+        """Lazy-init and cache a VideoCapture per video (per DataLoader worker)."""
+        if not hasattr(self, "_caps"):
+            self._caps: dict[str, cv2.VideoCapture] = {}
+        if video_path not in self._caps:
+            self._caps[video_path] = cv2.VideoCapture(video_path)
+        return self._caps[video_path]
+
+    def _read_gray(self, video_path: str, fi: int) -> np.ndarray | None:
+        """Decode a single grayscale frame from video, or None at boundaries."""
+        if fi < 0:
+            return None
+        cap = self._get_cap(video_path)
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if fi >= total:
+            return None
+        cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+        ret, frame = cap.read()
+        if not ret:
+            return None
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    def _load_context(
+        self, frame_id: str, roi: dict | None, hw: tuple[int, int]
+    ) -> dict[str, np.ndarray]:
+        """Load context frames from the source video.
+
+        Returns a dict of ``ctx_m1``, ``ctx_m2``, ``ctx_p1``, ``ctx_p2`` etc.
+        as ``(H, W, 1)`` uint8 arrays.  Missing frames (video boundary or
+        unavailable video) are zero-filled.
+        """
+        info = self._video_info.get(frame_id)
+        h, w = hw
+        result: dict[str, np.ndarray] = {}
+
+        for i in range(1, self._context_frames + 1):
+            for sign, prefix in [(-1, "m"), (1, "p")]:
+                key = f"ctx_{prefix}{i}"
+                gray = None
+                if info is not None:
+                    video_path, center_fi = info
+                    gray = self._read_gray(video_path, center_fi + sign * i)
+                if gray is None:
+                    result[key] = np.zeros((h, w, 1), dtype=np.uint8)
+                else:
+                    if roi is not None:
+                        gray = crop_to_roi(gray, roi)
+                    result[key] = gray[:, :, np.newaxis]
+
+        return result
+
+    @staticmethod
+    def _simulate_boundary(tensor: torch.Tensor, n_ctx: int) -> torch.Tensor:
+        """Randomly zero leading or trailing context channels (training only).
+
+        Teaches the model to handle partial context at video boundaries.
+        """
+        n_zero = random.randint(1, n_ctx)
+        if random.random() < 0.5:
+            # Missing preceding frames
+            tensor[:n_zero] = _NORM_ZERO
+        else:
+            # Missing following frames
+            tensor[-n_zero:] = _NORM_ZERO
+        return tensor
+
+    # -- Main data loading ----------------------------------------------------
+
     def __getitem__(self, idx: int):
         image = np.array(Image.open(self.image_paths[idx]).convert("L"))  # (H, W)
         mask_rgb = np.array(Image.open(self.mask_paths[idx]).convert("RGB"))
@@ -208,6 +317,35 @@ class TongueSegDataset(Dataset):
         # Albumentations expects HWC — add channel dim for grayscale
         image = image[:, :, np.newaxis]
 
-        out = self.transforms(image=image, mask=mask)
+        if self._context_frames == 0:
+            out = self.transforms(image=image, mask=mask)
+            return out["image"], out["mask"].unsqueeze(0)
+
+        # -- Temporal context mode --
+        frame_id = self.image_paths[idx].stem
+        ctx = self._load_context(frame_id, roi, image.shape[:2])
+
+        kwargs: dict = {"image": image, "mask": mask}
+        for i in range(1, self._context_frames + 1):
+            kwargs[f"ctx_m{i}"] = ctx[f"ctx_m{i}"]
+            kwargs[f"ctx_p{i}"] = ctx[f"ctx_p{i}"]
+
+        out = self.transforms(**kwargs)
+
+        # Stack channels: [-N, ..., -1, centre, +1, ..., +N]
+        channels: list[torch.Tensor] = []
+        for i in range(self._context_frames, 0, -1):
+            channels.append(out[f"ctx_m{i}"])
+        channels.append(out["image"])
+        for i in range(1, self._context_frames + 1):
+            channels.append(out[f"ctx_p{i}"])
+        image_tensor = torch.cat(channels, dim=0)
+
+        # Boundary simulation: randomly zero out context to train robustness
+        if self._train and random.random() < 0.15:
+            image_tensor = self._simulate_boundary(
+                image_tensor, self._context_frames
+            )
+
         # mask shape after ToTensorV2: (H, W) → add channel dim → (1, H, W)
-        return out["image"], out["mask"].unsqueeze(0)
+        return image_tensor, out["mask"].unsqueeze(0)

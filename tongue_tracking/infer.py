@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Optional
 
@@ -342,25 +343,106 @@ def _frame_reader(
     transform: A.Compose,
     batch_size: int,
     q: queue.Queue,
+    context_frames: int = 0,
 ) -> None:
     """Background thread: decode, crop, and transform batches.
 
     Each batch item is ``(frame_bgr, crop_gray, tensor)``.
     Puts ``None`` as a sentinel when the video is exhausted.
+
+    When *context_frames* > 0, a sliding window of neighbouring frames is
+    maintained and stacked along the channel dimension of the tensor.
     """
-    while True:
-        batch: list[tuple[np.ndarray, np.ndarray, torch.Tensor]] = []
-        for _ in range(batch_size):
-            ret, frame = cap.read()
-            if not ret:
+    n_ctx = context_frames
+
+    if n_ctx == 0:
+        # Original fast path — no context
+        while True:
+            batch: list[tuple[np.ndarray, np.ndarray, torch.Tensor]] = []
+            for _ in range(batch_size):
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                crop = crop_to_roi(gray, roi) if roi is not None else gray
+                tensor = transform(image=crop[:, :, np.newaxis])["image"]
+                batch.append((frame, crop, tensor))
+            q.put(batch if batch else None)
+            if not batch:
                 break
+        return
+
+    # ── Context mode: sliding window ──────────────────────────────────────
+    # Each entry is (frame_bgr, crop_gray) or None for boundary padding.
+    window_size = 1 + 2 * n_ctx
+    window: deque[tuple[np.ndarray, np.ndarray] | None] = deque(maxlen=window_size)
+
+    # Left padding for frames before the start of the video
+    for _ in range(n_ctx):
+        window.append(None)
+
+    # Pre-buffer: read center frame + right context for first output
+    exhausted = False
+    for _ in range(n_ctx + 1):
+        ret, frame = cap.read()
+        if not ret:
+            exhausted = True
+            window.append(None)
+        else:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             crop = crop_to_roi(gray, roi) if roi is not None else gray
-            tensor = transform(image=crop[:, :, np.newaxis])["image"]
-            batch.append((frame, crop, tensor))
-        q.put(batch if batch else None)
-        if not batch:
+            window.append((frame, crop))
+
+    # Pre-compute the zero-padding tensor (same for all missing frames)
+    zero_t: torch.Tensor | None = None
+
+    batch: list[tuple[np.ndarray, np.ndarray, torch.Tensor]] = []
+    while True:
+        # Center is always at index n_ctx in the window
+        entries = list(window)
+        center = entries[n_ctx]
+        if center is None:
             break
+
+        frame_bgr, center_crop = center
+
+        # Build multi-channel tensor from the window
+        channels: list[torch.Tensor] = []
+        for entry in entries:
+            if entry is not None:
+                _, crop = entry
+                channels.append(
+                    transform(image=crop[:, :, np.newaxis])["image"]
+                )
+            else:
+                if zero_t is None:
+                    z = np.zeros_like(center_crop)[:, :, np.newaxis]
+                    zero_t = transform(image=z)["image"]
+                channels.append(zero_t)
+
+        tensor = torch.cat(channels, dim=0)
+        batch.append((frame_bgr, center_crop, tensor))
+
+        if len(batch) == batch_size:
+            q.put(batch)
+            batch = []
+
+        # Slide window: read next frame (or pad with None at end)
+        if not exhausted:
+            ret, frame = cap.read()
+            if not ret:
+                exhausted = True
+                window.append(None)
+            else:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                crop = crop_to_roi(gray, roi) if roi is not None else gray
+                window.append((frame, crop))
+        else:
+            window.append(None)
+
+    if batch:
+        q.put(batch)
+    q.put(None)
 
 
 def _overlay_thread(
@@ -447,6 +529,7 @@ def infer_video(
     stride: int = 0,
     skip_empty: bool = True,
     gt_dataset_dir: Optional[Path] = None,
+    context_frames: int = 0,
 ) -> None:
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -532,7 +615,9 @@ def infer_video(
     # Prefetch batches so decode overlaps with GPU inference
     rq: queue.Queue = queue.Queue(maxsize=4)
     reader = threading.Thread(
-        target=_frame_reader, args=(cap, roi, transform, batch_size, rq), daemon=True
+        target=_frame_reader,
+        args=(cap, roi, transform, batch_size, rq, context_frames),
+        daemon=True,
     )
     reader.start()
 
@@ -877,7 +962,10 @@ class InferSettings(BaseSettings):
 
         img_h = self.img_h or cfg.get("img_h", 384)
         img_w = self.img_w or cfg.get("img_w", 512)
+        ctx = cfg.get("context_frames", 0)
         transform = get_transform(img_h, img_w)
+        if ctx:
+            print(f"Context frames: {ctx} (in_channels={1 + 2 * ctx})")
         overlay_path = Path(self.overlay) if self.overlay else None
         masks_path = Path(self.save_masks) if self.save_masks else None
         export_dir = Path(self.export_dataset) if self.export_dataset else None
@@ -915,6 +1003,7 @@ class InferSettings(BaseSettings):
             stride=self.stride or 0,
             skip_empty=not self.include_empty,
             gt_dataset_dir=gt_dir,
+            context_frames=ctx,
         )
 
 
