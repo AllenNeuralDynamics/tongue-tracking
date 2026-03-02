@@ -303,7 +303,7 @@ class TrainSettings(BaseSettings):
         description="Reset LR/scheduler when resuming — use after adding new masks",
     )
     epochs: int = Field(300)
-    batch_size: int = Field(4)
+    batch_size: int = Field(16)
     lr: float = Field(1e-3)
     img_h: int | None = Field(
         None,
