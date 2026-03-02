@@ -74,7 +74,7 @@ class FrameListItem(QWidget):
         layout.setContentsMargins(4, 2, 4, 2)
         layout.setSpacing(8)
 
-        label = QLabel(f"Frame {frame_index}")
+        label = QLabel(f"Frame {frame_index + 1}")
         layout.addWidget(label, stretch=1)
 
         delete_btn = QPushButton("X")
@@ -244,7 +244,9 @@ class MainWindow(QMainWindow):
         self._apply_shortcuts()
 
         # Load workspace
-        self.model.load_workspace()
+        self.model.load_workspace(
+            labeled_frames_fn=lambda vp: set(self.dataset.labeled_frames(vp)),
+        )
         self._refresh_video_list()
 
         # Show maximized
@@ -380,8 +382,8 @@ class MainWindow(QMainWindow):
             "<tr><td colspan='2'><hr></td></tr>"
             "<tr><td colspan='2'><b>SAM2</b></td></tr>"
             "<tr><td><b>Click</b></td><td>Positive point</td></tr>"
-            "<tr><td><b>Ctrl+Click</b></td><td>Negative point</td></tr>"
-            "<tr><td><b>Right-click</b></td><td>Remove nearest point</td></tr>"
+            "<tr><td><b>Right-click</b></td><td>Negative point</td></tr>"
+            "<tr><td><b>Ctrl+Click / Middle-click</b></td><td>Remove nearest point</td></tr>"
             "<tr><td><b>P</b></td><td>Propagate</td></tr>"
             "<tr><td><b>C</b></td><td>Clear prompts / mask</td></tr>"
             "<tr><td colspan='2'><hr></td></tr>"
@@ -628,7 +630,7 @@ class MainWindow(QMainWindow):
         filter_row = QHBoxLayout()
         filter_row.addWidget(QLabel("Filter:"))
         self.review_filter_combo = QComboBox()
-        self.review_filter_combo.addItems(["All", "Flagged", "Pending"])
+        self.review_filter_combo.addItems(["Pending", "Flagged", "All"])
         self.review_filter_combo.currentTextChanged.connect(self._on_review_filter_changed)
         filter_row.addWidget(self.review_filter_combo)
         layout.addLayout(filter_row)
@@ -714,8 +716,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(next_btn)
 
         self.frame_spinbox = QSpinBox()
-        self.frame_spinbox.setMinimum(0)
-        self.frame_spinbox.setMaximum(0)
+        self.frame_spinbox.setMinimum(1)
+        self.frame_spinbox.setMaximum(1)
         self.frame_spinbox.setFixedWidth(70)
         self.frame_spinbox.editingFinished.connect(self._on_spinbox_changed)
         layout.addWidget(self.frame_spinbox)
@@ -723,6 +725,11 @@ class MainWindow(QMainWindow):
         self.total_label = QLabel("/ 0")
         self.total_label.setFixedWidth(60)
         layout.addWidget(self.total_label)
+
+        self.frame_number_label = QLabel("F: —")
+        self.frame_number_label.setToolTip("Video frame number")
+        self.frame_number_label.setFixedWidth(70)
+        layout.addWidget(self.frame_number_label)
 
         return w
 
@@ -846,10 +853,23 @@ class MainWindow(QMainWindow):
         self._decode_current_frame()
 
     def _on_nav_indices_changed(self, count: int) -> None:
-        """Single place that updates slider max, spinbox max, total label."""
-        max_val = max(0, count - 1)
-        self.frame_slider.setMaximum(max_val)
-        self.frame_spinbox.setMaximum(max_val)
+        """Single place that updates slider max, spinbox max, total label.
+
+        The slider is 0-based (position index); the spinbox is 1-based
+        (user-facing) with conversion in the change handlers.
+
+        Block signals while setting maximums so that Qt's automatic value
+        clamping doesn't trigger _on_slider_changed with a wrong position
+        (e.g. when switching from a larger to a smaller frame list).
+        """
+        self.frame_slider.blockSignals(True)
+        self.frame_slider.setMaximum(max(0, count - 1))
+        self.frame_slider.blockSignals(False)
+
+        self.frame_spinbox.blockSignals(True)
+        self.frame_spinbox.setMaximum(max(1, count))
+        self.frame_spinbox.blockSignals(False)
+
         self.total_label.setText(f"/ {count}")
 
     def _on_frame_changed(self, fi: int) -> None:
@@ -858,15 +878,17 @@ class MainWindow(QMainWindow):
         if session is None:
             return
 
-        # Sync slider/spinbox position
+        # Sync slider (0-based position) and spinbox (1-based for display)
         pos = session.current_frame_pos
         self.frame_slider.blockSignals(True)
         self.frame_slider.setValue(pos)
         self.frame_slider.blockSignals(False)
 
         self.frame_spinbox.blockSignals(True)
-        self.frame_spinbox.setValue(pos)
+        self.frame_spinbox.setValue(pos + 1)
         self.frame_spinbox.blockSignals(False)
+
+        self.frame_number_label.setText(f"F: {fi + 1}")
 
         self._update_review_info()
 
@@ -941,17 +963,47 @@ class MainWindow(QMainWindow):
     # Frame navigation
     # ======================================================================
 
+    def _auto_mark_review_edited(self) -> bool:
+        """Mark the current review frame EDITED if it has SAM2 prompts.
+
+        Called before navigation so that edited frames are removed from the
+        pending list and won't be revisited.  Returns True if a frame was
+        marked (and removed from the nav list).
+        """
+        session = self.model.active_session
+        if session is None or not session.review_mode or session.review is None:
+            return False
+        fi = session.current_frame_index
+        if fi is None:
+            return False
+        fs = session.sam2_frame_states.get(fi)
+        if fs is not None and (fs.pos_points or fs.neg_points or fs.box is not None):
+            if session.review.curation_of(fi) == CurationStatus.PENDING:
+                session.set_curation(fi, CurationStatus.EDITED)
+                self._update_review_info()
+                return True
+        return False
+
     def _prev_frame(self) -> None:
         session = self.model.active_session
         if session is not None:
+            self._auto_mark_review_edited()
             self._mark_dirty()
             session.prev_frame()
 
     def _next_frame(self) -> None:
         session = self.model.active_session
         if session is not None:
+            removed = self._auto_mark_review_edited()
             self._mark_dirty()
-            session.next_frame()
+            if removed:
+                # The current frame was removed; position now points to the
+                # next pending frame.  Just display it instead of skipping it.
+                fi = session.current_frame_index
+                if fi is not None:
+                    session.frame_changed.emit(fi)
+            else:
+                session.next_frame()
 
     def _on_slider_changed(self, value: int) -> None:
         session = self.model.active_session
@@ -971,19 +1023,20 @@ class MainWindow(QMainWindow):
         session = self.model.active_session
         if session is None:
             return
-        value = self.frame_spinbox.value()
-        if value < 0 or value >= len(session.subsampled_indices):
+        # Spinbox is 1-based; convert to 0-based position
+        pos = self.frame_spinbox.value() - 1
+        if pos < 0 or pos >= len(session.subsampled_indices):
             self.frame_spinbox.blockSignals(True)
-            self.frame_spinbox.setValue(session.current_frame_pos)
+            self.frame_spinbox.setValue(session.current_frame_pos + 1)
             self.frame_spinbox.blockSignals(False)
             self.statusBar().showMessage(
-                f"Invalid frame position. Valid range: 0-{len(session.subsampled_indices) - 1}",
+                f"Invalid frame position. Valid range: 1-{len(session.subsampled_indices)}",
                 2000,
             )
             return
-        if session.current_frame_pos != value:
+        if session.current_frame_pos != pos:
             self._mark_dirty()
-            session.navigate_to_pos(value)
+            session.navigate_to_pos(pos)
 
     # ------------------------------------------------------------------
     # Deferred frame saving
@@ -1099,7 +1152,7 @@ class MainWindow(QMainWindow):
         if fi is None:
             return
         if session.select_frame(fi):
-            self.statusBar().showMessage(f"Added frame {fi} to selected frames", 2000)
+            self.statusBar().showMessage(f"Added frame {fi + 1} to selected frames", 2000)
 
     def _refresh_selected_list(self) -> None:
         self.stack_list.blockSignals(True)
@@ -1129,7 +1182,7 @@ class MainWindow(QMainWindow):
         fi = widget.frame_index
         self._save_prompted_frame()
         if not session.navigate_to_frame(fi):
-            self.statusBar().showMessage(f"Frame {fi} not in current view mode", 2000)
+            self.statusBar().showMessage(f"Frame {fi + 1} not in current view mode", 2000)
 
     def _deselect_frame(self, frame_index: int) -> None:
         session = self.model.active_session
@@ -1137,7 +1190,7 @@ class MainWindow(QMainWindow):
             return
         if session.deselect_frame(frame_index):
             self.statusBar().showMessage(
-                f"Removed frame {frame_index} from selected frames", 2000
+                f"Removed frame {frame_index + 1} from selected frames", 2000
             )
 
     def _on_selected_frames_toggle(self, state: int) -> None:
@@ -1405,19 +1458,24 @@ class MainWindow(QMainWindow):
         sam2_fs = session.get_or_create_frame_state(fi)
 
         # Resolve which mask to display and its colour.
-        #  1. SAM2-generated mask (current_mask with prompts) — always wins
-        #  2. Review mode → prediction mask from LRU cache (blue)
-        #  3. Normal mode → dataset mask from disk (red)
+        #  1. SAM2-generated mask (current_mask in memory) — always wins
+        #  2. Review + labeled dataset mask (edited frame saved to disk)
+        #  3. Review + prediction mask from LRU cache (blue)
+        #  4. Normal mode → dataset mask from disk (red)
         # Only SAM2 masks live in sam2_fs.current_mask; prediction and
         # dataset masks are passed via display_mask so they never pollute
         # the frame state cache.
         display_mask = None
-        from_predictions = session.review_mode and session.review is not None
+        in_review = session.review_mode and session.review is not None
 
         if sam2_fs.current_mask is not None:
-            # SAM2-generated or user-edited mask
+            # SAM2-generated or user-edited mask (live in memory)
             mask_color = self._MASK_COLOR_LABEL
-        elif from_predictions and session.review is not None:
+        elif in_review and self.dataset.has_frame(fi, session.video_path):
+            # Frame was edited and saved to labeled dataset — show that mask
+            display_mask = self.dataset.load_mask(fi, session.video_path)
+            mask_color = self._MASK_COLOR_LABEL
+        elif in_review and session.review is not None:
             display_mask = session.review.load_mask(fi)
             mask_color = self._MASK_COLOR_PREDICTION
         else:
@@ -1576,11 +1634,18 @@ class MainWindow(QMainWindow):
             fs.neg_points = []
             fs.box = None
             if session.review_mode:
-                # "No tongue here" — mark as edited with empty mask
+                # "No tongue here" — save empty mask to dataset and mark reviewed
                 if session.review is not None:
                     session.review.mark_false_positive(fi)
                 session.set_curation(fi, CurationStatus.EDITED)
+                frame = session.vm.get_frame(fi)
+                if frame is not None:
+                    self.dataset.save_frame(
+                        fi, session.video_path, frame, None, session.crop_roi
+                    )
                 self._update_review_info()
+                self._update_selected_border()
+                session.next_pending_frame()
             else:
                 self.dataset.clear_mask(fi, session.video_path)
             self._refresh_canvas()
@@ -1752,7 +1817,7 @@ class MainWindow(QMainWindow):
         fi = widget.frame_index
         self._save_prompted_frame()
         if not session.navigate_to_frame(fi):
-            self.statusBar().showMessage(f"Frame {fi} not in current view mode", 2000)
+            self.statusBar().showMessage(f"Frame {fi + 1} not in current view mode", 2000)
 
     def _delete_from_sam2_frames(self, frame_index: int) -> None:
         session = self.model.active_session
@@ -1761,7 +1826,7 @@ class MainWindow(QMainWindow):
         if session.delete_frame_state(frame_index):
             if not session.review_mode:
                 self.dataset.remove_frame(frame_index, session.video_path)
-            self.statusBar().showMessage(f"Removed SAM2 frame {frame_index}", 2000)
+            self.statusBar().showMessage(f"Removed SAM2 frame {frame_index + 1}", 2000)
 
     def _on_sam_show_points_toggled(self, checked: bool) -> None:
         self.model.set_show_sam_points(checked)
@@ -1988,7 +2053,8 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
-        count = session.import_predictions(predictions_dir)
+        labeled_fis = set(self.dataset.labeled_frames(session.video_path))
+        count = session.import_predictions(predictions_dir, labeled_fis)
         self._refresh_video_list()
         self.statusBar().showMessage(
             f"Imported {count} prediction frames from {predictions_dir.name}", 5000
@@ -2120,7 +2186,7 @@ class MainWindow(QMainWindow):
         if info is not None:
             self.review_id_label.setText(f"ID: {info['frame_id']}")
             self.review_origin_label.setText(
-                f"Origin: {Path(info['video']).name} frame {info['frame_index']}"
+                f"Origin: {Path(info['video']).name} frame {info['frame_index'] + 1}"
             )
 
             flags = info.get("flags", [])

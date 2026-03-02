@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
+from scipy.ndimage import label as _ndimage_label
+
 if TYPE_CHECKING:
     from numpy.typing import NDArray
 
@@ -19,6 +22,17 @@ from .review import PredictionReview
 from .video import VideoManager
 
 _UNDO_LIMIT = 100
+
+
+def _keep_largest_component(mask: NDArray) -> NDArray:
+    """Keep only the largest connected component in a binary mask."""
+    binary = (mask > 0).astype(np.uint8)
+    labeled, n = _ndimage_label(binary)  # type: ignore[misc]
+    if n <= 1:
+        return mask
+    # Find the label with the most pixels
+    largest = int(np.argmax(np.bincount(labeled.ravel())[1:]) + 1)
+    return (mask * (labeled == largest)).astype(mask.dtype)
 
 
 @dataclass
@@ -254,36 +268,66 @@ class VideoSession(QObject):
     def review_mode(self) -> bool:
         return self._review is not None and self._review_mode
 
-    def import_predictions(self, predictions_dir: Path) -> int:
-        """Load predictions and enter review mode. Returns frame count."""
+    def import_predictions(
+        self, predictions_dir: Path, labeled_fis: set[int] | None = None
+    ) -> int:
+        """Load predictions and enter review mode. Returns frame count.
+
+        *labeled_fis*, if provided, is the set of frame indices that already
+        have ground-truth labels.  These are pre-marked EDITED so the user
+        doesn't re-review them.
+        """
         self._review = PredictionReview(predictions_dir)
+        if labeled_fis:
+            self._review.mark_labeled(labeled_fis)
         self._review_mode = True
         if self._crop_roi is None and self._review.roi is not None:
             self.set_crop_roi(CropROI(**self._review.roi))
-        self._rebuild_nav_indices()
+        self.rebuild_nav_indices()
         return len(self._review.frame_indices)
 
     def clear_predictions(self) -> None:
         """Remove prediction state and exit review mode."""
         self._review = None
         self._review_mode = False
-        self._rebuild_nav_indices()
+        self.rebuild_nav_indices()
 
     def set_review_mode(self, enabled: bool) -> None:
         """Toggle between review mode and normal mode."""
         if enabled and self._review is None:
             return
         self._review_mode = enabled
-        self._rebuild_nav_indices()
+        self.rebuild_nav_indices()
 
     def set_review_filter(self, mode: str) -> None:
         if self._review is not None:
             self._review.review_filter = mode
-            self._rebuild_nav_indices()
+            self.rebuild_nav_indices()
 
     def set_curation(self, fi: int, status: CurationStatus) -> None:
         if self._review is not None:
             self._review.set_curation(fi, status)
+            # Remove the frame from the nav list if it no longer matches the filter
+            if (
+                self._review_mode
+                and self._review.review_filter != "all"
+                and fi in self._subsampled_indices
+            ):
+                pos = self._subsampled_indices.index(fi)
+                self._subsampled_indices.remove(fi)
+                if self._subsampled_indices:
+                    if pos < self._current_frame_pos:
+                        # Removed a frame before current — shift back
+                        self._current_frame_pos -= 1
+                    elif pos == self._current_frame_pos:
+                        # Removed the current frame — clamp to list bounds
+                        self._current_frame_pos = min(
+                            pos, len(self._subsampled_indices) - 1
+                        )
+                    # pos > current_frame_pos: no adjustment needed
+                else:
+                    self._current_frame_pos = 0
+                self.nav_indices_changed.emit(len(self._subsampled_indices))
             self.curation_changed.emit()
 
     # ------------------------------------------------------------------
@@ -348,7 +392,7 @@ class VideoSession(QObject):
         if enabled and not self._selected_frames:
             return False
         self._only_selected_frames = enabled
-        self._rebuild_nav_indices()
+        self.rebuild_nav_indices()
         return True
 
     # ------------------------------------------------------------------
@@ -363,7 +407,7 @@ class VideoSession(QObject):
         self._selected_frames.sort()
         self.selected_frames_changed.emit()
         if self._only_selected_frames:
-            self._rebuild_nav_indices()
+            self.rebuild_nav_indices()
         return True
 
     def deselect_frame(self, fi: int) -> bool:
@@ -373,7 +417,7 @@ class VideoSession(QObject):
         self._selected_frames.remove(fi)
         self.selected_frames_changed.emit()
         if self._only_selected_frames:
-            self._rebuild_nav_indices()
+            self.rebuild_nav_indices()
         return True
 
     def set_selected_frames(self, frames: list[int]) -> None:
@@ -381,7 +425,7 @@ class VideoSession(QObject):
         self._selected_frames = sorted(frames)
         self.selected_frames_changed.emit()
         if self._only_selected_frames:
-            self._rebuild_nav_indices()
+            self.rebuild_nav_indices()
 
     def auto_add_frames(self, method: str, param: int) -> int:
         """Add frames automatically. Returns count of frames added."""
@@ -403,7 +447,7 @@ class VideoSession(QObject):
         self._selected_frames.sort()
         self.selected_frames_changed.emit()
         if self._only_selected_frames:
-            self._rebuild_nav_indices()
+            self.rebuild_nav_indices()
         return len(new_frames)
 
     # ------------------------------------------------------------------
@@ -496,9 +540,9 @@ class VideoSession(QObject):
 
     def set_frame_mask(self, fi: int, mask: NDArray | None) -> None:
         fs = self.get_or_create_frame_state(fi)
-        fs.current_mask = mask
+        fs.current_mask = _keep_largest_component(mask) if mask is not None else None
         self.sam2_frame_updated.emit(fi)
-        self.sam2_mask_produced.emit(fi, mask)
+        self.sam2_mask_produced.emit(fi, fs.current_mask)
 
     def clear_frame_prompts(self, fi: int) -> None:
         fs = self._sam2_frame_states.get(fi)
@@ -577,7 +621,7 @@ class VideoSession(QObject):
     # Internal
     # ------------------------------------------------------------------
 
-    def _rebuild_nav_indices(self) -> None:
+    def rebuild_nav_indices(self) -> None:
         """Rebuild subsampled_indices from the current mode.
 
         Single source of truth that eliminates duplicated slider/spinbox/label

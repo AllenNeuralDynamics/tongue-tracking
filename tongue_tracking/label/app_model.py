@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -267,7 +268,11 @@ class AppModel(QObject):
             print(f"Failed to save workspace: {e}")
             traceback.print_exc()
 
-    def load_workspace(self, path: Path = Path("tt-label-workspace.json")) -> None:
+    def load_workspace(
+        self,
+        path: Path = Path("tt-label-workspace.json"),
+        labeled_frames_fn: Callable[[str], set[int]] | None = None,
+    ) -> None:
         try:
             if not path.exists():
                 return
@@ -377,6 +382,22 @@ class AppModel(QObject):
                         fp_ids = pred_info.get("false_positives", [])
                         if (curation_map or fp_ids) and s.review is not None:
                             s.review.restore_curation(curation_map, fp_ids)
+                        # Mark labeled frames EDITED *after* restoring saved
+                        # curation so new labels override stale PENDING status.
+                        if labeled_frames_fn and s.review is not None:
+                            s.review.mark_labeled(labeled_frames_fn(vp))
+                        # Also mark review frames with SAM2 prompts as EDITED
+                        # (prompts mean the user interacted with the frame).
+                        if s.review is not None:
+                            prompted_fis = {
+                                fi for fi, fs in s.sam2_frame_states.items()
+                                if fs.pos_points or fs.neg_points or fs.box is not None
+                            }
+                            if prompted_fis:
+                                s.review.mark_labeled(prompted_fis)
+                        # Rebuild nav — curation changes may exclude frames
+                        # from the filtered view (e.g. "pending" filter).
+                        s.rebuild_nav_indices()
 
             # Restore active session
             active_idx = data.get("active_video_index")

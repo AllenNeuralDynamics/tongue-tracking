@@ -21,7 +21,7 @@ class PredictionReview:
 
     def __init__(self, predictions_dir: Path) -> None:
         self.predictions_dir = predictions_dir
-        self.review_filter: str = "all"  # "all" | "flagged" | "pending"
+        self.review_filter: str = "pending"  # "all" | "flagged" | "pending"
 
         export_json = predictions_dir / "export.json"
         export_data = json.loads(export_json.read_text(encoding="utf-8"))
@@ -137,6 +137,17 @@ class PredictionReview:
         info = self.frames.get(fi)
         if info and info["qa"].get("area", 0) > 0:
             self.false_positives.add(fi)
+
+    def mark_labeled(self, labeled_fis: set[int]) -> None:
+        """Pre-mark frames that already have ground-truth labels as EDITED.
+
+        Called at import time so that frames the user already annotated
+        (in a previous session or earlier in this session) aren't shown
+        as PENDING during review.
+        """
+        for fi in labeled_fis:
+            if fi in self.curation and self.curation[fi] == CurationStatus.PENDING:
+                self.curation[fi] = CurationStatus.EDITED
 
     def set_curation(self, fi: int, status: CurationStatus) -> None:
         """Set curation status for a frame."""

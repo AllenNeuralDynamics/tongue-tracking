@@ -135,7 +135,7 @@ class BatchWorker(QThread):
             if next_fi >= job.total_video_frames:
                 break
 
-            self.progress.emit(i, job.max_frames, f"Propagating to frame {next_fi}...")
+            self.progress.emit(i, job.max_frames, f"Propagating to frame {next_fi + 1}...")
 
             if prev_mask is None:
                 break
@@ -173,7 +173,7 @@ class BatchWorker(QThread):
             if self._cancelled:
                 break
 
-            self.progress.emit(i, total, f"Frame {fi} ({i + 1}/{total})...")
+            self.progress.emit(i, total, f"Frame {fi + 1} ({i + 1}/{total})...")
 
             box = np.array(fs.box) if fs.box is not None else None
             pos_points = np.array(fs.pos_points) if fs.pos_points else None
@@ -204,7 +204,7 @@ class BatchWorker(QThread):
                 if self._cancelled:
                     break
 
-                self.progress.emit(i, total, f"Exporting frame {fi}...")
+                self.progress.emit(i, total, f"Exporting frame {fi + 1}...")
 
                 # Resolve mask: in-memory first, then disk
                 mask = None
@@ -242,7 +242,7 @@ class BatchWorker(QThread):
                 fi = entry["fi"]
                 video_path = entry["video_path"]
 
-                self.progress.emit(i, total, f"Exporting frame {fi}...")
+                self.progress.emit(i, total, f"Exporting frame {fi + 1}...")
 
                 # Skip frames already in dataset
                 if job.dataset.has_frame(fi, video_path):
