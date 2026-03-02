@@ -6,12 +6,16 @@ import json
 import os
 import traceback
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, Signal
 
 from .io import load_roi_json, save_roi_json
 from .models import Annotation, CropROI, SAM2FrameState
 from .session import VideoSession
+
+if TYPE_CHECKING:
+    from ..sam2_model import SAM2Predictor
 
 
 class VizSettings:
@@ -48,7 +52,7 @@ class AppModel(QObject):
         super().__init__(parent)
         self._sessions: list[VideoSession] = []
         self._active_index: int | None = None
-        self._sam2_predictor: object | None = None
+        self._sam2_predictor: SAM2Predictor | None = None
         self.viz = VizSettings()
 
         # Load persisted ROIs
@@ -75,7 +79,7 @@ class AppModel(QObject):
         return None
 
     @property
-    def sam2_predictor(self) -> object | None:
+    def sam2_predictor(self) -> SAM2Predictor | None:
         return self._sam2_predictor
 
     @property
@@ -145,7 +149,7 @@ class AppModel(QObject):
     # SAM2 predictor
     # ------------------------------------------------------------------
 
-    def set_sam2_predictor(self, pred: object | None) -> None:
+    def set_sam2_predictor(self, pred: SAM2Predictor | None) -> None:
         self._sam2_predictor = pred
         self.sam2_enabled_changed.emit(pred is not None)
 

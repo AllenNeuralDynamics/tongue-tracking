@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from enum import Enum
 
+from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict
 
 
@@ -32,7 +33,7 @@ class SAM2FrameState(BaseModel):
     box: list[float] | None = None  # [x0, y0, x1, y1] in full frame coordinates
     pos_points: list[tuple[float, float]] = []  # Positive points
     neg_points: list[tuple[float, float]] = []  # Negative points
-    current_mask: object | None = None  # Current mask (numpy array)
+    current_mask: NDArray | None = None  # Current mask (numpy array)
 
 
 class Annotation(BaseModel):

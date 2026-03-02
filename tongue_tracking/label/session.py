@@ -7,6 +7,10 @@ import random
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
 
 from PySide6.QtCore import QObject, QThread, Signal
 
@@ -490,7 +494,7 @@ class VideoSession(QObject):
         self._undo_mgr.record(UndoEntry(fi, before, after))
         self.sam2_frame_updated.emit(fi)
 
-    def set_frame_mask(self, fi: int, mask: object) -> None:
+    def set_frame_mask(self, fi: int, mask: NDArray | None) -> None:
         fs = self.get_or_create_frame_state(fi)
         fs.current_mask = mask
         self.sam2_frame_updated.emit(fi)

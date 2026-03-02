@@ -5,9 +5,14 @@ from __future__ import annotations
 import sys
 import traceback
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
+    from ..sam2_model import SAM2Predictor
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
@@ -42,7 +47,7 @@ from PySide6.QtWidgets import (
 from .app_model import AppModel
 from .canvas import AnnotationCanvas
 from .dataset import DatasetStore
-from .models import CurationStatus
+from .models import CropROI, CurationStatus
 from .session import VideoSession
 from .tools import (
     AnnotationPointTool,
@@ -119,7 +124,7 @@ class _SaveWorker(QThread):
 class AnnotationView(QGraphicsView):
     """Graphics view with zoom support."""
 
-    mouse_pressed = Signal(float, float, Qt.MouseButton, Qt.KeyboardModifiers)
+    mouse_pressed = Signal(float, float, Qt.MouseButton, Qt.KeyboardModifier)
     mouse_released = Signal(float, float, Qt.MouseButton)
     mouse_moved = Signal(float, float)
 
@@ -540,25 +545,23 @@ class MainWindow(QMainWindow):
         form.addRow("Quality threshold:", self.sam2_quality_spin)
         layout.addLayout(form)
 
-        layout.addWidget(QPushButton("Propagate [P]", clicked=self._sam2_propagate))
-        layout.addWidget(QPushButton("Clear Prompts [C]", clicked=self._sam2_clear))
-        layout.addWidget(
-            QPushButton("Clear Propagated", clicked=self._sam2_clear_propagated)
-        )
-        layout.addWidget(
-            QPushButton(
-                "Accept Propagated",
-                clicked=self._sam2_add_propagated_to_labeled,
-                toolTip="Export propagated masks to dataset and add frames to selected frames",
-            )
-        )
-        layout.addWidget(
-            QPushButton(
-                "Refresh All Predictions",
-                clicked=self._sam2_refresh_all_predictions,
-                toolTip="Re-run SAM2 on every selected frame that has stored prompts and re-export to dataset.",
-            )
-        )
+        btn = QPushButton("Propagate [P]")
+        btn.clicked.connect(self._sam2_propagate)
+        layout.addWidget(btn)
+        btn = QPushButton("Clear Prompts [C]")
+        btn.clicked.connect(self._sam2_clear)
+        layout.addWidget(btn)
+        btn = QPushButton("Clear Propagated")
+        btn.clicked.connect(self._sam2_clear_propagated)
+        layout.addWidget(btn)
+        btn = QPushButton("Accept Propagated")
+        btn.setToolTip("Export propagated masks to dataset and add frames to selected frames")
+        btn.clicked.connect(self._sam2_add_propagated_to_labeled)
+        layout.addWidget(btn)
+        btn = QPushButton("Refresh All Predictions")
+        btn.setToolTip("Re-run SAM2 on every selected frame that has stored prompts and re-export to dataset.")
+        btn.clicked.connect(self._sam2_refresh_all_predictions)
+        layout.addWidget(btn)
 
         layout.addWidget(QLabel("Propagated frames:"))
         self.sam2_prop_list = QListWidget()
@@ -872,7 +875,7 @@ class MainWindow(QMainWindow):
         if not self._scrub_timer.isActive():
             self._decode_current_frame()
 
-    def _on_crop_roi_changed(self, roi: object) -> None:
+    def _on_crop_roi_changed(self, roi: CropROI | None) -> None:
         """Persist ROIs and refresh canvas when a crop ROI changes."""
         self.model.save_rois()
         if roi is not None:
@@ -1061,7 +1064,7 @@ class MainWindow(QMainWindow):
 
         session.request_frame(fi)
 
-    def _on_frame_decoded(self, fi: int, frame: object) -> None:
+    def _on_frame_decoded(self, fi: int, frame: NDArray) -> None:
         """Slot for async frame decode — update the canvas if still relevant."""
         session = self.model.active_session
         if session is None or session.current_frame_index != fi:
@@ -1101,11 +1104,11 @@ class MainWindow(QMainWindow):
 
         self._update_selected_border()
 
-    def _on_stack_item_selected(self, current: QListWidgetItem, previous: QListWidgetItem) -> None:
+    def _on_stack_item_selected(self, current: QListWidgetItem | None, previous: QListWidgetItem | None) -> None:
         if current is None:
             return
         widget = self.stack_list.itemWidget(current)
-        if widget is None:
+        if not isinstance(widget, FrameListItem):
             return
         session = self.model.active_session
         if session is None:
@@ -1358,7 +1361,7 @@ class MainWindow(QMainWindow):
         x: float,
         y: float,
         button: Qt.MouseButton,
-        modifiers: Qt.KeyboardModifiers,
+        modifiers: Qt.KeyboardModifier,
     ) -> None:
         if self._active_tool and self._in_frame(x, y):
             self._active_tool.on_press(x, y, button, modifiers)
@@ -1401,7 +1404,7 @@ class MainWindow(QMainWindow):
         if sam2_fs.current_mask is not None:
             # SAM2-generated or user-edited mask
             mask_color = self._MASK_COLOR_LABEL
-        elif from_predictions:
+        elif from_predictions and session.review is not None:
             display_mask = session.review.load_mask(fi)
             mask_color = self._MASK_COLOR_PREDICTION
         else:
@@ -1463,7 +1466,7 @@ class MainWindow(QMainWindow):
                 self._active_tool = None
             self.statusBar().showMessage("SAM2 disabled", 2000)
         else:
-            dlg = QProgressDialog("Loading SAM2 model…", None, 0, 0, self)
+            dlg = QProgressDialog("Loading SAM2 model…", "", 0, 0, self)
             dlg.setWindowTitle("Please wait")
             dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
             dlg.setCancelButton(None)
@@ -1724,11 +1727,11 @@ class MainWindow(QMainWindow):
                 self.sam2_prop_list.setItemWidget(item, widget)
         self.sam2_prop_list.blockSignals(False)
 
-    def _on_prop_item_selected(self, current: QListWidgetItem, previous: QListWidgetItem) -> None:
+    def _on_prop_item_selected(self, current: QListWidgetItem | None, previous: QListWidgetItem | None) -> None:
         if current is None:
             return
         widget = self.sam2_prop_list.itemWidget(current)
-        if widget is None:
+        if not isinstance(widget, FrameListItem):
             return
         session = self.model.active_session
         if session is None:
@@ -1775,11 +1778,13 @@ class MainWindow(QMainWindow):
         self._batch_worker.finished.connect(self._on_batch_finished)
         self._batch_worker.error.connect(self._on_batch_error)
 
-        self._batch_progress = QProgressDialog("Starting...", "Cancel", 0, 1, self)
-        self._batch_progress.setWindowModality(Qt.WindowModality.ApplicationModal)
-        self._batch_progress.canceled.connect(self._batch_worker.cancel)
-        self._batch_progress.setMinimumDuration(0)
-        self._batch_progress.show()
+        dlg = QProgressDialog("Starting...", "Cancel", 0, 1, self)
+        assert dlg is not None  # PySide6 stub workaround
+        dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dlg.canceled.connect(self._batch_worker.cancel)
+        dlg.setMinimumDuration(0)
+        dlg.show()
+        self._batch_progress = dlg
 
         self._batch_worker.start()
 
@@ -1792,7 +1797,7 @@ class MainWindow(QMainWindow):
             self._batch_progress.setLabelText(desc)
             self._batch_progress.setValue(current)
 
-    def _on_mask_ready(self, fi: int, mask: object) -> None:
+    def _on_mask_ready(self, fi: int, mask: NDArray | None) -> None:
         """Handle a mask produced by propagation or refresh."""
         session = self.model.active_session
         if session is None:
@@ -1807,7 +1812,7 @@ class MainWindow(QMainWindow):
                 self.dataset.save_frame(fi, session.video_path, frame, mask, roi)
 
     def _on_frame_ready(
-        self, fi: int, frame_bgr: object, mask: object, roi: object
+        self, fi: int, frame_bgr: NDArray, mask: NDArray | None, roi: CropROI | None
     ) -> None:
         """Handle a frame read by the export worker — write to disk on main thread."""
         session = self.model.active_session
@@ -2114,7 +2119,7 @@ class MainWindow(QMainWindow):
                 conf = f"{conf:.2f}"
             self.review_stats_label.setText(f"Area: {area}  Conf: {conf}")
 
-            status = review.curation_of(fi)
+            status = review.curation_of(fi)  # type: ignore[arg-type]  # fi is not None when info is not None
             self.review_status_label.setText(f"Status: {status.value}")
         else:
             self.review_id_label.setText("ID: —")
