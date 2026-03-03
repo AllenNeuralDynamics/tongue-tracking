@@ -343,7 +343,7 @@ class AppModel(QObject):
                 if pred_info is not None:
                     pred_dir = Path(pred_info["dir"])
                     if pred_dir.exists() and (pred_dir / "export.json").exists():
-                        s.import_predictions(pred_dir)
+                        s.import_predictions(pred_dir, review_mode=False)
                         curation_map = pred_info.get("curation", {})
                         fp_ids = pred_info.get("false_positives", [])
                         if (curation_map or fp_ids) and s.review is not None:

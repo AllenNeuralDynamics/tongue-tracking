@@ -619,6 +619,11 @@ class MainWindow(QMainWindow):
         btn_import.clicked.connect(self._import_predictions_dialog)
         layout.addWidget(btn_import)
 
+        btn_clear = QPushButton("Clear Predictions")
+        btn_clear.setToolTip("Remove imported predictions and exit review mode")
+        btn_clear.clicked.connect(self._clear_predictions)
+        layout.addWidget(btn_clear)
+
         # Filter
         filter_row = QHBoxLayout()
         filter_row.addWidget(QLabel("Filter:"))
@@ -1987,6 +1992,26 @@ class MainWindow(QMainWindow):
         self.review_mode_cb.blockSignals(True)
         self.review_mode_cb.setChecked(True)
         self.review_mode_cb.blockSignals(False)
+
+    def _clear_predictions(self) -> None:
+        session = self.model.active_session
+        if session is None or session.review is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Clear Predictions",
+            "Remove imported predictions from this session?\n"
+            "This does not delete prediction files from disk.",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        session.clear_predictions()
+        self.review_mode_cb.blockSignals(True)
+        self.review_mode_cb.setChecked(False)
+        self.review_mode_cb.blockSignals(False)
+        self._update_review_info()
+        self._refresh_canvas()
+        self.statusBar().showMessage("Predictions cleared", 3000)
 
     def _on_review_filter_changed(self, text: str) -> None:
         session = self.model.active_session

@@ -274,18 +274,25 @@ class VideoSession(QObject):
         return self._review is not None and self._review_mode
 
     def import_predictions(
-        self, predictions_dir: Path, labeled_fis: set[int] | None = None
+        self,
+        predictions_dir: Path,
+        labeled_fis: set[int] | None = None,
+        *,
+        review_mode: bool = True,
     ) -> int:
-        """Load predictions and enter review mode. Returns frame count.
+        """Load predictions and optionally enter review mode. Returns frame count.
 
         *labeled_fis*, if provided, is the set of frame indices that already
         have ground-truth labels.  These are pre-marked EDITED so the user
         doesn't re-review them.
+
+        When *review_mode* is False, predictions are loaded but navigation
+        stays in normal mode (useful for workspace restore).
         """
         self._review = PredictionReview(predictions_dir)
         if labeled_fis:
             self._review.mark_labeled(labeled_fis)
-        self._review_mode = True
+        self._review_mode = review_mode
         if self._crop_roi is None and self._review.roi is not None:
             self.set_crop_roi(CropROI(**self._review.roi))
         elif self._crop_roi is not None and self._review.roi is None:
