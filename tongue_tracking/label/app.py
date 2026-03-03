@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 
 from .app_model import AppModel
 from .canvas import AnnotationCanvas
+from .curation import DisplayInfo, FrameCurator
 from .dataset import DatasetStore
 from .models import CropROI, CurationStatus
 from .session import VideoSession
@@ -58,7 +59,7 @@ from .tools import (
     Tool,
     build_clamped_roi,
 )
-from .worker import BatchWorker, ExportJob, PropagateJob, RefreshJob, ReviewExportJob
+from .worker import BatchWorker, PropagateJob
 
 
 class FrameListItem(QWidget):
@@ -100,26 +101,6 @@ class _Worker(QThread):
             self.error.emit(str(e))
 
 
-class _SaveWorker(QThread):
-    """Writes a single frame + mask to the dataset off the main thread."""
-
-    def __init__(self, dataset, fi, video_path, frame, mask, roi) -> None:
-        super().__init__()
-        self._dataset = dataset
-        self._fi = fi
-        self._video_path = video_path
-        self._frame = frame
-        self._mask = mask
-        self._roi = roi
-
-    def run(self) -> None:
-        try:
-            self._dataset.save_frame(
-                self._fi, self._video_path, self._frame, self._mask, self._roi
-            )
-        except Exception:
-            traceback.print_exc()
-
 
 class AnnotationView(QGraphicsView):
     """Graphics view with zoom support."""
@@ -134,6 +115,7 @@ class AnnotationView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._user_zoomed = False
 
     def _scene_pos(self, event) -> tuple[float, float]:
@@ -214,7 +196,6 @@ class MainWindow(QMainWindow):
         # Track currently displayed frame for deferred save
         self._last_displayed_fi: Optional[int] = None
         self._dirty_fi: Optional[int] = None  # frame needing save
-        self._save_worker: Optional[_SaveWorker] = None
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(500)
@@ -230,13 +211,15 @@ class MainWindow(QMainWindow):
         self.dataset = DatasetStore()
         self.dataset.frame_removed.connect(self._on_dataset_frame_removed)
 
+        # Frame curation (created on session switch)
+        self._curator: FrameCurator | None = None
+
         # Currently bound session (for disconnect)
         self._bound_session: Optional[VideoSession] = None
 
         # Batch worker state
         self._batch_worker: Optional[BatchWorker] = None
         self._batch_progress: Optional[QProgressDialog] = None
-        self._batch_job_type: Optional[type] = None
 
         # UI
         self._build_ui()
@@ -293,6 +276,24 @@ class MainWindow(QMainWindow):
         self.toolbar.addWidget(crop_btn)
         self._crop_btn = crop_btn
 
+        # --- ROI X offset spinbox ---
+        self.toolbar.addWidget(QLabel(" X:"))
+        self._roi_x_spin = QSpinBox()
+        self._roi_x_spin.setRange(0, 9999)
+        self._roi_x_spin.setFixedWidth(70)
+        self._roi_x_spin.setToolTip("ROI X offset (top-left corner)")
+        self._roi_x_spin.valueChanged.connect(self._on_roi_xy_changed)
+        self.toolbar.addWidget(self._roi_x_spin)
+
+        # --- ROI Y offset spinbox ---
+        self.toolbar.addWidget(QLabel(" Y:"))
+        self._roi_y_spin = QSpinBox()
+        self._roi_y_spin.setRange(0, 9999)
+        self._roi_y_spin.setFixedWidth(70)
+        self._roi_y_spin.setToolTip("ROI Y offset (top-left corner)")
+        self._roi_y_spin.valueChanged.connect(self._on_roi_xy_changed)
+        self.toolbar.addWidget(self._roi_y_spin)
+
         # --- ROI width spinbox ---
         self.toolbar.addWidget(QLabel(" W:"))
         self._roi_w_spin = QSpinBox()
@@ -320,13 +321,6 @@ class MainWindow(QMainWindow):
         clear_roi_btn.clicked.connect(self._clear_roi)
         self.toolbar.addWidget(clear_roi_btn)
 
-        self.toolbar.addSeparator()
-
-        export_btn = QPushButton("Export Dataset")
-        export_btn.clicked.connect(self._export_dataset)
-        self.toolbar.addWidget(export_btn)
-
-        # --- Visualization controls ---
         self.toolbar.addSeparator()
 
         self._hide_roi_btn = QCheckBox("ROI")
@@ -390,8 +384,6 @@ class MainWindow(QMainWindow):
             "<tr><td colspan='2'><b>Review Mode</b></td></tr>"
             "<tr><td><b>Y</b></td><td>Accept frame (next pending)</td></tr>"
             "<tr><td><b>N</b></td><td>Reject frame (next pending)</td></tr>"
-            "<tr><td><b>Shift+Right</b></td><td>Next flagged frame</td></tr>"
-            "<tr><td><b>Shift+Left</b></td><td>Previous flagged frame</td></tr>"
             "<tr><td colspan='2'><hr></td></tr>"
             "<tr><td><b>Scroll wheel</b></td><td>Zoom canvas</td></tr>"
             "</table>"
@@ -560,12 +552,13 @@ class MainWindow(QMainWindow):
         btn.setToolTip("Export propagated masks to dataset and add frames to selected frames")
         btn.clicked.connect(self._sam2_add_propagated_to_labeled)
         layout.addWidget(btn)
-        btn = QPushButton("Refresh All Predictions")
-        btn.setToolTip("Re-run SAM2 on every selected frame that has stored prompts and re-export to dataset.")
-        btn.clicked.connect(self._sam2_refresh_all_predictions)
-        layout.addWidget(btn)
-
         layout.addWidget(QLabel("Propagated frames:"))
+        self.only_propagated_cb = QCheckBox("Only Propagated")
+        self.only_propagated_cb.setToolTip(
+            "Navigate only propagated frames — use Y/N/C to curate"
+        )
+        self.only_propagated_cb.stateChanged.connect(self._on_only_propagated_toggled)
+        layout.addWidget(self.only_propagated_cb)
         self.sam2_prop_list = QListWidget()
         self.sam2_prop_list.currentItemChanged.connect(self._on_prop_item_selected)
         layout.addWidget(self.sam2_prop_list)
@@ -669,9 +662,9 @@ class MainWindow(QMainWindow):
         btn_accept_unflagged.clicked.connect(self._review_accept_all_unflagged)
         layout.addWidget(btn_accept_unflagged)
 
-        btn_export = QPushButton("Export Accepted to Dataset")
-        btn_export.clicked.connect(self._review_export_accepted)
-        layout.addWidget(btn_export)
+        btn_reject_pending = QPushButton("Reject Remaining")
+        btn_reject_pending.clicked.connect(self._review_reject_remaining)
+        layout.addWidget(btn_reject_pending)
 
         # Flagged navigation
         flag_row = QHBoxLayout()
@@ -763,8 +756,6 @@ class MainWindow(QMainWindow):
             (QKeySequence("Ctrl+Shift+Z"), self._redo),
             (QKeySequence("Y"), self._review_accept),
             (QKeySequence("N"), self._review_reject),
-            (QKeySequence("Shift+Right"), self._review_next_flagged),
-            (QKeySequence("Shift+Left"), self._review_prev_flagged),
         ]
         for seq, slot in shortcuts:
             QShortcut(seq, self).activated.connect(slot)
@@ -807,8 +798,11 @@ class MainWindow(QMainWindow):
             self._unbind_session(self._bound_session)
 
         if session is None:
+            self._curator = None
             return
 
+        self._curator = FrameCurator(session, self.dataset, parent=self)
+        self._curator.curated.connect(self._on_curated)
         self._bind_session(session)
 
         # Initialize SAM2 with new video if enabled
@@ -827,6 +821,11 @@ class MainWindow(QMainWindow):
         self._refresh_annotations_list()
         self._update_review_info()
 
+        # Reset propagated-only filter
+        self.only_propagated_cb.blockSignals(True)
+        self.only_propagated_cb.setChecked(False)
+        self.only_propagated_cb.blockSignals(False)
+
         # Auto-switch to Review tab if session has predictions in review mode
         if session.review_mode:
             for i in range(self.tab_widget.count()):
@@ -838,14 +837,22 @@ class MainWindow(QMainWindow):
             self.review_mode_cb.blockSignals(False)
 
         # Update ROI spinbox ranges for this video's frame size
+        self._roi_x_spin.setMaximum(session.vm.width)
+        self._roi_y_spin.setMaximum(session.vm.height)
         self._roi_w_spin.setMaximum(session.vm.width)
         self._roi_h_spin.setMaximum(session.vm.height)
         if session.crop_roi is not None:
             roi = session.crop_roi
+            self._roi_x_spin.blockSignals(True)
+            self._roi_y_spin.blockSignals(True)
             self._roi_w_spin.blockSignals(True)
             self._roi_h_spin.blockSignals(True)
+            self._roi_x_spin.setValue(roi.x)
+            self._roi_y_spin.setValue(roi.y)
             self._roi_w_spin.setValue(roi.w)
             self._roi_h_spin.setValue(roi.h)
+            self._roi_x_spin.blockSignals(False)
+            self._roi_y_spin.blockSignals(False)
             self._roi_w_spin.blockSignals(False)
             self._roi_h_spin.blockSignals(False)
 
@@ -901,10 +908,16 @@ class MainWindow(QMainWindow):
         """Persist ROIs and refresh canvas when a crop ROI changes."""
         self.model.save_rois()
         if roi is not None:
+            self._roi_x_spin.blockSignals(True)
+            self._roi_y_spin.blockSignals(True)
             self._roi_w_spin.blockSignals(True)
             self._roi_h_spin.blockSignals(True)
+            self._roi_x_spin.setValue(roi.x)
+            self._roi_y_spin.setValue(roi.y)
             self._roi_w_spin.setValue(roi.w)
             self._roi_h_spin.setValue(roi.h)
+            self._roi_x_spin.blockSignals(False)
+            self._roi_y_spin.blockSignals(False)
             self._roi_w_spin.blockSignals(False)
             self._roi_h_spin.blockSignals(False)
         self._refresh_canvas()
@@ -964,24 +977,23 @@ class MainWindow(QMainWindow):
     # ======================================================================
 
     def _auto_mark_review_edited(self) -> bool:
-        """Mark the current review frame EDITED if it has SAM2 prompts.
+        """Auto-accept the current review frame if it has SAM2 edits.
 
-        Called before navigation so that edited frames are removed from the
-        pending list and won't be revisited.  Returns True if a frame was
-        marked (and removed from the nav list).
+        Called before navigation so that edited frames are saved and
+        removed from the pending list.  Returns True if a frame was
+        accepted (and removed from the nav list).
         """
+        if self._curator is None:
+            return False
         session = self.model.active_session
-        if session is None or not session.review_mode or session.review is None:
+        if session is None:
             return False
         fi = session.current_frame_index
         if fi is None:
             return False
-        fs = session.sam2_frame_states.get(fi)
-        if fs is not None and (fs.pos_points or fs.neg_points or fs.box is not None):
-            if session.review.curation_of(fi) == CurationStatus.PENDING:
-                session.set_curation(fi, CurationStatus.EDITED)
-                self._update_review_info()
-                return True
+        if self._curator.auto_accept_if_edited(fi):
+            self._update_review_info()
+            return True
         return False
 
     def _prev_frame(self) -> None:
@@ -1044,80 +1056,73 @@ class MainWindow(QMainWindow):
 
     def _mark_dirty(self) -> None:
         """Record that the currently displayed frame may need saving."""
+        # Flush any pending dirty frame before recording a new one,
+        # so rapid navigation doesn't lose intermediate edits.
+        if self._dirty_fi is not None:
+            self._save_timer.stop()
+            self._do_save_frame(self._dirty_fi)
+            self._dirty_fi = None
         if self._last_displayed_fi is not None:
             self._dirty_fi = self._last_displayed_fi
             self._save_timer.start()
 
     def _flush_dirty_frame(self) -> None:
-        """Write the dirty frame to disk on a background thread (timer callback)."""
+        """Write the dirty frame to disk (timer callback)."""
         fi = self._dirty_fi
         self._dirty_fi = None
         if fi is None:
             return
-        self._do_save_frame(fi, block=False)
+        self._do_save_frame(fi)
 
     def _save_prompted_frame(self, fi: int | None = None) -> None:
-        """Immediately export a frame to dataset (blocks until complete).
+        """Immediately export a frame to dataset.
 
         Used at close, session switch, and explicit list-item clicks.
         """
         self._save_timer.stop()
         self._dirty_fi = None
-        # Wait for any in-flight background save to finish first
-        self._wait_save_worker()
         if fi is None:
             fi = self._last_displayed_fi
         if fi is None:
             return
 
-        # In review mode, auto-mark frames with SAM2 edits as EDITED
-        # so the user doesn't have to manually press Y after editing.
-        session = self.model.active_session
-        if session is not None and session.review_mode and session.review is not None:
-            fs = session.sam2_frame_states.get(fi)
-            if fs is not None and (fs.pos_points or fs.neg_points or fs.box is not None):
-                if session.review.curation_of(fi) == CurationStatus.PENDING:
-                    session.set_curation(fi, CurationStatus.EDITED)
-                    self._update_review_info()
-                    self._update_selected_border()
+        # In review mode, auto-accept frames with SAM2 edits
+        if self._curator is not None and self._curator.auto_accept_if_edited(fi):
+            self._update_review_info()
+            self._update_selected_border()
+            return
 
-        self._do_save_frame(fi, block=True)
+        self._do_save_frame(fi)
 
-    def _do_save_frame(self, fi: int, *, block: bool) -> None:
-        """Gather args and save — synchronously if *block*, else via _SaveWorker.
+    def _do_save_frame(self, fi: int) -> None:
+        """Save a user-prompted frame to the dataset.
 
-        In review mode, only frames with SAM2 prompts (user-edited) are saved.
-        Prediction-only frames (no prompts) are skipped.
+        Normal mode only — review saves go through FrameCurator.
+        Only saves frames with user prompts (skips propagated-only).
         """
         session = self.model.active_session
         if session is None:
             return
+        if session.review_mode:
+            return  # review saves go through FrameCurator
         fs = session.sam2_frame_states.get(fi)
         if fs is None or fs.current_mask is None:
             return
-        if not fs.pos_points and not fs.neg_points and fs.box is None:
+        if not fs.has_user_prompts:
             return
         frame = session.vm.get_frame(fi)
         if frame is None:
             return
         roi = session.crop_roi
 
-        if block:
-            self._wait_save_worker()
-            self.dataset.save_frame(fi, session.video_path, frame, fs.current_mask, roi)
-        else:
-            # Wait for previous background save before starting a new one
-            self._wait_save_worker()
-            self._save_worker = _SaveWorker(
-                self.dataset, fi, session.video_path, frame, fs.current_mask, roi
-            )
-            self._save_worker.start()
+        # Auto-add to selected frames when saving to dataset
+        session.select_frame(fi)
+        self.dataset.save_frame(fi, session.video_path, frame, fs.current_mask, roi)
 
-    def _wait_save_worker(self) -> None:
-        """Block until any in-flight _SaveWorker finishes."""
-        if self._save_worker is not None:
-            self._save_worker.wait()
-            self._save_worker = None
+        # Mask is now persisted — clean up SAM2 state so revisiting
+        # shows the dataset mask (red) instead of a stale SAM2 overlay.
+        session.sam2_frame_states.pop(fi, None)
+        self._remove_from_prop_list(fi)
 
     def _decode_current_frame(self) -> None:
         session = self.model.active_session
@@ -1188,10 +1193,34 @@ class MainWindow(QMainWindow):
         session = self.model.active_session
         if session is None:
             return
-        if session.deselect_frame(frame_index):
-            self.statusBar().showMessage(
-                f"Removed frame {frame_index + 1} from selected frames", 2000
-            )
+        # Remove from list widget directly to preserve scroll position,
+        # then update session with signal blocked to avoid a full rebuild.
+        next_fi = None
+        for i in range(self.stack_list.count()):
+            item = self.stack_list.item(i)
+            widget = self.stack_list.itemWidget(item)
+            if isinstance(widget, FrameListItem) and widget.frame_index == frame_index:
+                self.stack_list.blockSignals(True)
+                self.stack_list.takeItem(i)
+                # Pick the item now at the same index (next), or last item
+                row = min(i, self.stack_list.count() - 1)
+                if row >= 0:
+                    nxt = self.stack_list.item(row)
+                    nw = self.stack_list.itemWidget(nxt)
+                    if isinstance(nw, FrameListItem):
+                        next_fi = nw.frame_index
+                    self.stack_list.setCurrentRow(row)
+                self.stack_list.blockSignals(False)
+                break
+        session.selected_frames_changed.disconnect(self._refresh_selected_list)
+        session.deselect_frame(frame_index)
+        session.selected_frames_changed.connect(self._refresh_selected_list)
+        # Navigate to the next highlighted item
+        if next_fi is not None:
+            session.navigate_to_frame(next_fi)
+        self.statusBar().showMessage(
+            f"Removed frame {frame_index + 1} from selected frames", 2000
+        )
 
     def _on_selected_frames_toggle(self, state: int) -> None:
         session = self.model.active_session
@@ -1249,6 +1278,23 @@ class MainWindow(QMainWindow):
             self.ann_polygon_hint.setVisible(False)
         else:
             self.restore_default_tool()
+
+    def _on_roi_xy_changed(self) -> None:
+        session = self.model.active_session
+        if session is None or session.crop_roi is None:
+            return
+        x = self._roi_x_spin.value()
+        y = self._roi_y_spin.value()
+        old = session.crop_roi
+        roi = build_clamped_roi(
+            session.vm.width,
+            session.vm.height,
+            x + old.w // 2,
+            y + old.h // 2,
+            old.w,
+            old.h,
+        )
+        session.set_crop_roi(roi)
 
     def _on_roi_w_changed(self) -> None:
         w = self._roi_w_spin.value()
@@ -1444,8 +1490,10 @@ class MainWindow(QMainWindow):
     # Canvas refresh
     # ======================================================================
 
-    _MASK_COLOR_LABEL = QColor(255, 0, 0)       # red — user labels
-    _MASK_COLOR_PREDICTION = QColor(0, 120, 255)  # blue — predictions
+    _CONTEXT_COLORS = {
+        "label": QColor(255, 0, 0),       # red — accepted / user-owned
+        "prediction": QColor(0, 120, 255),  # blue — proposed / unreviewed
+    }
 
     def _refresh_canvas(self) -> None:
         session = self.model.active_session
@@ -1457,30 +1505,15 @@ class MainWindow(QMainWindow):
 
         sam2_fs = session.get_or_create_frame_state(fi)
 
-        # Resolve which mask to display and its colour.
-        #  1. SAM2-generated mask (current_mask in memory) — always wins
-        #  2. Review + labeled dataset mask (edited frame saved to disk)
-        #  3. Review + prediction mask from LRU cache (blue)
-        #  4. Normal mode → dataset mask from disk (red)
-        # Only SAM2 masks live in sam2_fs.current_mask; prediction and
-        # dataset masks are passed via display_mask so they never pollute
-        # the frame state cache.
-        display_mask = None
-        in_review = session.review_mode and session.review is not None
-
-        if sam2_fs.current_mask is not None:
-            # SAM2-generated or user-edited mask (live in memory)
-            mask_color = self._MASK_COLOR_LABEL
-        elif in_review and self.dataset.has_frame(fi, session.video_path):
-            # Frame was edited and saved to labeled dataset — show that mask
-            display_mask = self.dataset.load_mask(fi, session.video_path)
-            mask_color = self._MASK_COLOR_LABEL
-        elif in_review and session.review is not None:
-            display_mask = session.review.load_mask(fi)
-            mask_color = self._MASK_COLOR_PREDICTION
+        # Resolve mask display via curator
+        if self._curator is not None:
+            di = self._curator.resolve_display(fi)
         else:
-            display_mask = self.dataset.load_mask(fi, session.video_path)
-            mask_color = self._MASK_COLOR_LABEL
+            di = DisplayInfo()
+        display_mask = di.mask
+        mask_color = self._CONTEXT_COLORS[di.mask_context]
+        background_mask = di.background_mask
+        background_mask_color = self._CONTEXT_COLORS[di.background_context]
 
         polygon_verts = (
             self._active_tool.polygon_in_progress if self._active_tool else None
@@ -1493,6 +1526,8 @@ class MainWindow(QMainWindow):
             sam_mask_alpha=self.model.viz.sam_mask_alpha,
             mask_color=mask_color,
             display_mask=display_mask,
+            background_mask=background_mask,
+            background_mask_color=background_mask_color,
             annotations=session.annotations
             if self.model.viz.show_annotations
             else None,
@@ -1564,6 +1599,9 @@ class MainWindow(QMainWindow):
             self.btn_sam2.setEnabled(False)
 
     def _on_sam2_loaded(self, pred) -> None:
+        if self._sam2_worker is not None:
+            self._sam2_worker.wait()
+            self._sam2_worker = None
         if self._sam2_loading_dialog is not None:
             self._sam2_loading_dialog.close()
             self._sam2_loading_dialog = None
@@ -1574,6 +1612,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("SAM2 ready", 3000)
 
     def _on_sam2_load_error(self, err: str) -> None:
+        if self._sam2_worker is not None:
+            self._sam2_worker.wait()
+            self._sam2_worker = None
         if self._sam2_loading_dialog is not None:
             self._sam2_loading_dialog.close()
             self._sam2_loading_dialog = None
@@ -1602,11 +1643,15 @@ class MainWindow(QMainWindow):
 
         fs = session.get_or_create_frame_state(fi)
 
-        try:
-            box = np.array(fs.box) if fs.box is not None else None
-            pos_points = np.array(fs.pos_points) if fs.pos_points else None
-            neg_points = np.array(fs.neg_points) if fs.neg_points else None
+        box = np.array(fs.box) if fs.box is not None else None
+        pos_points = np.array(fs.pos_points) if fs.pos_points else None
+        neg_points = np.array(fs.neg_points) if fs.neg_points else None
 
+        # No prompts — keep existing mask (e.g. from propagation)
+        if box is None and pos_points is None and neg_points is None:
+            return
+
+        try:
             mask = self.model.sam2_predictor.predict_frame(
                 fi,
                 box=box,
@@ -1624,42 +1669,27 @@ class MainWindow(QMainWindow):
         if session is None:
             return
         fi = session.current_frame_index
-        if fi is not None:
-            # Set an explicit empty mask so the prediction mask doesn't reload
-            fs = session.get_or_create_frame_state(fi)
-            fs.current_mask = np.zeros(
-                (session.vm.height, session.vm.width), dtype=np.float32
-            )
-            fs.pos_points = []
-            fs.neg_points = []
-            fs.box = None
-            if session.review_mode:
-                # "No tongue here" — save empty mask to dataset and mark reviewed
-                if session.review is not None:
-                    session.review.mark_false_positive(fi)
-                session.set_curation(fi, CurationStatus.EDITED)
-                frame = session.vm.get_frame(fi)
-                if frame is not None:
-                    self.dataset.save_frame(
-                        fi, session.video_path, frame, None, session.crop_roi
-                    )
-                self._update_review_info()
-                self._update_selected_border()
-                session.next_pending_frame()
-            else:
-                self.dataset.clear_mask(fi, session.video_path)
-            self._refresh_canvas()
+        if fi is None:
+            return
+        # Curator handles review + propagated curation (Y/N/C workflow)
+        if self._curator is not None and self._curator.curation_clear(fi):
+            return
+        # Normal mode: clear prompts and mask (not a curation action)
+        fs = session.get_or_create_frame_state(fi)
+        fs.current_mask = np.zeros(
+            (session.vm.height, session.vm.width), dtype=np.float32
+        )
+        fs.pos_points = []
+        fs.neg_points = []
+        fs.box = None
+        self.dataset.clear_mask(fi, session.video_path)
+        self._refresh_canvas()
 
     def _sam2_clear_propagated(self) -> None:
         session = self.model.active_session
         if session is None:
             return
-        cleared = session.clear_all_propagated()
-        if not session.review_mode:
-            self.dataset.blockSignals(True)
-            for fi in cleared:
-                self.dataset.remove_frame(fi, session.video_path)
-            self.dataset.blockSignals(False)
+        session.clear_all_propagated()
         self._refresh_sam2_prop_list()
         self._refresh_canvas()
 
@@ -1689,33 +1719,14 @@ class MainWindow(QMainWindow):
 
     def _sam2_add_propagated_to_labeled(self) -> None:
         session = self.model.active_session
-        if session is None:
+        if session is None or self._curator is None:
             return
-        if session.review_mode:
-            self.statusBar().showMessage(
-                "Use 'Export Accepted to Dataset' in the Review tab", 3000
-            )
-            return
-
-        propagated_frames = session.frames_with_masks()
-        if not propagated_frames:
+        exported, added = self._curator.accept_all_propagated()
+        if exported == 0 and added == 0:
             self.statusBar().showMessage("No propagated frames to accept", 2000)
             return
 
-        roi = session.crop_roi
-        added = 0
-        exported = 0
-        for fi in propagated_frames:
-            if session.select_frame(fi):
-                added += 1
-            fs = session.sam2_frame_states.get(fi)
-            if fs is not None and fs.current_mask is not None:
-                frame = session.vm.get_frame(fi)
-                if frame is not None and self.dataset.save_frame(
-                    fi, session.video_path, frame, fs.current_mask, roi
-                ):
-                    exported += 1
-
+        self._refresh_sam2_prop_list()
         self.statusBar().showMessage(
             f"Exported {exported} frames, added {added} to selected frames", 3000
         )
@@ -1732,60 +1743,29 @@ class MainWindow(QMainWindow):
         if fi is None:
             return
 
-        fs = session.get_or_create_frame_state(fi)
-        if not fs.pos_points:
-            QMessageBox.warning(self, "SAM2", "Add at least one positive point first")
+        fs = session.sam2_frame_states.get(fi)
+        seed_mask = fs.current_mask if fs is not None else None
+
+        # Fall back to dataset mask if SAM2 state was cleaned up after save
+        if seed_mask is None:
+            seed_mask = self.dataset.load_mask(fi, session.video_path)
+
+        if seed_mask is None:
+            QMessageBox.warning(self, "SAM2", "No mask on current frame to propagate from")
             return
-        if fs.current_mask is None:
-            QMessageBox.warning(self, "SAM2", "Run prediction on seed frame first")
-            return
+
+        # Clear old propagated masks (keep frames with user prompts)
+        for old_fi, old_fs in list(session.sam2_frame_states.items()):
+            if old_fi != fi and not old_fs.has_user_prompts:
+                old_fs.current_mask = None
 
         job = PropagateJob(
             predictor=self.model.sam2_predictor,
             video_path=session.video_path,
             seed_fi=fi,
-            seed_mask=fs.current_mask,
+            seed_mask=seed_mask,
             max_frames=self.sam2_max_frames_spin.value(),
-        )
-        self._start_batch(job)
-
-    def _sam2_refresh_all_predictions(self) -> None:
-        if self.model.sam2_predictor is None:
-            QMessageBox.warning(self, "SAM2", "Enable SAM2 first.")
-            return
-
-        session = self.model.active_session
-        if session is None:
-            return
-
-        stack = sorted(session.selected_frames)
-        if not stack:
-            QMessageBox.information(self, "SAM2", "Label stack is empty.")
-            return
-
-        frames = [
-            (fi, session.sam2_frame_states[fi])
-            for fi in stack
-            if fi in session.sam2_frame_states
-            and (
-                session.sam2_frame_states[fi].pos_points
-                or session.sam2_frame_states[fi].neg_points
-                or session.sam2_frame_states[fi].box is not None
-            )
-        ]
-
-        if not frames:
-            QMessageBox.information(
-                self,
-                "SAM2",
-                "No selected frames have stored SAM2 prompts.",
-            )
-            return
-
-        job = RefreshJob(
-            predictor=self.model.sam2_predictor,
-            video_path=session.video_path,
-            frames=frames,
+            quality_threshold=self.sam2_quality_spin.value(),
         )
         self._start_batch(job)
 
@@ -1802,6 +1782,30 @@ class MainWindow(QMainWindow):
                 self.sam2_prop_list.addItem(item)
                 self.sam2_prop_list.setItemWidget(item, widget)
         self.sam2_prop_list.blockSignals(False)
+
+    def _remove_from_prop_list(self, fi: int) -> int | None:
+        """Remove a single frame from the propagated list without rebuilding.
+
+        Returns the frame index of the new current item (next, or previous
+        if the removed item was last), or None if the list is now empty.
+        """
+        next_fi = None
+        self.sam2_prop_list.blockSignals(True)
+        for i in range(self.sam2_prop_list.count()):
+            item = self.sam2_prop_list.item(i)
+            widget = self.sam2_prop_list.itemWidget(item)
+            if isinstance(widget, FrameListItem) and widget.frame_index == fi:
+                self.sam2_prop_list.takeItem(i)
+                row = min(i, self.sam2_prop_list.count() - 1)
+                if row >= 0:
+                    nxt = self.sam2_prop_list.item(row)
+                    nw = self.sam2_prop_list.itemWidget(nxt)
+                    if isinstance(nw, FrameListItem):
+                        next_fi = nw.frame_index
+                    self.sam2_prop_list.setCurrentRow(row)
+                break
+        self.sam2_prop_list.blockSignals(False)
+        return next_fi
 
     def _on_prop_item_selected(self, current: QListWidgetItem | None, previous: QListWidgetItem | None) -> None:
         if current is None:
@@ -1822,8 +1826,10 @@ class MainWindow(QMainWindow):
         if session is None:
             return
         if session.delete_frame_state(frame_index):
-            if not session.review_mode:
-                self.dataset.remove_frame(frame_index, session.video_path)
+            next_fi = self._remove_from_prop_list(frame_index)
+            if next_fi is not None:
+                session.navigate_to_frame(next_fi)
+            self._refresh_canvas()
             self.statusBar().showMessage(f"Removed SAM2 frame {frame_index + 1}", 2000)
 
     def _on_sam_show_points_toggled(self, checked: bool) -> None:
@@ -1840,17 +1846,15 @@ class MainWindow(QMainWindow):
     # Batch worker helpers
     # ======================================================================
 
-    def _start_batch(self, job: PropagateJob | RefreshJob | ExportJob | ReviewExportJob) -> None:
+    def _start_batch(self, job: PropagateJob) -> None:
         """Launch a BatchWorker with a modal progress dialog."""
         if self._batch_worker is not None:
             QMessageBox.warning(self, "Busy", "A batch operation is already running.")
             return
 
-        self._batch_job_type = type(job)
         self._batch_worker = BatchWorker(job)
         self._batch_worker.progress.connect(self._on_batch_progress)
         self._batch_worker.mask_ready.connect(self._on_mask_ready)
-        self._batch_worker.frame_ready.connect(self._on_frame_ready)
         self._batch_worker.finished.connect(self._on_batch_finished)
         self._batch_worker.error.connect(self._on_batch_error)
 
@@ -1874,83 +1878,23 @@ class MainWindow(QMainWindow):
             self._batch_progress.setValue(current)
 
     def _on_mask_ready(self, fi: int, mask: NDArray | None) -> None:
-        """Handle a mask produced by propagation or refresh."""
+        """Handle a mask produced by propagation."""
         session = self.model.active_session
         if session is None:
             return
+
+        # Don't overwrite frames that have user prompts —
+        # those are authoritative and already in the dataset.
+        fs = session.sam2_frame_states.get(fi)
+        if fs is not None and fs.has_user_prompts:
+            return
+
         session.set_frame_mask(fi, mask)
 
-        # For refresh jobs, also save the frame to the dataset
-        if self._batch_job_type is RefreshJob and not session.review_mode:
-            roi = session.crop_roi
-            frame = session.vm.get_frame(fi)
-            if frame is not None:
-                self.dataset.save_frame(fi, session.video_path, frame, mask, roi)
-
-    def _on_frame_ready(
-        self, fi: int, frame_bgr: NDArray, mask: NDArray | None, roi: CropROI | None
-    ) -> None:
-        """Handle a frame read by the export worker — write to disk on main thread."""
-        session = self.model.active_session
-        if session is None:
-            return
-        # Allow writes from ReviewExportJob, block other review-mode writes
-        if session.review_mode and self._batch_job_type is not ReviewExportJob:
-            return
-        self.dataset.save_frame(fi, session.video_path, frame_bgr, mask, roi)
-
     def _on_batch_finished(self, count: int) -> None:
-        job_type = self._batch_job_type
         self._cleanup_batch()
-
-        if job_type is PropagateJob:
-            self._refresh_sam2_prop_list()
-            self.statusBar().showMessage(f"Propagated {count} frames", 5000)
-        elif job_type is RefreshJob:
-            session = self.model.active_session
-            if session is not None:
-                fi_now = session.current_frame_index
-                if fi_now is not None:
-                    self._refresh_canvas()
-            self.statusBar().showMessage(f"Refreshed {count} predictions", 5000)
-        elif job_type is ExportJob:
-            self.dataset.update_metadata(
-                self.model.collect_rois(), self.model.collect_annotations()
-            )
-            total_count = self.dataset.frame_count()
-            ann_count = sum(len(v) for v in self.model.collect_annotations().values())
-            roi_count = len(self.model.collect_rois())
-            self.statusBar().showMessage(
-                f"Exported {count} frames to labeled-data/", 5000
-            )
-            QMessageBox.information(
-                self,
-                "Export Complete",
-                f"Exported dataset to: labeled-data/\n\n"
-                f"- Processed: {count} frames\n"
-                f"- Total frames in dataset: {total_count}\n"
-                f"- Annotations exported: {ann_count}\n"
-                f"- ROIs exported: {roi_count}",
-            )
-        elif job_type is ReviewExportJob:
-            self.dataset.update_metadata(
-                self.model.collect_rois(), self.model.collect_annotations()
-            )
-            # Tag false positives in export.json for training prioritization
-            session = self.model.active_session
-            if session is not None and session.review is not None:
-                fp_indices = sorted(session.review.false_positives)
-                if fp_indices:
-                    self.dataset.tag_false_positives(fp_indices, session.video_path)
-            self.statusBar().showMessage(
-                f"Exported {count} reviewed frames to labeled-data/", 5000
-            )
-            QMessageBox.information(
-                self,
-                "Export Complete",
-                f"Exported {count} reviewed frames to labeled-data/",
-            )
-
+        self._refresh_sam2_prop_list()
+        self.statusBar().showMessage(f"Propagated {count} frames", 5000)
     def _on_batch_error(self, msg: str) -> None:
         self._cleanup_batch()
         QMessageBox.warning(self, "Batch Error", msg)
@@ -1960,36 +1904,13 @@ class MainWindow(QMainWindow):
         if self._batch_progress is not None:
             self._batch_progress.close()
             self._batch_progress = None
-        self._batch_worker = None
-        self._batch_job_type = None
+        if self._batch_worker is not None:
+            self._batch_worker.wait()
+            self._batch_worker = None
 
     # ======================================================================
     # Export
     # ======================================================================
-
-    def _export_dataset(self) -> None:
-        session = self.model.active_session
-        if session is None:
-            return
-        if session.review_mode:
-            self.statusBar().showMessage(
-                "Use 'Export Accepted to Dataset' in the Review tab", 3000
-            )
-            return
-
-        stack = sorted(session.selected_frames)
-        if not stack:
-            QMessageBox.information(self, "Export", "No frames in selected frames.")
-            return
-
-        job = ExportJob(
-            video_path=session.video_path,
-            frame_indices=stack,
-            frame_states=session.sam2_frame_states,
-            crop_roi=session.crop_roi,
-            dataset=self.dataset,
-        )
-        self._start_batch(job)
 
     # ======================================================================
     # Prediction review
@@ -2078,65 +1999,77 @@ class MainWindow(QMainWindow):
             session.set_review_mode(bool(state))
             self._update_review_info()
 
-    def _review_accept(self) -> None:
+    def _on_only_propagated_toggled(self, state: int) -> None:
         session = self.model.active_session
-        if session is None or not session.review_mode:
-            return
-        fi = session.current_frame_index
-        if fi is None:
-            return
-        # If user has edited the mask with SAM2, mark as EDITED
-        fs = session.sam2_frame_states.get(fi)
-        has_sam2_edits = fs is not None and (
-            fs.pos_points or fs.neg_points or fs.box is not None
-        )
-        status = CurationStatus.EDITED if has_sam2_edits else CurationStatus.ACCEPTED
-        session.set_curation(fi, status)
+        if session is not None:
+            if not session.set_only_propagated(bool(state)):
+                self.only_propagated_cb.blockSignals(True)
+                self.only_propagated_cb.setChecked(False)
+                self.only_propagated_cb.blockSignals(False)
+                self.statusBar().showMessage("No propagated frames", 2000)
+
+    def _on_curated(self, fi: int, action: str) -> None:
+        """Refresh all curation-affected UI after curator processes Y/N/C."""
+        self._remove_from_prop_list(fi)
         self._update_review_info()
         self._update_selected_border()
-        session.next_pending_frame()
+        self._refresh_canvas()
+
+    def _review_accept(self) -> None:
+        session = self.model.active_session
+        if session is None or self._curator is None:
+            return
+        fi = session.current_frame_index
+        if fi is not None:
+            self._curator.curation_accept(fi)
 
     def _review_reject(self) -> None:
         session = self.model.active_session
-        if session is None or not session.review_mode:
+        if session is None or self._curator is None:
             return
         fi = session.current_frame_index
-        if fi is None:
-            return
-        session.set_curation(fi, CurationStatus.REJECTED)
-        self._update_review_info()
-        self._update_selected_border()
-        session.next_pending_frame()
+        if fi is not None:
+            self._curator.curation_reject(fi)
 
     def _review_accept_all_unflagged(self) -> None:
         session = self.model.active_session
         if session is None or session.review is None:
             return
+        # Snapshot accepted frames before bulk accept to find newly accepted
+        prev_accepted = {
+            fi for fi, s in session.review.curation.items()
+            if s in (CurationStatus.ACCEPTED, CurationStatus.EDITED)
+        }
         count = session.review.accept_all_unflagged()
+        # Add newly accepted frames to selected list
+        for fi, s in session.review.curation.items():
+            if s in (CurationStatus.ACCEPTED, CurationStatus.EDITED) and fi not in prev_accepted:
+                session.select_frame(fi)
         session.curation_changed.emit()
         self._update_review_info()
         self._update_selected_border()
         self.statusBar().showMessage(f"Accepted {count} unflagged frames", 3000)
 
-    def _review_export_accepted(self) -> None:
+    def _review_reject_remaining(self) -> None:
         session = self.model.active_session
-        if session is None or session.review is None:
+        if session is None or session.review is None or self._curator is None:
             return
-
-        accepted = session.review.accepted_frames()
-        if not accepted:
-            QMessageBox.information(self, "Export", "No accepted frames to export.")
+        pending = session.review.pending_indices
+        if not pending:
+            self.statusBar().showMessage("No pending frames to reject", 2000)
             return
-
-        job = ReviewExportJob(
-            video_path=session.video_path,
-            entries=accepted,
-            frame_states=dict(session.sam2_frame_states),
-            crop_roi=session.crop_roi,
-            review=session.review,
-            dataset=self.dataset,
+        reply = QMessageBox.question(
+            self,
+            "Reject Remaining",
+            f"Reject {len(pending)} remaining pending frames?",
         )
-        self._start_batch(job)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        count = self._curator.reject_all_pending()
+        session.rebuild_nav_indices()
+        self._update_review_info()
+        self._update_selected_border()
+        self.statusBar().showMessage(f"Rejected {count} frames", 3000)
 
     def _review_next_flagged(self) -> None:
         session = self.model.active_session
@@ -2228,6 +2161,9 @@ class MainWindow(QMainWindow):
             self._batch_worker.cancel()
             self._batch_worker.wait()
             self._cleanup_batch()
+        if self._sam2_worker is not None:
+            self._sam2_worker.wait()
+            self._sam2_worker = None
         self._save_prompted_frame()
         self.model.save_workspace()
         self.model.save_rois()

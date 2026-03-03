@@ -42,6 +42,8 @@ class DatasetStore(QObject):
         self._export_json = root / "export.json"
         # In-memory index of frame IDs currently on disk
         self._index: set[str] = self._load_index()
+        # Deferred metadata for batch saves
+        self._pending_export_frames: dict[str, tuple[str, int, CropROI | None]] = {}
 
     # ------------------------------------------------------------------
     # Public API
@@ -74,12 +76,18 @@ class DatasetStore(QObject):
         frame_bgr: np.ndarray,
         mask: np.ndarray | None,
         roi: CropROI | None = None,
+        *,
+        defer_metadata: bool = False,
     ) -> bool:
         """Write one frame + mask to the dataset. Idempotent. Returns True on success.
 
         Images and masks are saved at full-frame resolution.  ROI cropping
         is deferred to training and inference time so that changing the ROI
         never invalidates data already on disk.
+
+        When *defer_metadata* is True, the in-memory index is updated but
+        default.txt and export.json are NOT flushed — call
+        :meth:`flush_metadata` once after the batch.
         """
         try:
             for d in [
@@ -111,12 +119,14 @@ class DatasetStore(QObject):
             seg_obj_path = self._seg_obj_dir / f"{frame_id}.png"
             shutil.copy(seg_class_path, seg_obj_path)
 
-            # Update in-memory index + default.txt
+            # Update in-memory index (always)
             self._index.add(frame_id)
-            self._flush_index()
+            self._pending_export_frames[frame_id] = (video_path, frame_idx, roi)
 
-            # Update export.json
-            self._update_export_json_frame(frame_id, video_path, frame_idx, roi)
+            if not defer_metadata:
+                self._flush_index()
+                self._update_export_json_frame(frame_id, video_path, frame_idx, roi)
+                self._pending_export_frames.pop(frame_id, None)
 
             self.frame_saved.emit(frame_idx, video_path)
             return True
@@ -125,6 +135,32 @@ class DatasetStore(QObject):
             print(f"Failed to export frame {frame_idx}: {e}")
             traceback.print_exc()
             return False
+
+    def flush_metadata(self) -> None:
+        """Flush deferred index and export.json writes after a batch save."""
+        if not self._pending_export_frames:
+            return
+        self._flush_index()
+        # Batch-update export.json: read once, update all, write once
+        export_data: dict = {"frames": {}, "rois": {}, "annotations": {}}
+        if self._export_json.exists():
+            try:
+                export_data = json.loads(self._export_json.read_text(encoding="utf-8"))
+                export_data.setdefault("frames", {})
+                export_data.setdefault("rois", {})
+                export_data.setdefault("annotations", {})
+            except Exception:
+                pass
+        for frame_id, (video_path, frame_idx, roi) in self._pending_export_frames.items():
+            rel_video = os.path.relpath(video_path)
+            export_data["frames"][frame_id] = {
+                "video": rel_video,
+                "frame_index": frame_idx,
+            }
+            if roi is not None:
+                export_data["rois"][rel_video] = roi.model_dump()
+        self._atomic_write_json(self._export_json, export_data)
+        self._pending_export_frames.clear()
 
     def remove_frame(self, frame_idx: int, video_path: str) -> None:
         """Remove a frame from the dataset and clean up all associated files."""

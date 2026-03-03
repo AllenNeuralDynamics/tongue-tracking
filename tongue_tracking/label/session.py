@@ -186,6 +186,7 @@ class VideoSession(QObject):
         self._subsampled_indices: list[int] = list(range(self._vm.total_frames))
         self._current_frame_pos: int = 0
         self._only_selected_frames: bool = False
+        self._only_propagated: bool = False
 
         # Selected frames (sorted frame indices marked for export)
         self._selected_frames: list[int] = []
@@ -237,6 +238,10 @@ class VideoSession(QObject):
         return self._only_selected_frames
 
     @property
+    def only_propagated(self) -> bool:
+        return self._only_propagated
+
+    @property
     def selected_frames(self) -> list[int]:
         return self._selected_frames
 
@@ -283,6 +288,8 @@ class VideoSession(QObject):
         self._review_mode = True
         if self._crop_roi is None and self._review.roi is not None:
             self.set_crop_roi(CropROI(**self._review.roi))
+        elif self._crop_roi is not None and self._review.roi is None:
+            self._review.backfill_roi(self._crop_roi.model_dump())
         self.rebuild_nav_indices()
         return len(self._review.frame_indices)
 
@@ -392,6 +399,17 @@ class VideoSession(QObject):
         if enabled and not self._selected_frames:
             return False
         self._only_selected_frames = enabled
+        self.rebuild_nav_indices()
+        return True
+
+    def set_only_propagated(self, enabled: bool) -> bool:
+        """Toggle navigation to only propagated frames (frames with SAM2 masks).
+
+        Returns False if enabling with no propagated frames.
+        """
+        if enabled and not self.frames_with_masks():
+            return False
+        self._only_propagated = enabled
         self.rebuild_nav_indices()
         return True
 
@@ -524,6 +542,10 @@ class VideoSession(QObject):
             for i, pt in enumerate(pts_list):
                 if math.sqrt((x - pt[0]) ** 2 + (y - pt[1]) ** 2) < threshold:
                     pts_list.pop(i)
+                    # If no prompts remain, clear the entire SAM2 state
+                    if not fs.has_user_prompts:
+                        fs.current_mask = None
+                        fs.box = None
                     after = self._snapshot(fi)
                     self._undo_mgr.record(UndoEntry(fi, before, after))
                     self.sam2_frame_updated.emit(fi)
@@ -614,7 +636,7 @@ class VideoSession(QObject):
         return sorted(
             fi
             for fi, fs in self._sam2_frame_states.items()
-            if fs.pos_points or fs.neg_points or fs.box is not None
+            if fs.has_user_prompts
         )
 
     # ------------------------------------------------------------------
@@ -635,6 +657,8 @@ class VideoSession(QObject):
 
         if self._review_mode and self._review is not None:
             self._subsampled_indices = self._review.filtered_indices()
+        elif self._only_propagated:
+            self._subsampled_indices = self.frames_with_masks()
         elif self._only_selected_frames and self._selected_frames:
             self._subsampled_indices = sorted(self._selected_frames)
         else:

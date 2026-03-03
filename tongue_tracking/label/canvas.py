@@ -87,6 +87,8 @@ class AnnotationCanvas(QGraphicsScene):
         sam_mask_alpha: float = 0.4,
         mask_color: QColor | None = None,
         display_mask: object | None = None,
+        background_mask: object | None = None,
+        background_mask_color: QColor | None = None,
         annotations: list | None = None,
         polygon_in_progress: list | None = None,
         crop_roi=None,
@@ -95,6 +97,8 @@ class AnnotationCanvas(QGraphicsScene):
 
         All coordinates are in scene (= full-frame) pixels.
         *display_mask* overrides ``fs.current_mask`` for rendering when set.
+        *background_mask* is drawn underneath the primary mask (e.g. dataset
+        mask shown alongside a prediction during review).
         """
         self._clear_overlays()
 
@@ -109,6 +113,8 @@ class AnnotationCanvas(QGraphicsScene):
                 sam_mask_alpha,
                 mask_color,
                 display_mask,
+                background_mask,
+                background_mask_color,
             )
 
         if annotations:
@@ -136,6 +142,8 @@ class AnnotationCanvas(QGraphicsScene):
         mask_alpha: float,
         mask_color: QColor | None = None,
         display_mask: object | None = None,
+        background_mask: object | None = None,
+        background_mask_color: QColor | None = None,
     ) -> None:
         # Box (cyan dashed)
         if fs.box is not None:
@@ -170,6 +178,16 @@ class AnnotationCanvas(QGraphicsScene):
                 dot.setPos(nx, ny)  # Position in scene coordinates
                 self._add(dot, _Z_PROMPTS)
 
+        # Background mask (e.g., dataset mask shown alongside prediction)
+        if show_masks and background_mask is not None:
+            alpha = int(mask_alpha * 255)
+            if background_mask_color is not None:
+                bg_color = QColor(background_mask_color)
+                bg_color.setAlpha(alpha)
+            else:
+                bg_color = QColor(255, 0, 0, alpha)
+            self._draw_mask_overlay(np.asarray(background_mask), bg_color)
+
         # Mask overlay — display_mask overrides fs.current_mask when set
         mask = display_mask if display_mask is not None else fs.current_mask
         if show_masks and mask is not None:
@@ -179,7 +197,7 @@ class AnnotationCanvas(QGraphicsScene):
                 color.setAlpha(alpha)
             else:
                 color = QColor(255, 0, 0, alpha)
-            self._draw_mask_overlay(mask, color)
+            self._draw_mask_overlay(np.asarray(mask), color)
 
     def _draw_crop_roi(self, roi) -> None:
         """Draw the crop ROI as a thin yellow rectangle overlay."""

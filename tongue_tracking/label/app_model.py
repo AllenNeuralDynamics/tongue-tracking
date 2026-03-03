@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QObject, Signal
 
 from .io import load_roi_json, save_roi_json
-from .models import Annotation, CropROI, SAM2FrameState
+from .models import Annotation, CropROI
 from .session import VideoSession
 
 if TYPE_CHECKING:
@@ -220,28 +220,12 @@ class AppModel(QObject):
                 "selected_frames": {
                     s.video_path: s.selected_frames for s in self._sessions if s.selected_frames
                 },
-                "sam2_prompts": {},
                 "annotations": {
                     s.video_path: [a.model_dump() for a in s.annotations]
                     for s in self._sessions
                     if s.annotations
                 },
             }
-
-            # Save only frames that have user prompts (skip propagated-only entries)
-            for s in self._sessions:
-                if s.sam2_frame_states:
-                    prompts: dict = {}
-                    for frame_idx, fs in s.sam2_frame_states.items():
-                        if not fs.pos_points and not fs.neg_points and fs.box is None:
-                            continue
-                        prompts[str(frame_idx)] = {
-                            "box": fs.box,
-                            "pos_points": fs.pos_points,
-                            "neg_points": fs.neg_points,
-                        }
-                    if prompts:
-                        data["sam2_prompts"][s.video_path] = prompts
 
             # Save prediction review state
             predictions: dict = {}
@@ -303,7 +287,6 @@ class AppModel(QObject):
             saved_selections = data.get(
                 "selected_frames", data.get("label_stack", {})
             )
-            sam2_prompts = data.get("sam2_prompts", {})
             annotations_data = data.get("annotations", {})
 
             def _find_vp(stored_key: str) -> str | None:
@@ -337,23 +320,6 @@ class AppModel(QObject):
                 if sel is not None:
                     s.set_selected_frames(sel)
 
-                # Restore SAM2 prompts (masks loaded from dataset on demand)
-                prompts = sam2_prompts.get(vp)
-                if prompts is None:
-                    for k, v in sam2_prompts.items():
-                        if _find_vp(k) == vp:
-                            prompts = v
-                            break
-                if prompts is not None:
-                    for frame_idx_str, prompt_dict in prompts.items():
-                        fi = int(frame_idx_str)
-                        fs = SAM2FrameState(
-                            box=prompt_dict.get("box"),
-                            pos_points=prompt_dict.get("pos_points", []),
-                            neg_points=prompt_dict.get("neg_points", []),
-                        )
-                        s.sam2_frame_states[fi] = fs
-
                 # Restore annotations
                 anns = annotations_data.get(vp)
                 if anns is None:
@@ -386,15 +352,6 @@ class AppModel(QObject):
                         # curation so new labels override stale PENDING status.
                         if labeled_frames_fn and s.review is not None:
                             s.review.mark_labeled(labeled_frames_fn(vp))
-                        # Also mark review frames with SAM2 prompts as EDITED
-                        # (prompts mean the user interacted with the frame).
-                        if s.review is not None:
-                            prompted_fis = {
-                                fi for fi, fs in s.sam2_frame_states.items()
-                                if fs.pos_points or fs.neg_points or fs.box is not None
-                            }
-                            if prompted_fis:
-                                s.review.mark_labeled(prompted_fis)
                         # Rebuild nav — curation changes may exclude frames
                         # from the filtered view (e.g. "pending" filter).
                         s.rebuild_nav_indices()

@@ -1,7 +1,7 @@
 """PredictionReview: domain logic for curating inference predictions.
 
 Pure Python — no Qt, no signals, no torch.  Reads prediction mask PNGs
-and export.json but never writes to the predictions directory.
+and export.json; may backfill missing ROI data into the predictions directory.
 """
 
 from __future__ import annotations
@@ -62,6 +62,19 @@ class PredictionReview:
         # Store video path from predictions
         first_frame = next(iter(self.frames.values()), None)
         self.video_path: str = first_frame["video"] if first_frame else ""
+
+    def backfill_roi(self, roi: dict) -> None:
+        """Write a missing ROI into the predictions export.json."""
+        if self.roi is not None:
+            return  # already has one
+        export_json = self.predictions_dir / "export.json"
+        data = json.loads(export_json.read_text(encoding="utf-8"))
+        rel_video = self.video_path
+        data.setdefault("rois", {})[rel_video] = roi
+        tmp = export_json.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(export_json)
+        self.roi = roi
 
     # ------------------------------------------------------------------
     # Properties

@@ -160,6 +160,10 @@ class EvalSettings(BaseSettings):
         for ckpt_path_str in self.checkpoint:
             ckpt_path = Path(ckpt_path_str)
             model, cfg = load_model(ckpt_path, device)
+            print(
+                f"Loaded {cfg.get('model', 'unet')} checkpoint: {ckpt_path}  "
+                f"(epoch {cfg.get('_epoch', '?')})"
+            )
 
             img_h = cfg.get("img_h", 384)
             img_w = cfg.get("img_w", 512)

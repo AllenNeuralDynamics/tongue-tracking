@@ -35,6 +35,11 @@ class SAM2FrameState(BaseModel):
     neg_points: list[tuple[float, float]] = []  # Negative points
     current_mask: NDArray | None = None  # Current mask (numpy array)
 
+    @property
+    def has_user_prompts(self) -> bool:
+        """True if the user has placed any interactive prompts on this frame."""
+        return bool(self.pos_points) or bool(self.neg_points) or self.box is not None
+
 
 class Annotation(BaseModel):
     """A user-placed annotation (point or polygon) with a label.

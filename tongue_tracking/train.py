@@ -25,6 +25,7 @@ from pydantic import Field
 from pydantic_settings import (
     BaseSettings,
     CliApp,
+    CliImplicitFlag,
     CliSettingsSource,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
@@ -33,13 +34,15 @@ from pydantic_settings import (
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm import tqdm
 
+import numpy as np
 from PIL import Image as _PILImage
 
-from .dataset import TongueSegDataset
+from .dataset import TongueSegDataset, _parse_export_json
+from .roi import crop_to_roi
 from .unet import build_model, count_parameters
 
 
-# ── ROI check ─────────────────────────────────────────────────────────────────
+# ── Dataset checks ────────────────────────────────────────────────────────────
 
 
 def _check_rois(dataset_dir: Path) -> None:
@@ -66,6 +69,44 @@ def _check_rois(dataset_dir: Path) -> None:
             )
         else:
             print(f"  [MISSING]  {video}")
+
+
+def _check_frame_consistency(dataset_dir: Path) -> None:
+    """Verify all frames produce consistent dimensions after ROI cropping.
+
+    Catches mixed-resolution datasets (e.g. 384x512 frames under a 720x540 ROI)
+    that would silently distort training data or crash with context frames.
+    """
+    img_dir = dataset_dir / "JPEGImages"
+    jpegs = sorted(img_dir.glob("*.jpg"))
+    if not jpegs:
+        return
+
+    roi_map, _, _ = _parse_export_json(dataset_dir)
+
+    sizes: dict[tuple[int, int], list[str]] = {}
+    for p in jpegs:
+        img = np.array(_PILImage.open(p).convert("L"))
+        roi = roi_map.get(p.stem)
+        if roi is not None:
+            img = crop_to_roi(img, roi)
+        hw = img.shape[:2]
+        sizes.setdefault(hw, []).append(p.stem)
+
+    if len(sizes) <= 1:
+        return
+
+    print("\nERROR: Inconsistent frame sizes after ROI cropping:")
+    for (h, w), frame_ids in sorted(sizes.items(), key=lambda x: -len(x[1])):
+        examples = ", ".join(frame_ids[:3])
+        suffix = f" ... (+{len(frame_ids) - 3} more)" if len(frame_ids) > 3 else ""
+        print(f"  {w}x{h}: {len(frame_ids)} frames  (e.g. {examples}{suffix})")
+    print(
+        "\nFrames were likely exported at a different resolution than the "
+        "current ROI expects.\nRemove stale frames or re-export them. "
+        "Use --skip-frame-check to bypass this check."
+    )
+    raise SystemExit(1)
 
 
 # ── Image size inference ───────────────────────────────────────────────────────
@@ -298,7 +339,7 @@ class TrainSettings(BaseSettings):
         None,
         description="Checkpoint to resume from (last.pth to continue, best.pth + --new-labels to fine-tune)",
     )
-    new_labels: bool = Field(
+    new_labels: CliImplicitFlag[bool] = Field(
         False,
         description="Reset LR/scheduler when resuming — use after adding new masks",
     )
@@ -332,14 +373,19 @@ class TrainSettings(BaseSettings):
         2.0, description="Focal loss gamma (easy-pixel downweighting strength)"
     )
     neg_ratio: float = Field(
-        0.2,
+        -1,
         description="Ratio of negative (blank) to positive (tongue) frames per epoch. "
-        "0.2 = 1 blank per 5 positive. Set -1 to disable (uniform shuffle).",
+        "0.2 = 1 blank per 5 positive. Default -1 = uniform shuffle.",
     )
     context_frames: int = Field(
         0,
         description="Number of temporal context frames on each side (0 = single-frame, "
         "2 = 5-channel input with 2 preceding + 2 following).",
+    )
+    skip_frame_check: CliImplicitFlag[bool] = Field(
+        False,
+        description="Skip the frame consistency check (use if you know frames have "
+        "mixed resolutions intentionally).",
     )
 
     @classmethod
@@ -368,10 +414,10 @@ class TrainSettings(BaseSettings):
         amp_label = {torch.bfloat16: "BF16", torch.float16: "FP16"}.get(
             amp_dtype, "off"
         )  # type: ignore[arg-type]
-        print(f"Device: {device}  AMP: {amp_label}")
 
         # ── Resolve img size (from first JPEG if not specified) ────────────────
         dataset_dir = Path(self.dataset)
+        img_size_source = "explicit"
         if self.img_h and self.img_w:
             img_h, img_w = self.img_h, self.img_w
         else:
@@ -379,38 +425,54 @@ class TrainSettings(BaseSettings):
             if inferred is not None:
                 img_h = self.img_h or inferred[0]
                 img_w = self.img_w or inferred[1]
-                print(f"Image size inferred from dataset: {img_w}x{img_h}")
+                img_size_source = "inferred from ROI"
             else:
                 img_h = self.img_h or 384
                 img_w = self.img_w or 512
+                img_size_source = "default"
 
         arch = self.model
+        features = tuple(self.features)
+        context_frames = self.context_frames
+
+        # ── Early checkpoint inspection ───────────────────────────────────────
+        # Read saved config before building the dataset/model so that
+        # arch, features, in_channels, and context_frames all match.
+        ckpt_data = None
+        if self.resume:
+            ckpt_data = torch.load(self.resume, map_location=device, weights_only=False)
+            saved_cfg = ckpt_data.get("cfg", {})
+            saved_model = saved_cfg.get("model", arch)
+            saved_features = tuple(saved_cfg.get("features", list(features)))
+            saved_ctx = saved_cfg.get("context_frames", context_frames)
+            if saved_model != arch or saved_features != features or saved_ctx != context_frames:
+                print(
+                    f"NOTE: checkpoint was trained with --model {saved_model!r} "
+                    f"features={saved_features} context_frames={saved_ctx}, "
+                    f"switching to match"
+                )
+                arch = saved_model
+                features = saved_features
+                context_frames = saved_ctx
 
         ckpt_dir = self.checkpoint_dir or Path("checkpoints") / arch
         ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-        in_channels = 1 + 2 * self.context_frames
+        in_channels = 1 + 2 * context_frames
         cfg = {
             **self.model_dump(),
             "img_h": img_h,
             "img_w": img_w,
             "model": arch,
+            "features": list(features),
             "in_channels": in_channels,
-            "context_frames": self.context_frames,
+            "context_frames": context_frames,
         }
 
         # ── Loss function ──────────────────────────────────────────────────────
         loss_fn = make_loss_fn(
             self.loss, self.pos_weight, self.focal_alpha, self.focal_gamma
         )
-        if self.loss == "focal":
-            print(
-                f"Loss: focal+dice  alpha={self.focal_alpha}  gamma={self.focal_gamma}"
-            )
-        elif self.pos_weight != 1.0:
-            print(f"Loss: bce+dice  pos_weight={self.pos_weight}")
-        else:
-            print("Loss: bce+dice")
 
         # ── Dataset ────────────────────────────────────────────────────────────
         shared_kwargs = dict(
@@ -418,16 +480,14 @@ class TrainSettings(BaseSettings):
             img_h=img_h,
             img_w=img_w,
             seed=self.seed,
-            context_frames=self.context_frames,
+            context_frames=context_frames,
         )
         train_ds = TongueSegDataset(dataset_dir, train=True, **shared_kwargs)
         val_ds = TongueSegDataset(dataset_dir, train=False, **shared_kwargs)
-        ctx_label = f"  context_frames={self.context_frames}" if self.context_frames else ""
-        print(f"Train: {len(train_ds)} samples   Val: {len(val_ds)} samples{ctx_label}")
-        _check_rois(dataset_dir)
 
         # ── Weighted sampler ──────────────────────────────────────────────────
         sampler = None
+        sampler_label = "shuffle"
         if self.neg_ratio >= 0:
             pos_flags = train_ds.positive_mask()
             n_pos = sum(pos_flags)
@@ -436,11 +496,11 @@ class TrainSettings(BaseSettings):
             sampler = WeightedRandomSampler(
                 weights, num_samples=len(train_ds), replacement=True
             )
-            print(
-                f"Sampler: {n_pos} positive, {n_neg} negative frames  "
-                f"neg_ratio={self.neg_ratio}"
+            sampler_label = (
+                f"{n_pos} positive, {n_neg} negative  neg_ratio={self.neg_ratio}"
             )
 
+        mp = self.workers > 0
         train_loader = DataLoader(
             train_ds,
             batch_size=self.batch_size,
@@ -448,8 +508,8 @@ class TrainSettings(BaseSettings):
             sampler=sampler,
             num_workers=self.workers,
             pin_memory=(device.type == "cuda"),
-            persistent_workers=self.workers > 0,
-            prefetch_factor=4,
+            persistent_workers=mp,
+            prefetch_factor=4 if mp else None,
         )
         val_loader = DataLoader(
             val_ds,
@@ -457,16 +517,46 @@ class TrainSettings(BaseSettings):
             shuffle=False,
             num_workers=self.workers,
             pin_memory=(device.type == "cuda"),
-            persistent_workers=self.workers > 0,
-            prefetch_factor=4,
+            persistent_workers=mp,
+            prefetch_factor=4 if mp else None,
         )
 
         # ── Model + optimiser + scheduler ─────────────────────────────────────
-        features = tuple(self.features)
         model = build_model(arch, features=features, in_channels=in_channels).to(device)
+
+        # ── Config summary ────────────────────────────────────────────────────
+        if self.loss == "focal":
+            loss_label = (
+                f"focal+dice  alpha={self.focal_alpha}  gamma={self.focal_gamma}"
+            )
+        elif self.pos_weight != 1.0:
+            loss_label = f"bce+dice  pos_weight={self.pos_weight}"
+        else:
+            loss_label = "bce+dice"
+
+        ctx_label = ""
+        if context_frames:
+            ctx_label = f"  context_frames={context_frames}"
+
+        print(f"\n{'── Config ':─<52}")
+        print(f"Device:   {device}  AMP: {amp_label}")
+        print(f"Dataset:  {self.dataset}  ({len(train_ds)} train / {len(val_ds)} val)")
+        print(f"Image:    {img_w}x{img_h}  ({img_size_source})")
         print(
-            f"Model: {arch}  features={features}  Parameters: {count_parameters(model):,}"
+            f"Model:    {arch}  features={features}  "
+            f"params={count_parameters(model):,}"
         )
+        print(f"          in_channels={in_channels}{ctx_label}")
+        print(f"Loss:     {loss_label}")
+        print(f"Sampler:  {sampler_label}")
+        print(
+            f"Epochs:   {self.epochs}  lr={self.lr}  "
+            f"batch={self.batch_size}  workers={self.workers}"
+        )
+        _check_rois(dataset_dir)
+        if not self.skip_frame_check:
+            _check_frame_consistency(dataset_dir)
+        print()
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=self.lr, weight_decay=1e-4)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -477,46 +567,13 @@ class TrainSettings(BaseSettings):
         best_val_loss = float("inf")
 
         # ── Resume ─────────────────────────────────────────────────────────────
-        if self.resume:
-            ckpt = torch.load(self.resume, map_location=device, weights_only=False)
-
-            saved_cfg = ckpt.get("cfg", {})
-            saved_model = saved_cfg.get("model", "unet")
-            saved_features = tuple(saved_cfg.get("features", [16, 32, 64, 128]))
-            saved_in_ch = saved_cfg.get("in_channels", 1)
-            if (
-                saved_model != arch
-                or saved_features != features
-                or saved_in_ch != in_channels
-            ):
-                print(
-                    f"WARNING: checkpoint was trained with --model {saved_model!r} "
-                    f"features={saved_features} in_channels={saved_in_ch}, switching to match"
-                )
-                arch = saved_model
-                features = saved_features
-                in_channels = saved_in_ch
-                cfg["model"] = arch
-                cfg["features"] = list(features)
-                cfg["in_channels"] = in_channels
-                model = build_model(
-                    arch, features=features, in_channels=in_channels
-                ).to(device)
-                # Recreate optimizer/scheduler for the new model so their
-                # parameter groups align with the checkpoint before loading state.
-                optimizer = torch.optim.AdamW(
-                    model.parameters(), lr=self.lr, weight_decay=1e-4
-                )
-                scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    optimizer, T_max=self.epochs, eta_min=1e-6
-                )
-
-            model.load_state_dict(ckpt["model"])
-            best_val_loss = ckpt["best_val_loss"]
+        if ckpt_data is not None:
+            model.load_state_dict(ckpt_data["model"])
+            best_val_loss = ckpt_data["best_val_loss"]
 
             if self.new_labels:
                 print(
-                    f"Loaded weights from epoch {ckpt['epoch'] + 1}. "
+                    f"Loaded weights from epoch {ckpt_data['epoch'] + 1}. "
                     f"Starting fresh schedule for {self.epochs} epochs "
                     f"(new-labels mode, lr={self.lr * 0.1:.2e})."
                 )
@@ -527,11 +584,11 @@ class TrainSettings(BaseSettings):
                     optimizer, T_max=self.epochs, eta_min=1e-7
                 )
             else:
-                optimizer.load_state_dict(ckpt["optimizer"])
-                scheduler.load_state_dict(ckpt["scheduler"])
-                if scaler is not None and "scaler" in ckpt:
-                    scaler.load_state_dict(ckpt["scaler"])
-                start_epoch = ckpt["epoch"] + 1
+                optimizer.load_state_dict(ckpt_data["optimizer"])
+                scheduler.load_state_dict(ckpt_data["scheduler"])
+                if scaler is not None and "scaler" in ckpt_data:
+                    scaler.load_state_dict(ckpt_data["scaler"])
+                start_epoch = ckpt_data["epoch"] + 1
                 print(f"Resuming from epoch {start_epoch} → {self.epochs}")
 
         # ── Compile ────────────────────────────────────────────────────────────

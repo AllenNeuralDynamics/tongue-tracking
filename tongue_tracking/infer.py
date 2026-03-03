@@ -140,9 +140,7 @@ def load_model(checkpoint: Path, device: torch.device) -> tuple[nn.Module, dict]
     model = build_model(model_name, features=features, in_channels=in_channels)
     model.load_state_dict(ckpt["model"])
     model.eval().to(device)
-    print(
-        f"Loaded {model_name} checkpoint: {checkpoint}  (epoch {ckpt.get('epoch', '?') + 1})"
-    )
+    cfg["_epoch"] = ckpt.get("epoch", -1) + 1  # 1-based for display
     return model, cfg
 
 
@@ -373,9 +371,20 @@ def _frame_reader(
         return
 
     # ── Context mode: sliding window ──────────────────────────────────────
-    # Each entry is (frame_bgr, crop_gray) or None for boundary padding.
+    # Each entry is (frame_bgr, crop_gray, channel_tensor) or None.
+    # Transforms are applied once per frame on entry, not re-applied each
+    # time the window slides.
     window_size = 1 + 2 * n_ctx
-    window: deque[tuple[np.ndarray, np.ndarray] | None] = deque(maxlen=window_size)
+    window: deque[tuple[np.ndarray, np.ndarray, torch.Tensor] | None] = deque(maxlen=window_size)
+
+    # Pre-compute the zero-padding tensor
+    zero_t: torch.Tensor | None = None
+
+    def _decode_entry(frame_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        crop = crop_to_roi(gray, roi) if roi is not None else gray
+        t = transform(image=crop[:, :, np.newaxis])["image"]
+        return (frame_bgr, crop, t)
 
     # Left padding for frames before the start of the video
     for _ in range(n_ctx):
@@ -389,12 +398,7 @@ def _frame_reader(
             exhausted = True
             window.append(None)
         else:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            crop = crop_to_roi(gray, roi) if roi is not None else gray
-            window.append((frame, crop))
-
-    # Pre-compute the zero-padding tensor (same for all missing frames)
-    zero_t: torch.Tensor | None = None
+            window.append(_decode_entry(frame))
 
     batch: list[tuple[np.ndarray, np.ndarray, torch.Tensor]] = []
     while True:
@@ -404,16 +408,13 @@ def _frame_reader(
         if center is None:
             break
 
-        frame_bgr, center_crop = center
+        frame_bgr, center_crop, _ = center
 
-        # Build multi-channel tensor from the window
+        # Build multi-channel tensor from pre-computed channel tensors
         channels: list[torch.Tensor] = []
         for entry in entries:
             if entry is not None:
-                _, crop = entry
-                channels.append(
-                    transform(image=crop[:, :, np.newaxis])["image"]
-                )
+                channels.append(entry[2])
             else:
                 if zero_t is None:
                     z = np.zeros_like(center_crop)[:, :, np.newaxis]
@@ -434,9 +435,7 @@ def _frame_reader(
                 exhausted = True
                 window.append(None)
             else:
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                crop = crop_to_roi(gray, roi) if roi is not None else gray
-                window.append((frame, crop))
+                window.append(_decode_entry(frame))
         else:
             window.append(None)
 
@@ -935,11 +934,8 @@ class InferSettings(BaseSettings):
         if device.type == "cuda":
             torch.set_float32_matmul_precision("high")
             torch.backends.cudnn.benchmark = True
-        print(f"Device: {device}")
 
         model, cfg = load_model(Path(self.checkpoint), device)
-        print("Compiling model (first batch will be slow)...", flush=True)
-        model = torch.compile(model)
 
         video_path = Path(self.video)
         if self.roi is not None:
@@ -949,23 +945,11 @@ class InferSettings(BaseSettings):
             active_roi = None
         else:
             active_roi = load_roi(video_path, Path(self.export_json))
-        if self.no_roi:
-            print("ROI check: disabled (--no-roi)")
-        elif active_roi is not None:
-            print(
-                f"ROI check: [OK]  {video_path}\n"
-                f"           x={active_roi['x']} y={active_roi['y']} "
-                f"{active_roi['w']}x{active_roi['h']} px"
-            )
-        else:
-            print(f"ROI check: [MISSING]  {video_path}")
 
         img_h = self.img_h or cfg.get("img_h", 384)
         img_w = self.img_w or cfg.get("img_w", 512)
         ctx = cfg.get("context_frames", 0)
         transform = get_transform(img_h, img_w)
-        if ctx:
-            print(f"Context frames: {ctx} (in_channels={1 + 2 * ctx})")
         overlay_path = Path(self.overlay) if self.overlay else None
         masks_path = Path(self.save_masks) if self.save_masks else None
         export_dir = Path(self.export_dataset) if self.export_dataset else None
@@ -977,8 +961,43 @@ class InferSettings(BaseSettings):
             )
             return
 
+        # ── Config summary ────────────────────────────────────────────────────
+        model_name = cfg.get("model", "unet")
+        features = tuple(cfg.get("features", [16, 32, 64, 128]))
+        in_channels = cfg.get("in_channels", 1)
+        epoch = cfg.get("_epoch", "?")
+
+        outputs: list[str] = []
+        if overlay_path:
+            outputs.append(f"overlay={overlay_path}")
+        if masks_path:
+            outputs.append(f"masks={masks_path}")
+        if export_dir:
+            outputs.append(f"export={export_dir}")
+
+        ctx_label = f"  context_frames={ctx}" if ctx else ""
+
+        print(f"\n{'── Config ':─<52}")
+        print(f"Device:     {device}")
+        print(f"Checkpoint: {self.checkpoint}  (epoch {epoch})")
+        print(f"Model:      {model_name}  features={features}  in_channels={in_channels}")
+        print(f"Image:      {img_w}x{img_h}{ctx_label}")
+        print(f"Threshold:  {self.threshold}  batch_size={self.batch_size}")
+        print(f"Output:     {', '.join(outputs)}")
+        if self.no_roi:
+            print("ROI:        disabled (--no-roi)")
+        elif active_roi is not None:
+            print(
+                f"ROI:        [OK]  x={active_roi['x']} y={active_roi['y']} "
+                f"{active_roi['w']}x{active_roi['h']} px"
+            )
+        else:
+            print(f"ROI:        [MISSING]  {video_path}")
+        print()
+
         bs = self.batch_size
-        print(f"Batch size: {bs}")
+        print("Compiling model (first batch will be slow)...", flush=True)
+        model = torch.compile(model)
 
         # Ground truth dataset for IoU comparison
         gt_dir: Path | None = None

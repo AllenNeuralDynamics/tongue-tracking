@@ -149,6 +149,91 @@ def _parse_export_json(
     return roi_map, fp_ids, video_info
 
 
+def _preextract_context_frames(
+    dataset_dir: Path,
+    video_info: dict[str, tuple[str, int]],
+    context_frames: int,
+) -> Path:
+    """Pre-extract context frames as grayscale JPEGs for fast training.
+
+    Saves to ``dataset_dir/ContextFrames/{frame_id}_m1.jpg`` etc.
+    Skips files that already exist, so repeated runs are cheap.
+    """
+    ctx_dir = dataset_dir / "ContextFrames"
+    ctx_dir.mkdir(exist_ok=True)
+
+    # Find which frames still need extraction
+    by_video: dict[str, list[tuple[str, int]]] = {}
+    for frame_id, (video_path, center_fi) in video_info.items():
+        for i in range(1, context_frames + 1):
+            for prefix in ("m", "p"):
+                if not (ctx_dir / f"{frame_id}_{prefix}{i}.jpg").exists():
+                    by_video.setdefault(video_path, []).append(
+                        (frame_id, center_fi)
+                    )
+                    break
+            else:
+                continue
+            break
+
+    if not by_video:
+        return ctx_dir
+
+    total = sum(len(v) for v in by_video.values())
+    print(f"Pre-extracting context frames for {total} samples ...")
+
+    n = context_frames
+    for video_path, frame_list in by_video.items():
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            print(f"  WARNING: cannot open {video_path}, skipping")
+            continue
+
+        vid_len = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+        # Sort by frame index for sequential access
+        frame_list.sort(key=lambda x: x[1])
+
+        vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+
+        for frame_id, center_fi in frame_list:
+            first = max(0, center_fi - n)
+            last = min(vid_len - 1, center_fi + n)
+
+            cap.set(cv2.CAP_PROP_POS_FRAMES, first)
+
+            for fi in range(first, last + 1):
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                if fi == center_fi:
+                    continue
+                offset = fi - center_fi
+                key = f"m{-offset}" if offset < 0 else f"p{offset}"
+                out_path = ctx_dir / f"{frame_id}_{key}.jpg"
+                if not out_path.exists():
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    cv2.imwrite(
+                        str(out_path), gray, [cv2.IMWRITE_JPEG_QUALITY, 95]
+                    )
+
+            # Write black frames for boundary positions that don't exist
+            for i in range(1, n + 1):
+                for prefix in ("m", "p"):
+                    out_path = ctx_dir / f"{frame_id}_{prefix}{i}.jpg"
+                    if not out_path.exists():
+                        cv2.imwrite(
+                            str(out_path),
+                            np.zeros((vid_h, vid_w), dtype=np.uint8),
+                        )
+
+        cap.release()
+
+    print("  Context extraction complete.")
+    return ctx_dir
+
+
 class TongueSegDataset(Dataset):
     """Paired image + binary mask dataset.
 
@@ -206,6 +291,14 @@ class TongueSegDataset(Dataset):
         self._train = train
         self.transforms = build_transforms(train, img_h, img_w, context_frames)
 
+        # Pre-extract context frames to disk so __getitem__ only loads JPEGs
+        if context_frames > 0:
+            self._ctx_dir = _preextract_context_frames(
+                dataset_dir, self._video_info, context_frames
+            )
+        else:
+            self._ctx_dir = None
+
         # Cache per-sample "has tongue pixels" flag (used by weighted sampler)
         self._has_positive: list[bool] | None = None
 
@@ -233,54 +326,32 @@ class TongueSegDataset(Dataset):
 
     # -- Context frame helpers ------------------------------------------------
 
-    def _get_cap(self, video_path: str) -> cv2.VideoCapture:
-        """Lazy-init and cache a VideoCapture per video (per DataLoader worker)."""
-        if not hasattr(self, "_caps"):
-            self._caps: dict[str, cv2.VideoCapture] = {}
-        if video_path not in self._caps:
-            self._caps[video_path] = cv2.VideoCapture(video_path)
-        return self._caps[video_path]
-
-    def _read_gray(self, video_path: str, fi: int) -> np.ndarray | None:
-        """Decode a single grayscale frame from video, or None at boundaries."""
-        if fi < 0:
-            return None
-        cap = self._get_cap(video_path)
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if fi >= total:
-            return None
-        cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
-        ret, frame = cap.read()
-        if not ret:
-            return None
-        return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
     def _load_context(
         self, frame_id: str, roi: dict | None, hw: tuple[int, int]
     ) -> dict[str, np.ndarray]:
-        """Load context frames from the source video.
+        """Load pre-extracted context frames from disk.
 
         Returns a dict of ``ctx_m1``, ``ctx_m2``, ``ctx_p1``, ``ctx_p2`` etc.
         as ``(H, W, 1)`` uint8 arrays.  Missing frames (video boundary or
         unavailable video) are zero-filled.
         """
-        info = self._video_info.get(frame_id)
         h, w = hw
-        result: dict[str, np.ndarray] = {}
+        n = self._context_frames
+        zero = np.zeros((h, w, 1), dtype=np.uint8)
+        assert self._ctx_dir is not None
 
-        for i in range(1, self._context_frames + 1):
-            for sign, prefix in [(-1, "m"), (1, "p")]:
+        result: dict[str, np.ndarray] = {}
+        for i in range(1, n + 1):
+            for prefix in ("m", "p"):
                 key = f"ctx_{prefix}{i}"
-                gray = None
-                if info is not None:
-                    video_path, center_fi = info
-                    gray = self._read_gray(video_path, center_fi + sign * i)
-                if gray is None:
-                    result[key] = np.zeros((h, w, 1), dtype=np.uint8)
-                else:
+                path = self._ctx_dir / f"{frame_id}_{prefix}{i}.jpg"
+                if path.exists():
+                    gray = np.array(Image.open(path))
                     if roi is not None:
                         gray = crop_to_roi(gray, roi)
                     result[key] = gray[:, :, np.newaxis]
+                else:
+                    result[key] = zero
 
         return result
 

@@ -92,7 +92,7 @@ class SAM2Predictor:
                 model_id, local_files_only=True
             )
             model = Sam2VideoModel.from_pretrained(
-                model_id, local_files_only=True
+                model_id, local_files_only=True, torch_dtype=torch.bfloat16,
             ).to(device)
             model.eval()
             return processor, model
@@ -102,7 +102,9 @@ class SAM2Predictor:
         hf_token = os.environ.get("HF_TOKEN")
         print("Downloading from Hugging Face Hub (first time only)...")
         processor = Sam2VideoProcessor.from_pretrained(model_id, token=hf_token)
-        model = Sam2VideoModel.from_pretrained(model_id, token=hf_token).to(device)
+        model = Sam2VideoModel.from_pretrained(
+            model_id, token=hf_token, torch_dtype=torch.bfloat16,
+        ).to(device)
         model.eval()
         return processor, model
 
@@ -196,6 +198,14 @@ class SAM2Predictor:
                 f"Frame index {frame_idx} out of range (0-{self.total_frames - 1})"
             )
 
+        has_prompts = (
+            box is not None
+            or (pos_points is not None and len(pos_points) > 0)
+            or (neg_points is not None and len(neg_points) > 0)
+        )
+        if not has_prompts:
+            raise ValueError("predict_frame requires at least one prompt (box or points)")
+
         frame_rgb = self._load_frame(frame_idx)
         h, w = frame_rgb.shape[:2]
         pixel_values = self._preprocess_frame(frame_rgb)
@@ -253,7 +263,7 @@ class SAM2Predictor:
         seed_frame_idx: int,
         seed_mask: np.ndarray,
         max_frames: int,
-        on_frame: Callable[[int, np.ndarray], bool],
+        on_frame: Callable[[int, np.ndarray, float], bool],
     ) -> None:
         """
         Propagate a seed mask forward using SAM2 temporal memory.
@@ -262,7 +272,8 @@ class SAM2Predictor:
             seed_frame_idx: Frame index of the seed mask
             seed_mask: Binary mask (H, W) uint8 for the seed frame
             max_frames: Maximum number of frames to propagate
-            on_frame: Callback(fi, mask) → bool; return False to stop
+            on_frame: Callback(fi, mask, score) → bool; return False to stop.
+                      *score* is the model's object-presence confidence (0–1).
         """
         h, w = self.video_height, self.video_width
 
@@ -305,8 +316,9 @@ class SAM2Predictor:
                 binarize=True,
             )
             mask = masks[0][0, 0].cpu().numpy().astype(np.uint8)
+            score = torch.sigmoid(output.object_score_logits[0, 0]).item()
 
-            if not on_frame(fi, mask):
+            if not on_frame(fi, mask, score):
                 break
 
     def reset_video_state(self) -> None:
