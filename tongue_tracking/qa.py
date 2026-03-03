@@ -15,7 +15,11 @@ DEFAULT_THRESHOLDS = {
     "centroid_delta": 30.0,
     "confidence_mean": 0.5,
     "gt_iou": 0.7,
+    "circularity": 0.3,
 }
+
+# Window size for rolling centroid jitter computation.
+_JITTER_WINDOW = 5
 
 
 def frame_stats(
@@ -31,7 +35,8 @@ def frame_stats(
 
     Returns
     -------
-    dict with keys: area, num_components, bbox, centroid, confidence_mean.
+    dict with keys: area, num_components, bbox, centroid, confidence_mean,
+    circularity, perimeter.
     """
     area = int(mask.sum())
 
@@ -41,6 +46,8 @@ def frame_stats(
         "bbox": [0, 0, 0, 0],
         "centroid": [0.0, 0.0],
         "confidence_mean": 0.0,
+        "circularity": 0.0,
+        "perimeter": 0.0,
     }
 
     if area == 0:
@@ -68,17 +75,49 @@ def frame_stats(
             float(centroids[largest, 1]),
         ]
 
+    # Contour circularity: 4π·area / perimeter².  1.0 = perfect circle.
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if contours:
+        largest_contour = max(contours, key=cv2.contourArea)
+        perimeter = cv2.arcLength(largest_contour, closed=True)
+        stats["perimeter"] = round(float(perimeter), 2)
+        if perimeter > 0:
+            stats["circularity"] = round(
+                float(4 * np.pi * cv2.contourArea(largest_contour) / (perimeter ** 2)),
+                4,
+            )
+
     if confidence is not None and area > 0:
         stats["confidence_mean"] = float(confidence[mask > 0].mean())
 
     return stats
 
 
-def temporal_stats(stats_list: list[dict]) -> list[dict]:
-    """Add temporal deltas (area_delta, centroid_delta) to each frame's stats.
+def temporal_stats(
+    stats_list: list[dict],
+    masks: list[np.ndarray] | None = None,
+) -> list[dict]:
+    """Add temporal metrics to each frame's stats.
+
+    Metrics added:
+    - ``area_delta``: relative area change from previous frame.
+    - ``centroid_delta``: pixel distance from previous centroid.
+    - ``centroid_jitter``: rolling std-dev of centroid over a window
+      (high = noisy predictions, low = smooth tracking).
+    - ``boundary_iou``: IoU of a dilated contour band between consecutive
+      frames (requires *masks*).  Measures boundary stability independent
+      of overall mask overlap.
+
+    Parameters
+    ----------
+    stats_list : per-frame stats dicts (modified in-place).
+    masks : optional list of (H, W) uint8 masks, same length as stats_list.
+            Required for boundary_iou computation.
 
     Operates in-place and returns the same list for chaining convenience.
     """
+    w = _JITTER_WINDOW
+
     for i, s in enumerate(stats_list):
         if i == 0 or s["area"] == 0 or stats_list[i - 1]["area"] == 0:
             s["area_delta"] = 0.0
@@ -90,7 +129,41 @@ def temporal_stats(stats_list: list[dict]) -> list[dict]:
             cx, cy = s["centroid"]
             px, py = prev["centroid"]
             s["centroid_delta"] = float(np.hypot(cx - px, cy - py))
+
+        # Rolling centroid jitter: std-dev of centroid positions in window
+        window_start = max(0, i - w + 1)
+        centroids_in_window = [
+            stats_list[j]["centroid"]
+            for j in range(window_start, i + 1)
+            if stats_list[j]["area"] > 0
+        ]
+        if len(centroids_in_window) >= 2:
+            pts = np.array(centroids_in_window)
+            s["centroid_jitter"] = round(float(pts.std(axis=0).mean()), 2)
+        else:
+            s["centroid_jitter"] = 0.0
+
+        # Boundary IoU between consecutive masks
+        if masks is not None and i > 0 and s["area"] > 0 and stats_list[i - 1]["area"] > 0:
+            s["boundary_iou"] = round(_boundary_iou(masks[i - 1], masks[i]), 4)
+        else:
+            s.setdefault("boundary_iou", 0.0)
+
     return stats_list
+
+
+def _boundary_iou(
+    mask_a: np.ndarray, mask_b: np.ndarray, dilation_px: int = 3
+) -> float:
+    """IoU of dilated boundary bands between two masks."""
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * dilation_px + 1, 2 * dilation_px + 1)
+    )
+    border_a = cv2.dilate(mask_a, kernel) - cv2.erode(mask_a, kernel)
+    border_b = cv2.dilate(mask_b, kernel) - cv2.erode(mask_b, kernel)
+    intersection = int(np.logical_and(border_a, border_b).sum())
+    union = int(np.logical_or(border_a, border_b).sum())
+    return intersection / union if union > 0 else 0.0
 
 
 def flag_frames(
@@ -100,7 +173,7 @@ def flag_frames(
     """Add a ``flags`` list to each frame's stats.
 
     Flags: ``multi_component``, ``isolated_zero``, ``area_jump``,
-    ``centroid_jump``, ``low_confidence``, ``low_iou``.
+    ``centroid_jump``, ``low_confidence``, ``low_iou``, ``jagged_boundary``.
 
     Operates in-place and returns the same list for chaining convenience.
     """
@@ -132,6 +205,10 @@ def flag_frames(
         if gt_iou is not None and gt_iou < th["gt_iou"]:
             flags.append("low_iou")
 
+        circ = s.get("circularity", 1.0)
+        if 0 < circ < th["circularity"]:
+            flags.append("jagged_boundary")
+
         s["flags"] = flags
     return stats_list
 
@@ -141,8 +218,9 @@ def compute_qa(
     **thresholds: float,
 ) -> list[dict]:
     """Convenience wrapper: frame_stats → temporal_stats → flag_frames."""
+    masks = [m for m, _ in masks_and_conf]
     stats_list = [frame_stats(m, c) for m, c in masks_and_conf]
-    temporal_stats(stats_list)
+    temporal_stats(stats_list, masks=masks)
     flag_frames(stats_list, thresholds if thresholds else None)
     return stats_list
 

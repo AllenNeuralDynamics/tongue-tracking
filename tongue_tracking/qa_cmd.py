@@ -92,6 +92,7 @@ class QASettings(BaseSettings):
 
         # Compute per-frame stats from mask PNGs
         stats_list: list[dict] = []
+        masks: list[np.ndarray] = []
         for fid in sorted_ids:
             mask_path = seg_dir / f"{fid}.png"
             if mask_path.exists():
@@ -99,9 +100,10 @@ class QASettings(BaseSettings):
                 mask = np.any(mask_rgb > 0, axis=-1).astype(np.uint8)
             else:
                 mask = np.zeros((1, 1), dtype=np.uint8)
+            masks.append(mask)
             stats_list.append(frame_stats(mask))
 
-        temporal_stats(stats_list)
+        temporal_stats(stats_list, masks=masks)
         flag_frames(stats_list, thresholds)
 
         # Update export.json in-place

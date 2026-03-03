@@ -582,6 +582,7 @@ def infer_video(
     # Dataset export setup
     export_frames: dict[str, dict] = {}
     export_qa_stats: list[tuple[str, dict]] = []  # (frame_id, stats)
+    export_qa_masks: list[np.ndarray] = []  # masks for boundary_iou
     rel_video = os.path.relpath(str(video_path))
     if export_dataset_dir is not None:
         for subdir in ("JPEGImages", "SegmentationClass", "SegmentationObject",
@@ -710,6 +711,7 @@ def infer_video(
                         iou = intersection / max(union, 1)
                         stats["gt_iou"] = round(iou, 4)
                 export_qa_stats.append((fid, stats))
+                export_qa_masks.append(mask)
 
             frame_counter += 1
         if oq is not None and write_batch:
@@ -788,7 +790,7 @@ def infer_video(
     if export_dataset_dir is not None and export_qa_stats:
         frame_ids = [fid for fid, _ in export_qa_stats]
         stats_list = [s for _, s in export_qa_stats]
-        qa.temporal_stats(stats_list)
+        qa.temporal_stats(stats_list, masks=export_qa_masks or None)
         qa.flag_frames(stats_list)
 
         # Write default.txt
