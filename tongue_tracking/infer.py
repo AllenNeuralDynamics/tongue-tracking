@@ -8,26 +8,34 @@ Usage
 -----
   uv run tt-infer video.mp4
   uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
-  uv run tt-infer video.mp4 --save_masks masks.npz
-  uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save_masks masks.npz
+  uv run tt-infer video.mp4 --save_masks masks.bin
+  uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save_masks masks.bin
 
-Loading saved masks
--------------------
+Loading saved masks (.bin + .json sidecar, streaming format)
+-------------------------------------------------------------
+  import json, numpy as np
+  meta = json.load(open('masks.json'))
+  packed = np.fromfile('masks.bin', dtype=np.uint8)
+  n = np.prod(meta['shape'])
+  masks = np.unpackbits(packed)[:n].reshape(meta['shape'])  # (frames, h, w)
+
+Loading saved masks (.npz, compressed format)
+----------------------------------------------
   import numpy as np
   data = np.load('masks.npz')
   packed = data['packed_masks']
   shape = tuple(data['shape'])
-  masks = np.unpackbits(packed).reshape(shape)  # (frames, h, w) uint8
-
-  # Get mask for frame i
-  frame_mask = masks[i]  # Binary mask (0 or 1)
-
-  # Metadata
-  roi = data['roi'].item() if data['roi'].size > 0 else None
-  fps = float(data['fps'])
+  masks = np.unpackbits(packed)[:np.prod(shape)].reshape(shape)  # (frames, h, w)
 """
 
 import json
+import os
+import queue
+import shutil
+import subprocess
+import threading
+import time
+from collections import deque
 from pathlib import Path
 from typing import Optional
 
@@ -50,13 +58,22 @@ from pydantic_settings import (
 )
 from tqdm import tqdm
 
+from . import qa
+from .frame_id import make_frame_id
+from .roi import crop_to_roi
 from .unet import build_model
 
-_MEAN = (0.485, 0.456, 0.406)
-_STD = (0.229, 0.224, 0.225)
+_MEAN = (0.449,)
+_STD = (0.226,)
 
 
-# ── ROI utilities ──────────────────────────────────────────────────────────────
+def _amp_dtype(device: torch.device) -> torch.dtype | None:
+    """Best autocast dtype for *device* (BF16 > FP16 > None)."""
+    if device.type != "cuda":
+        return None
+    if torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
 
 
 _DEFAULT_EXPORT_JSON = Path("labeled-data/export.json")
@@ -87,16 +104,19 @@ def load_roi(video_path: Path, export_json: Path = _DEFAULT_EXPORT_JSON) -> dict
 
     needle = _norm(str(video_path))
     needle_abs = _norm(str(video_path.resolve()))
+    needle_rel = _norm(os.path.relpath(video_path))
 
     for key, roi in rois.items():
         k = _norm(key)
-        if k == needle or k == needle_abs:
+        if k == needle or k == needle_abs or k == needle_rel:
             return roi
 
     # Last-resort: resolve the stored key and compare
     for key, roi in rois.items():
         try:
             if _norm(str(Path(key).resolve())) == needle_abs:
+                return roi
+            if _norm(os.path.relpath(key)) == needle_rel:
                 return roi
         except Exception:
             pass
@@ -108,12 +128,6 @@ def load_roi(video_path: Path, export_json: Path = _DEFAULT_EXPORT_JSON) -> dict
     return None
 
 
-def crop_to_roi(array: np.ndarray, roi: dict) -> np.ndarray:
-    """Crop a HxW or HxWxC numpy array to the ROI bounds."""
-    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
-    return array[y : y + h, x : x + w]
-
-
 # ── Model loading ──────────────────────────────────────────────────────────────
 
 
@@ -121,12 +135,12 @@ def load_model(checkpoint: Path, device: torch.device) -> tuple[nn.Module, dict]
     ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
     cfg = ckpt.get("cfg", {})
     model_name = cfg.get("model", "unet")
-    model = build_model(model_name)
+    features = tuple(cfg.get("features", [16, 32, 64, 128]))
+    in_channels = cfg.get("in_channels", 1)
+    model = build_model(model_name, features=features, in_channels=in_channels)
     model.load_state_dict(ckpt["model"])
     model.eval().to(device)
-    print(
-        f"Loaded {model_name} checkpoint: {checkpoint}  (epoch {ckpt.get('epoch', '?') + 1})"
-    )
+    cfg["_epoch"] = ckpt.get("epoch", -1) + 1  # 1-based for display
     return model, cfg
 
 
@@ -146,40 +160,85 @@ def get_transform(img_h: int, img_w: int) -> A.Compose:
 @torch.no_grad()
 def predict(
     model: nn.Module,
-    image_rgb: np.ndarray,
+    image_gray: np.ndarray,
     transform: A.Compose,
     device: torch.device,
     threshold: float = 0.5,
     roi: Optional[dict] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Run model on one frame.
+    """Run model on one grayscale frame.
+
+    Parameters:
+        image_gray: ``(H, W)`` uint8 grayscale image.
 
     Returns:
-        crop_rgb:    The (possibly ROI-cropped) image region fed to the model.
-        mask:        Binary mask (uint8, 0/1) at the size of crop_rgb.
-        confidence:  Float32 confidence map (0.0-1.0) at the size of crop_rgb.
+        crop:        The (possibly ROI-cropped) grayscale region fed to the model.
+        mask:        Binary mask (uint8, 0/1) at the size of *crop*.
+        confidence:  Float32 confidence map (0.0-1.0) at the size of *crop*.
     """
-    crop = crop_to_roi(image_rgb, roi) if roi is not None else image_rgb
-    crop_h, crop_w = crop.shape[:2]
-    tensor = transform(image=crop)["image"].unsqueeze(0).to(device)
-    logit = model(tensor)
-    prob = torch.sigmoid(logit).squeeze().cpu().numpy()
-    prob = cv2.resize(prob, (crop_w, crop_h), interpolation=cv2.INTER_LINEAR)
+    crop = crop_to_roi(image_gray, roi) if roi is not None else image_gray
+    inp_h, inp_w = crop.shape[:2]
+
+    inp = crop[:, :, np.newaxis]  # (H, W, 1) for albumentations
+    tensor = transform(image=inp)["image"].unsqueeze(0).to(device)
+    amp_dt = _amp_dtype(device)
+    with torch.autocast(
+        device_type=device.type,
+        dtype=amp_dt or torch.float32,
+        enabled=amp_dt is not None,
+    ):
+        logit = model(tensor)
+    prob = torch.sigmoid(logit).squeeze().cpu().float().numpy()
+    prob = cv2.resize(prob, (inp_w, inp_h), interpolation=cv2.INTER_LINEAR)
+
     confidence = prob.astype(np.float32)
     mask = (prob > threshold).astype(np.uint8)
     return crop, mask, confidence
 
 
+@torch.no_grad()
+def predict_batch(
+    model: nn.Module,
+    tensors: list[torch.Tensor],
+    crop_sizes: list[tuple[int, int]],
+    device: torch.device,
+    threshold: float = 0.5,
+    batch_size: int = 0,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Run model on a batch of pre-transformed tensors.
+
+    *tensors*: list of ``(C, H, W)`` tensors (already transformed).
+    *crop_sizes*: original ``(h, w)`` of each crop for resizing output.
+    Returns a list of ``(mask, confidence)`` tuples.
+    """
+    n = len(tensors)
+    if n < batch_size:
+        tensors = tensors + [tensors[-1]] * (batch_size - n)
+    batch = torch.stack(tensors).pin_memory().to(device, non_blocking=True)
+    amp_dt = _amp_dtype(device)
+    with torch.autocast(
+        device_type=device.type,
+        dtype=amp_dt or torch.float32,
+        enabled=amp_dt is not None,
+    ):
+        probs = torch.sigmoid(model(batch)).squeeze(1).cpu().float().numpy()[:n]
+
+    results: list[tuple[np.ndarray, np.ndarray]] = []
+    for i, (inp_h, inp_w) in enumerate(crop_sizes):
+        prob = cv2.resize(probs[i], (inp_w, inp_h), interpolation=cv2.INTER_LINEAR)
+        mask = (prob > threshold).astype(np.uint8)
+        confidence = prob.astype(np.float32)
+        results.append((mask, confidence))
+    return results
+
+
+_DEFAULT_BATCH_SIZE = 64
+
+
 def overlay(image_bgr: np.ndarray, mask: np.ndarray, alpha: float = 0.45) -> np.ndarray:
-    out = image_bgr.copy()
-    colour = np.array([50, 50, 220], dtype=np.float32)  # BGR: red
-    fg = mask == 1
-    out[fg] = (
-        ((1 - alpha) * out[fg].astype(np.float32) + alpha * colour)
-        .clip(0, 255)
-        .astype(np.uint8)
-    )
-    return out
+    colour = np.full_like(image_bgr, (50, 50, 220))
+    blended = cv2.addWeighted(image_bgr, 1 - alpha, colour, alpha, 0)
+    return np.where(mask[:, :, np.newaxis] == 1, blended, image_bgr)
 
 
 def _embed_roi(
@@ -195,7 +254,263 @@ def _embed_roi(
     return out
 
 
+# ── Dataset export helpers ─────────────────────────────────────────────────────
+
+TONGUE_COLOR = (250, 50, 83)  # RGB — matches label/dataset.py
+
+
+def _embed_mask_in_frame(
+    mask: np.ndarray, roi: dict | None, frame_h: int, frame_w: int
+) -> np.ndarray:
+    """Place a crop-sized binary mask into a full-frame-sized image at ROI coords.
+
+    Returns *mask* unchanged if *roi* is None.
+    """
+    if roi is None:
+        return mask
+    full = np.zeros((frame_h, frame_w), dtype=np.uint8)
+    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
+    resized = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+    full[y : y + h, x : x + w] = resized
+    return full
+
+
+def _mask_to_rgb(mask: np.ndarray) -> np.ndarray:
+    """Convert a binary (0/1) mask to an RGB image using TONGUE_COLOR."""
+    rgb = np.zeros((mask.shape[0], mask.shape[1], 3), dtype=np.uint8)
+    rgb[mask > 0] = TONGUE_COLOR
+    return rgb
+
+
+# ── Video encoding ─────────────────────────────────────────────────────────────
+
+
+def _open_ffmpeg_writer(
+    output_path: Path, width: int, height: int, fps: float
+) -> subprocess.Popen:
+    """Open an ffmpeg process that accepts raw BGR24 frames on stdin."""
+    use_nvenc = shutil.which("nvidia-smi") is not None
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "pipe:0",
+    ]
+    if use_nvenc:
+        cmd += [
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p1",
+            "-tune",
+            "ll",
+            "-rc",
+            "constqp",
+            "-qp",
+            "23",
+        ]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"]
+    keyint = max(1, round(fps))
+    cmd += [
+        "-g",
+        str(keyint),
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
 # ── Inference modes ────────────────────────────────────────────────────────────
+
+
+def _frame_reader(
+    cap: cv2.VideoCapture,
+    roi: Optional[dict],
+    transform: A.Compose,
+    batch_size: int,
+    q: queue.Queue,
+    context_frames: int = 0,
+) -> None:
+    """Background thread: decode, crop, and transform batches.
+
+    Each batch item is ``(frame_bgr, crop_gray, tensor)``.
+    Puts ``None`` as a sentinel when the video is exhausted.
+
+    When *context_frames* > 0, a sliding window of neighbouring frames is
+    maintained and stacked along the channel dimension of the tensor.
+    """
+    n_ctx = context_frames
+
+    if n_ctx == 0:
+        # Original fast path — no context
+        while True:
+            batch: list[tuple[np.ndarray, np.ndarray, torch.Tensor]] = []
+            for _ in range(batch_size):
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                crop = crop_to_roi(gray, roi) if roi is not None else gray
+                tensor = transform(image=crop[:, :, np.newaxis])["image"]
+                batch.append((frame, crop, tensor))
+            q.put(batch if batch else None)
+            if not batch:
+                break
+        return
+
+    # ── Context mode: sliding window ──────────────────────────────────────
+    # Each entry is (frame_bgr, crop_gray, channel_tensor) or None.
+    # Transforms are applied once per frame on entry, not re-applied each
+    # time the window slides.
+    window_size = 1 + 2 * n_ctx
+    window: deque[tuple[np.ndarray, np.ndarray, torch.Tensor] | None] = deque(maxlen=window_size)
+
+    # Pre-compute the zero-padding tensor
+    zero_t: torch.Tensor | None = None
+
+    def _decode_entry(frame_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        crop = crop_to_roi(gray, roi) if roi is not None else gray
+        t = transform(image=crop[:, :, np.newaxis])["image"]
+        return (frame_bgr, crop, t)
+
+    # Left padding for frames before the start of the video
+    for _ in range(n_ctx):
+        window.append(None)
+
+    # Pre-buffer: read center frame + right context for first output
+    exhausted = False
+    for _ in range(n_ctx + 1):
+        ret, frame = cap.read()
+        if not ret:
+            exhausted = True
+            window.append(None)
+        else:
+            window.append(_decode_entry(frame))
+
+    batch: list[tuple[np.ndarray, np.ndarray, torch.Tensor]] = []
+    while True:
+        # Center is always at index n_ctx in the window
+        entries = list(window)
+        center = entries[n_ctx]
+        if center is None:
+            break
+
+        frame_bgr, center_crop, _ = center
+
+        # Build multi-channel tensor from pre-computed channel tensors
+        channels: list[torch.Tensor] = []
+        for entry in entries:
+            if entry is not None:
+                channels.append(entry[2])
+            else:
+                if zero_t is None:
+                    z = np.zeros_like(center_crop)[:, :, np.newaxis]
+                    zero_t = transform(image=z)["image"]
+                channels.append(zero_t)
+
+        tensor = torch.cat(channels, dim=0)
+        batch.append((frame_bgr, center_crop, tensor))
+
+        if len(batch) == batch_size:
+            q.put(batch)
+            batch = []
+
+        # Slide window: read next frame (or pad with None at end)
+        if not exhausted:
+            ret, frame = cap.read()
+            if not ret:
+                exhausted = True
+                window.append(None)
+            else:
+                window.append(_decode_entry(frame))
+        else:
+            window.append(None)
+
+    if batch:
+        q.put(batch)
+    q.put(None)
+
+
+def _overlay_thread(
+    roi: Optional[dict],
+    oq: queue.Queue,
+    fq: queue.Queue,
+    profile_times: Optional[dict] = None,
+) -> None:
+    """Composite overlay frames and pass rendered numpy arrays to the write queue.
+
+    Receives lists of ``(frame_bgr, crop_gray, mask)`` from *oq*.
+    Puts lists of ``np.ndarray`` (BGR frames) into *fq*. ``None`` is the sentinel.
+    """
+    t_overlay = 0.0
+    for batch in iter(oq.get, None):
+        frames = []
+        for frame, crop_gray, mask in batch:
+            t0 = time.perf_counter()
+            if roi is not None:
+                crop_bgr = cv2.cvtColor(crop_gray, cv2.COLOR_GRAY2BGR)
+                vis_crop = overlay(crop_bgr, mask)
+                frames.append(_embed_roi(frame, vis_crop, roi))
+            else:
+                frames.append(overlay(frame, mask))
+            t_overlay += time.perf_counter() - t0
+        fq.put(frames)
+    fq.put(None)
+    if profile_times is not None:
+        profile_times["overlay"] = t_overlay
+
+
+def _ffmpeg_writer(
+    proc: subprocess.Popen,
+    fq: queue.Queue,
+    profile_times: Optional[dict] = None,
+) -> None:
+    """Write rendered frames to ffmpeg stdin.
+
+    Receives lists of ``np.ndarray`` from *fq*. ``None`` is the sentinel.
+    """
+    t_write = 0.0
+    stdin = proc.stdin
+    assert stdin is not None
+    for frames in iter(fq.get, None):
+        for frame in frames:
+            t0 = time.perf_counter()
+            stdin.write(frame.tobytes())
+            t_write += time.perf_counter() - t0
+    if profile_times is not None:
+        profile_times["write"] = t_write
+
+
+def _cv2_writer(
+    vw: cv2.VideoWriter,
+    fq: queue.Queue,
+    profile_times: Optional[dict] = None,
+) -> None:
+    """Write rendered frames via OpenCV VideoWriter.
+
+    Receives lists of ``np.ndarray`` from *fq*. ``None`` is the sentinel.
+    """
+    t_write = 0.0
+    for frames in iter(fq.get, None):
+        for frame in frames:
+            t0 = time.perf_counter()
+            vw.write(frame)
+            t_write += time.perf_counter() - t0
+    if profile_times is not None:
+        profile_times["write"] = t_write
 
 
 def infer_video(
@@ -207,6 +522,13 @@ def infer_video(
     threshold: float,
     roi: Optional[dict],
     masks_output: Optional[Path] = None,
+    batch_size: int = 1,
+    profile: bool = False,
+    export_dataset_dir: Optional[Path] = None,
+    stride: int = 0,
+    skip_empty: bool = True,
+    gt_dataset_dir: Optional[Path] = None,
+    context_frames: int = 0,
 ) -> None:
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -214,48 +536,239 @@ def infer_video(
     vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    writer = None
+    proc = None
+    cv2_vw = None
+    overlay_th: threading.Thread | None = None
+    write_th: threading.Thread | None = None
+    oq: queue.Queue | None = None  # inference → overlay thread
+    writer_times: dict[str, float] = {}
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(str(output_path), fourcc, fps, (vid_w, vid_h))
+        oq = queue.Queue(maxsize=2)
+        fq: queue.Queue = queue.Queue(maxsize=2)
+        pt = writer_times if profile else None
+        overlay_th = threading.Thread(
+            target=_overlay_thread, args=(roi, oq, fq, pt), daemon=True
+        )
+        # Try ffmpeg first, fall back to OpenCV VideoWriter
+        if shutil.which("ffmpeg"):
+            proc = _open_ffmpeg_writer(output_path, vid_w, vid_h, fps)
+            write_th = threading.Thread(
+                target=_ffmpeg_writer, args=(proc, fq, pt), daemon=True
+            )
+        else:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            cv2_vw = cv2.VideoWriter(str(output_path), fourcc, fps, (vid_w, vid_h))
+            write_th = threading.Thread(
+                target=_cv2_writer, args=(cv2_vw, fq, pt), daemon=True
+            )
+            print("Warning: ffmpeg not found, using OpenCV VideoWriter (slower)")
+        overlay_th.start()
+        write_th.start()
 
-    # Collect masks if requested
-    masks_list = [] if masks_output else None
+    # Mask output: .npz (in-memory, compressed) or .bin (streamed, packed bits + JSON sidecar)
+    masks_file = None
+    masks_array: np.ndarray | None = None
+    mask_count = 0
+    mask_h = roi["h"] if roi else vid_h
+    mask_w = roi["w"] if roi else vid_w
+    if masks_output is not None:
+        masks_output.parent.mkdir(parents=True, exist_ok=True)
+        if masks_output.suffix == ".npz":
+            masks_array = np.zeros((total, mask_h, mask_w), dtype=np.uint8)
+        else:
+            masks_file = open(masks_output, "wb")
 
-    for _ in tqdm(range(total), desc="Video inference"):
-        ret, frame = cap.read()
-        if not ret:
+    # Dataset export setup
+    export_frames: dict[str, dict] = {}
+    export_qa_stats: list[tuple[str, dict]] = []  # (frame_id, stats)
+    export_qa_masks: list[np.ndarray] = []  # masks for boundary_iou
+    rel_video = os.path.relpath(str(video_path))
+    if export_dataset_dir is not None:
+        for subdir in ("JPEGImages", "SegmentationClass", "SegmentationObject",
+                        "ImageSets/Segmentation"):
+            (export_dataset_dir / subdir).mkdir(parents=True, exist_ok=True)
+    if stride <= 0:
+        stride = 1
+
+    # Ground truth masks for IoU comparison
+    gt_masks: dict[int, Path] = {}
+    if gt_dataset_dir is not None and export_dataset_dir is not None:
+        gt_seg_dir = gt_dataset_dir / "SegmentationClass"
+        if gt_seg_dir.exists():
+            gt_export_json = gt_dataset_dir / "export.json"
+            if gt_export_json.exists():
+                gt_data = json.loads(gt_export_json.read_text(encoding="utf-8"))
+                for fid, finfo in gt_data.get("frames", {}).items():
+                    if finfo.get("video") == rel_video:
+                        gt_path = gt_seg_dir / f"{fid}.png"
+                        if gt_path.exists():
+                            gt_masks[finfo["frame_index"]] = gt_path
+            if gt_masks:
+                print(f"Ground truth: {len(gt_masks)} masks from {gt_dataset_dir}")
+    skipped_empty = 0
+    skipped_labeled = 0
+    gt_iou_scores: list[float] = []
+    export_candidate_count = 0  # counts frames that pass filters (for stride)
+
+    frame_counter = 0
+
+    # Prefetch batches so decode overlaps with GPU inference
+    rq: queue.Queue = queue.Queue(maxsize=4)
+    reader = threading.Thread(
+        target=_frame_reader,
+        args=(cap, roi, transform, batch_size, rq, context_frames),
+        daemon=True,
+    )
+    reader.start()
+
+    t_queue = 0.0
+    t_predict = 0.0
+    t_post = 0.0
+
+    pbar = tqdm(total=total, desc="Video inference")
+    while True:
+        t0 = time.perf_counter()
+        batch = rq.get()
+        if batch is None:
             break
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        crop_rgb, mask, _ = predict(model, rgb, transform, device, threshold, roi)
+        t_queue += time.perf_counter() - t0
 
-        # Store mask for export (ROI-sized)
-        if masks_list is not None:
-            masks_list.append(mask)
+        t0 = time.perf_counter()
+        frames_bgr, crops_gray, tensors = zip(*batch)
+        crop_sizes = [(c.shape[0], c.shape[1]) for c in crops_gray]
+        if profile and device.type == "cuda":
+            torch.cuda.synchronize(device)
+        results = predict_batch(model, list(tensors), crop_sizes, device, threshold, batch_size)
+        if profile and device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t_predict += time.perf_counter() - t0
 
-        if writer is not None:
-            if roi is not None:
-                crop_bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
-                vis_crop = overlay(crop_bgr, mask)
-                writer.write(_embed_roi(frame, vis_crop, roi))
-            else:
-                writer.write(overlay(frame, mask))
+        t0 = time.perf_counter()
+        write_batch = []
+        for frame, crop_gray, (mask, confidence) in zip(
+            frames_bgr, crops_gray, results
+        ):
+            if masks_file is not None:
+                masks_file.write(np.packbits(mask, axis=None).tobytes())
+                mask_count += 1
+            elif masks_array is not None:
+                masks_array[mask_count] = mask
+                mask_count += 1
+            if oq is not None:
+                write_batch.append((frame, crop_gray, mask))
 
+            # Dataset export: skip labeled, filter by content, then stride
+            if export_dataset_dir is not None:
+                # Skip frames that already have labels — no need to re-predict.
+                # But first compute GT IoU so we can evaluate prediction quality.
+                if frame_counter in gt_masks:
+                    gt_rgb = np.array(Image.open(gt_masks[frame_counter]))
+                    gt_bin = np.any(gt_rgb > 0, axis=-1).astype(np.uint8)
+                    # GT masks are full-frame; crop to ROI to match prediction
+                    if roi is not None:
+                        gt_crop = gt_bin[
+                            roi["y"]:roi["y"] + roi["h"],
+                            roi["x"]:roi["x"] + roi["w"],
+                        ]
+                    else:
+                        gt_crop = gt_bin
+                    if mask.shape == gt_crop.shape:
+                        intersection = int((mask & gt_crop).sum())
+                        union = int((mask | gt_crop).sum())
+                        iou = intersection / max(union, 1)
+                        gt_iou_scores.append(iou)
+                    skipped_labeled += 1
+                    frame_counter += 1
+                    continue
+                area = int(mask.sum())
+                if skip_empty and area == 0:
+                    skipped_empty += 1
+                    frame_counter += 1
+                    continue
+                # Stride downsamples the candidate frames, not raw video frames
+                export_candidate_count += 1
+                if (export_candidate_count - 1) % stride != 0:
+                    frame_counter += 1
+                    continue
+                fid = make_frame_id(frame_counter, rel_video)
+                # Save full-frame JPEG
+                jpeg_path = export_dataset_dir / "JPEGImages" / f"{fid}.jpg"
+                cv2.imwrite(str(jpeg_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                # Embed crop mask into full frame, convert to RGB PNG
+                full_mask = _embed_mask_in_frame(mask, roi, vid_h, vid_w)
+                mask_rgb = _mask_to_rgb(full_mask)
+                seg_class = export_dataset_dir / "SegmentationClass" / f"{fid}.png"
+                Image.fromarray(mask_rgb).save(seg_class)
+                seg_obj = export_dataset_dir / "SegmentationObject" / f"{fid}.png"
+                shutil.copy(seg_class, seg_obj)
+                # Collect frame metadata + QA stats
+                export_frames[fid] = {
+                    "video": rel_video,
+                    "frame_index": frame_counter,
+                }
+                stats = qa.frame_stats(mask, confidence)
+                export_qa_stats.append((fid, stats))
+                export_qa_masks.append(mask)
+
+            frame_counter += 1
+        if oq is not None and write_batch:
+            oq.put(write_batch)
+        t_post += time.perf_counter() - t0
+
+        pbar.update(len(batch))
+    pbar.close()
+
+    reader.join()
     cap.release()
-    if writer is not None:
-        writer.release()
+    if oq is not None:
+        oq.put(None)  # signal overlay thread to stop (chains to write thread)
+    if overlay_th is not None:
+        overlay_th.join()
+    if write_th is not None:
+        write_th.join()
+
+    if profile:
+        t_total = t_queue + t_predict + t_post
+        print(f"\n── Profile ({'with' if oq else 'without'} overlay) ──")
+        print(f"  Decode/queue wait: {t_queue:7.1f}s  ({t_queue/t_total*100:4.1f}%)")
+        print(f"  Transform + GPU:   {t_predict:7.1f}s  ({t_predict/t_total*100:4.1f}%)")
+        print(f"  Mask + enqueue:    {t_post:7.1f}s  ({t_post/t_total*100:4.1f}%)")
+        print(f"  Total:             {t_total:7.1f}s")
+        if oq is not None and writer_times:
+            print(f"  Writer thread:")
+            print(f"    Overlay:         {writer_times['overlay']:7.1f}s")
+            print(f"    ffmpeg write:    {writer_times['write']:7.1f}s")
+    if proc is not None:
+        proc.stdin.close()  # type: ignore[union-attr]
+        proc.wait()
+    if cv2_vw is not None:
+        cv2_vw.release()
+    if output_path is not None:
         print(f"Saved overlay video → {output_path}")
 
-    # Save compressed binary masks
-    if masks_output and masks_list:
-        masks_output.parent.mkdir(parents=True, exist_ok=True)
-        masks_array = np.array(masks_list, dtype=np.uint8)  # Shape: (frames, h, w)
-        
-        # Pack bits for 8x compression (8 pixels per byte)
+    # Save masks
+    if masks_file is not None:
+        masks_file.close()
+        import math
+        sidecar = masks_output.with_suffix(".json")
+        meta = {
+            "shape": [mask_count, mask_h, mask_w],
+            "bytes_per_frame": math.ceil(mask_h * mask_w / 8),
+            "roi": roi,
+            "fps": fps,
+        }
+        sidecar.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        raw_mb = mask_count * mask_h * mask_w / (1024 * 1024)
+        packed_mb = masks_output.stat().st_size / (1024 * 1024)
+        print(
+            f"Saved binary masks → {masks_output} + {sidecar.name}  "
+            f"({mask_count} frames, {mask_h}×{mask_w}px)\n"
+            f"Packed: {raw_mb:.1f} MB → {packed_mb:.2f} MB ({raw_mb / packed_mb:.1f}x)"
+        )
+    elif masks_array is not None:
+        masks_array = masks_array[:mask_count]
         packed = np.packbits(masks_array, axis=None)
-        
-        # Save with metadata to reconstruct
         np.savez_compressed(
             masks_output,
             packed_masks=packed,
@@ -263,15 +776,55 @@ def infer_video(
             roi=roi if roi else {},
             fps=fps,
         )
-        
-        original_mb = masks_array.nbytes / (1024 * 1024)
+        raw_mb = masks_array.nbytes / (1024 * 1024)
         compressed_mb = masks_output.stat().st_size / (1024 * 1024)
-        ratio = original_mb / compressed_mb if compressed_mb > 0 else 0
         print(
             f"Saved binary masks → {masks_output}  "
-            f"({masks_array.shape[0]} frames, {masks_array.shape[1]}×{masks_array.shape[2]}px)\n"
-            f"Compression: {original_mb:.1f} MB → {compressed_mb:.2f} MB ({ratio:.1f}x)"
+            f"({mask_count} frames, {mask_h}×{mask_w}px)\n"
+            f"Compressed: {raw_mb:.1f} MB → {compressed_mb:.2f} MB ({raw_mb / compressed_mb:.1f}x)"
         )
+
+    # Write dataset export (default.txt + export.json with QA)
+    if export_dataset_dir is not None and export_qa_stats:
+        frame_ids = [fid for fid, _ in export_qa_stats]
+        stats_list = [s for _, s in export_qa_stats]
+        qa.temporal_stats(stats_list, masks=export_qa_masks or None)
+        qa.flag_frames(stats_list)
+
+        # Write default.txt
+        default_txt = export_dataset_dir / "ImageSets" / "Segmentation" / "default.txt"
+        content = "".join(f"{fid}\n" for fid in sorted(frame_ids))
+        tmp = default_txt.with_suffix(".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, default_txt)
+
+        # Build and write export.json
+        for fid, s in zip(frame_ids, stats_list):
+            export_frames[fid]["qa"] = s
+        export_data = {
+            "frames": export_frames,
+            "rois": {rel_video: roi} if roi else {},
+            "annotations": {},
+            "qa": qa.qa_summary(stats_list, frame_ids),
+        }
+        export_json = export_dataset_dir / "export.json"
+        tmp = export_json.with_suffix(".tmp")
+        tmp.write_text(json.dumps(export_data, indent=2), encoding="utf-8")
+        os.replace(tmp, export_json)
+
+        flagged = export_data["qa"]["flagged_count"]
+        parts = [f"{len(frame_ids)} frames", f"{flagged} flagged"]
+        if skipped_labeled:
+            parts.append(f"{skipped_labeled} already-labeled skipped")
+        if skipped_empty:
+            parts.append(f"{skipped_empty} empty skipped")
+        if gt_iou_scores:
+            arr = np.array(gt_iou_scores)
+            parts.append(
+                f"GT IoU: mean={arr.mean():.4f} median={np.median(arr):.4f} "
+                f"(n={len(arr)})"
+            )
+        print(f"Saved dataset → {export_dataset_dir}  ({', '.join(parts)})")
 
 
 def infer_frames(
@@ -296,8 +849,8 @@ def infer_frames(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     for img_path in tqdm(image_paths, desc="Frame inference"):
-        rgb = np.array(Image.open(img_path).convert("RGB"))
-        _, mask, confidence = predict(model, rgb, transform, device, threshold, roi)
+        gray = np.array(Image.open(img_path).convert("L"))
+        _, mask, confidence = predict(model, gray, transform, device, threshold, roi)
         np.savez_compressed(
             output_dir / f"{img_path.stem}.npz",
             mask=mask,
@@ -320,13 +873,14 @@ class InferSettings(BaseSettings):
 
     video: CliPositionalArg[str]
     checkpoint: str = Field(
-        "checkpoints/best.pth", description="Checkpoint file to load"
+        "checkpoints/unet/best.pth", description="Checkpoint file to load"
     )
     overlay: str | None = Field(
-        None, description="Save overlay video to this path (e.g. predictions/overlay.mp4)"
+        None,
+        description="Save overlay video to this path (e.g. predictions/overlay.mp4)",
     )
     save_masks: str | None = Field(
-        None, description="Save binary masks to compressed .npz file (e.g. masks.npz)"
+        None, description="Save packed binary masks to file (e.g. masks.bin)"
     )
     threshold: float = Field(0.5, description="Sigmoid threshold for binary mask")
     img_h: int | None = Field(
@@ -339,8 +893,32 @@ class InferSettings(BaseSettings):
         str(_DEFAULT_EXPORT_JSON),
         description="Path to labeled-data/export.json (used to read per-video ROIs)",
     )
+    roi: str | None = Field(
+        None, description="Manual ROI as 'x,y,w,h' (overrides export.json lookup)"
+    )
     no_roi: bool = Field(
         False, description="Disable ROI cropping and run inference on the full frame"
+    )
+    batch_size: int = Field(
+        _DEFAULT_BATCH_SIZE, description="Batch size for inference"
+    )
+    profile: bool = Field(
+        False, description="Print per-stage timing breakdown (adds GPU sync overhead)"
+    )
+    export_dataset: str | None = Field(
+        None,
+        description="Export predictions as a VOC dataset to this directory (e.g. predictions/)",
+    )
+    stride: int | None = Field(
+        None,
+        description="Keep every Nth candidate frame after filtering (default: 1, no downsampling)",
+    )
+    include_empty: bool = Field(
+        False, description="Include frames with no detected tongue in the export"
+    )
+    gt_dataset: str | None = Field(
+        None,
+        description="Ground truth dataset dir for IoU comparison (default: labeled-data/)",
     )
 
     @classmethod
@@ -353,38 +931,87 @@ class InferSettings(BaseSettings):
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (
-            CliSettingsSource(settings_cls, cli_parse_args=True),
+            CliSettingsSource(settings_cls, cli_parse_args=True, cli_implicit_flags=True, cli_kebab_case=True),
             TomlConfigSettingsSource(settings_cls),
         )
 
     def cli_cmd(self) -> None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        print(f"Device: {device}")
+        if device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cudnn.benchmark = True
 
         model, cfg = load_model(Path(self.checkpoint), device)
 
         video_path = Path(self.video)
-        active_roi = None if self.no_roi else load_roi(video_path, Path(self.export_json))
-        if self.no_roi:
-            print("ROI check: disabled (--no-roi)")
-        elif active_roi is not None:
-            print(
-                f"ROI check: [OK]  {video_path}\n"
-                f"           x={active_roi['x']} y={active_roi['y']} "
-                f"{active_roi['w']}x{active_roi['h']} px"
-            )
+        if self.roi is not None:
+            parts = [int(x) for x in self.roi.split(",")]
+            active_roi = {"x": parts[0], "y": parts[1], "w": parts[2], "h": parts[3]}
+        elif self.no_roi:
+            active_roi = None
         else:
-            print(f"ROI check: [MISSING]  {video_path}")
+            active_roi = load_roi(video_path, Path(self.export_json))
 
         img_h = self.img_h or cfg.get("img_h", 384)
         img_w = self.img_w or cfg.get("img_w", 512)
+        ctx = cfg.get("context_frames", 0)
         transform = get_transform(img_h, img_w)
         overlay_path = Path(self.overlay) if self.overlay else None
         masks_path = Path(self.save_masks) if self.save_masks else None
+        export_dir = Path(self.export_dataset) if self.export_dataset else None
 
-        if overlay_path is None and masks_path is None:
-            print("No output requested. Use --overlay and/or --save_masks. Run with -h for help.")
+        if overlay_path is None and masks_path is None and export_dir is None:
+            print(
+                "No output requested. Use --overlay, --save_masks, and/or "
+                "--export_dataset. Run with -h for help."
+            )
             return
+
+        # ── Config summary ────────────────────────────────────────────────────
+        model_name = cfg.get("model", "unet")
+        features = tuple(cfg.get("features", [16, 32, 64, 128]))
+        in_channels = cfg.get("in_channels", 1)
+        epoch = cfg.get("_epoch", "?")
+
+        outputs: list[str] = []
+        if overlay_path:
+            outputs.append(f"overlay={overlay_path}")
+        if masks_path:
+            outputs.append(f"masks={masks_path}")
+        if export_dir:
+            outputs.append(f"export={export_dir}")
+
+        ctx_label = f"  context_frames={ctx}" if ctx else ""
+
+        print(f"\n{'── Config ':─<52}")
+        print(f"Device:     {device}")
+        print(f"Checkpoint: {self.checkpoint}  (epoch {epoch})")
+        print(f"Model:      {model_name}  features={features}  in_channels={in_channels}")
+        print(f"Image:      {img_w}x{img_h}{ctx_label}")
+        print(f"Threshold:  {self.threshold}  batch_size={self.batch_size}")
+        print(f"Output:     {', '.join(outputs)}")
+        if self.no_roi:
+            print("ROI:        disabled (--no-roi)")
+        elif active_roi is not None:
+            print(
+                f"ROI:        [OK]  x={active_roi['x']} y={active_roi['y']} "
+                f"{active_roi['w']}x{active_roi['h']} px"
+            )
+        else:
+            print(f"ROI:        [MISSING]  {video_path}")
+        print()
+
+        bs = self.batch_size
+        print("Compiling model (first batch will be slow)...", flush=True)
+        model = torch.compile(model)
+
+        # Ground truth dataset for IoU comparison
+        gt_dir: Path | None = None
+        if export_dir is not None:
+            if self.gt_dataset is not None:
+                gt_dir = Path(self.gt_dataset)
+            elif Path("labeled-data/export.json").exists():
+                gt_dir = Path("labeled-data")
 
         infer_video(
             model,
@@ -395,6 +1022,13 @@ class InferSettings(BaseSettings):
             self.threshold,
             active_roi,
             masks_output=masks_path,
+            batch_size=bs,
+            profile=self.profile,
+            export_dataset_dir=export_dir,
+            stride=self.stride or 0,
+            skip_empty=not self.include_empty,
+            gt_dataset_dir=gt_dir,
+            context_frames=ctx,
         )
 
 

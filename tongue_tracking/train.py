@@ -17,7 +17,7 @@ Resuming
 
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import torch
 import torch.nn as nn
@@ -25,21 +25,24 @@ from pydantic import Field
 from pydantic_settings import (
     BaseSettings,
     CliApp,
+    CliImplicitFlag,
     CliSettingsSource,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     TomlConfigSettingsSource,
 )
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm import tqdm
 
+import numpy as np
 from PIL import Image as _PILImage
 
-from .dataset import TongueSegDataset
+from .dataset import TongueSegDataset, _parse_export_json
+from .roi import crop_to_roi
 from .unet import build_model, count_parameters
 
 
-# ── ROI check ─────────────────────────────────────────────────────────────────
+# ── Dataset checks ────────────────────────────────────────────────────────────
 
 
 def _check_rois(dataset_dir: Path) -> None:
@@ -68,11 +71,65 @@ def _check_rois(dataset_dir: Path) -> None:
             print(f"  [MISSING]  {video}")
 
 
+def _check_frame_consistency(dataset_dir: Path) -> None:
+    """Verify all frames produce consistent dimensions after ROI cropping.
+
+    Catches mixed-resolution datasets (e.g. 384x512 frames under a 720x540 ROI)
+    that would silently distort training data or crash with context frames.
+    """
+    img_dir = dataset_dir / "JPEGImages"
+    jpegs = sorted(img_dir.glob("*.jpg"))
+    if not jpegs:
+        return
+
+    roi_map, _, _ = _parse_export_json(dataset_dir)
+
+    sizes: dict[tuple[int, int], list[str]] = {}
+    for p in jpegs:
+        img = np.array(_PILImage.open(p).convert("L"))
+        roi = roi_map.get(p.stem)
+        if roi is not None:
+            img = crop_to_roi(img, roi)
+        hw = img.shape[:2]
+        sizes.setdefault(hw, []).append(p.stem)
+
+    if len(sizes) <= 1:
+        return
+
+    print("\nERROR: Inconsistent frame sizes after ROI cropping:")
+    for (h, w), frame_ids in sorted(sizes.items(), key=lambda x: -len(x[1])):
+        examples = ", ".join(frame_ids[:3])
+        suffix = f" ... (+{len(frame_ids) - 3} more)" if len(frame_ids) > 3 else ""
+        print(f"  {w}x{h}: {len(frame_ids)} frames  (e.g. {examples}{suffix})")
+    print(
+        "\nFrames were likely exported at a different resolution than the "
+        "current ROI expects.\nRemove stale frames or re-export them. "
+        "Use --skip-frame-check to bypass this check."
+    )
+    raise SystemExit(1)
+
+
 # ── Image size inference ───────────────────────────────────────────────────────
 
 
 def _infer_image_size(dataset_dir: Path) -> tuple[int, int] | None:
-    """Read the first JPEG in JPEGImages/ and return (height, width), or None."""
+    """Return (height, width) for the training resolution.
+
+    Prefers the ROI dimensions from ``export.json`` (since images are
+    stored full-frame and cropped to the ROI at load time).  Falls back
+    to the first JPEG's dimensions for datasets without an ROI.
+    """
+    export_path = dataset_dir / "export.json"
+    if export_path.exists():
+        try:
+            data = json.loads(export_path.read_text(encoding="utf-8"))
+            rois = data.get("rois", {})
+            if rois:
+                roi = next(iter(rois.values()))
+                return roi["h"], roi["w"]
+        except Exception:
+            pass
+
     img_dir = dataset_dir / "JPEGImages"
     jpegs = sorted(img_dir.glob("*.jpg"))
     if not jpegs:
@@ -84,6 +141,22 @@ def _infer_image_size(dataset_dir: Path) -> tuple[int, int] | None:
         return None
 
 
+# ── AMP helpers ───────────────────────────────────────────────────────────────
+
+
+def _amp_dtype(device: torch.device) -> torch.dtype | None:
+    """Return the best autocast dtype for *device*, or ``None`` to disable AMP.
+
+    Prefers BF16 (Ampere+) which has full FP32 range and needs no GradScaler.
+    Falls back to FP16 on older CUDA GPUs.  Returns ``None`` on CPU.
+    """
+    if device.type != "cuda":
+        return None
+    if torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
+
+
 # ── Loss functions ─────────────────────────────────────────────────────────────
 
 
@@ -91,14 +164,61 @@ def dice_loss(
     logits: torch.Tensor, targets: torch.Tensor, smooth: float = 1.0
 ) -> torch.Tensor:
     probs = torch.sigmoid(logits).view(-1)
-    targets = targets.view(-1)
-    inter = (probs * targets).sum()
-    return 1.0 - (2.0 * inter + smooth) / (probs.sum() + targets.sum() + smooth)
+    tgt = targets.view(-1)
+    inter = (probs * tgt).sum()
+    return 1.0 - (2.0 * inter + smooth) / (probs.sum() + tgt.sum() + smooth)
 
 
-def combined_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    bce = nn.functional.binary_cross_entropy_with_logits(logits, targets)
-    return 0.5 * bce + 0.5 * dice_loss(logits, targets)
+def focal_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    alpha: float = 0.75,
+    gamma: float = 2.0,
+) -> torch.Tensor:
+    """Focal loss: downweights easy pixels, concentrates gradient on hard ones.
+
+    *alpha* balances positive vs negative (higher → more weight on positives).
+    *gamma* controls how aggressively easy pixels are downweighted (0 = plain BCE).
+    """
+    bce = nn.functional.binary_cross_entropy_with_logits(
+        logits, targets, reduction="none"
+    )
+    probs = torch.sigmoid(logits)
+    p_t = probs * targets + (1 - probs) * (1 - targets)
+    alpha_t = alpha * targets + (1 - alpha) * (1 - targets)
+    return (alpha_t * (1 - p_t) ** gamma * bce).mean()
+
+
+def make_loss_fn(
+    loss: str = "bce",
+    pos_weight: float = 1.0,
+    focal_alpha: float = 0.75,
+    focal_gamma: float = 2.0,
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Return a ``(logits, targets) -> scalar`` loss function.
+
+    All modes compute ``0.5 * pixel_loss + 0.5 * dice_loss``.
+    """
+    if loss == "focal":
+
+        def _focal_combined(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            return 0.5 * focal_loss(logits, targets, focal_alpha, focal_gamma) + 0.5 * dice_loss(
+                logits, targets
+            )
+
+        return _focal_combined
+
+    # Default: BCE (optionally weighted)
+    pw = torch.tensor([pos_weight]) if pos_weight != 1.0 else None
+
+    def _bce_combined(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        pw_dev = pw.to(logits.device) if pw is not None else None
+        bce = nn.functional.binary_cross_entropy_with_logits(
+            logits, targets, pos_weight=pw_dev
+        )
+        return 0.5 * bce + 0.5 * dice_loss(logits, targets)
+
+    return _bce_combined
 
 
 @torch.no_grad()
@@ -118,22 +238,33 @@ def train_one_epoch(
     model: nn.Module,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
-    scaler: torch.amp.GradScaler,
     device: torch.device,
-    use_amp: bool,
+    amp_dtype: torch.dtype | None,
+    loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    scaler: torch.amp.GradScaler | None = None,
 ) -> float:
     model.train()
     total_loss = 0.0
     for images, masks in tqdm(loader, desc="  train", leave=False):
-        images, masks = images.to(device), masks.to(device)
+        images = images.to(device, non_blocking=True)
+        masks = masks.to(device, non_blocking=True)
         optimizer.zero_grad()
-        with torch.autocast(device_type=device.type, enabled=use_amp):
-            loss = combined_loss(model(images), masks)
-        scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)
-        nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        scaler.step(optimizer)
-        scaler.update()
+        with torch.autocast(
+            device_type=device.type,
+            dtype=amp_dtype or torch.float32,
+            enabled=amp_dtype is not None,
+        ):
+            loss = loss_fn(model(images), masks)
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
         total_loss += loss.item()
     return total_loss / len(loader)
 
@@ -143,15 +274,21 @@ def eval_one_epoch(
     model: nn.Module,
     loader: DataLoader,
     device: torch.device,
-    use_amp: bool,
+    amp_dtype: torch.dtype | None,
+    loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
 ) -> tuple[float, float]:
     model.eval()
     total_loss, total_iou = 0.0, 0.0
     for images, masks in tqdm(loader, desc="  val  ", leave=False):
-        images, masks = images.to(device), masks.to(device)
-        with torch.autocast(device_type=device.type, enabled=use_amp):
+        images = images.to(device, non_blocking=True)
+        masks = masks.to(device, non_blocking=True)
+        with torch.autocast(
+            device_type=device.type,
+            dtype=amp_dtype or torch.float32,
+            enabled=amp_dtype is not None,
+        ):
             logits = model(images)
-        total_loss += combined_loss(logits, masks).item()
+        total_loss += loss_fn(logits, masks).item()
         total_iou += iou_score(logits, masks)
     return total_loss / len(loader), total_iou / len(loader)
 
@@ -160,20 +297,21 @@ def eval_one_epoch(
 
 
 def save_checkpoint(
-    path: Path, model, optimizer, scheduler, scaler, epoch, best_val_loss, cfg
+    path: Path, model, optimizer, scheduler, epoch, best_val_loss, cfg, scaler=None
 ):
-    torch.save(
-        {
-            "epoch": epoch,
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-            "scaler": scaler.state_dict(),
-            "best_val_loss": best_val_loss,
-            "cfg": cfg,
-        },
-        path,
-    )
+    # Unwrap torch.compile's OptimizedModule so checkpoints are portable
+    raw = getattr(model, "_orig_mod", model)
+    data = {
+        "epoch": epoch,
+        "model": raw.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "best_val_loss": best_val_loss,
+        "cfg": cfg,
+    }
+    if scaler is not None:
+        data["scaler"] = scaler.state_dict()
+    torch.save(data, path)
 
 
 # ── Settings ───────────────────────────────────────────────────────────────────
@@ -188,6 +326,10 @@ class TrainSettings(BaseSettings):
         "unet",
         description="Architecture. Checkpoints saved under checkpoints/<model>/",
     )
+    features: list[int] = Field(
+        [16, 32, 64, 128],
+        description="Channel widths per encoder level (length = network depth)",
+    )
     dataset: str = Field("labeled-data", description="Dataset directory")
     checkpoint_dir: Path | None = Field(
         None,
@@ -197,12 +339,12 @@ class TrainSettings(BaseSettings):
         None,
         description="Checkpoint to resume from (last.pth to continue, best.pth + --new-labels to fine-tune)",
     )
-    new_labels: bool = Field(
+    new_labels: CliImplicitFlag[bool] = Field(
         False,
         description="Reset LR/scheduler when resuming — use after adding new masks",
     )
     epochs: int = Field(300)
-    batch_size: int = Field(4)
+    batch_size: int = Field(16)
     lr: float = Field(1e-3)
     img_h: int | None = Field(
         None,
@@ -217,6 +359,34 @@ class TrainSettings(BaseSettings):
         4, description="Parallel data-loading workers (0 = synchronous)"
     )
     seed: int = Field(42, description="Seed for train/val split")
+    loss: Literal["bce", "focal"] = Field(
+        "bce", description="Loss function: 'bce' (optionally weighted) or 'focal'"
+    )
+    pos_weight: float = Field(
+        1.0,
+        description="Positive class weight for BCE loss (e.g. 50.0 to upweight tongue pixels)",
+    )
+    focal_alpha: float = Field(
+        0.75, description="Focal loss alpha (positive class weight, 0-1)"
+    )
+    focal_gamma: float = Field(
+        2.0, description="Focal loss gamma (easy-pixel downweighting strength)"
+    )
+    neg_ratio: float = Field(
+        -1,
+        description="Ratio of negative (blank) to positive (tongue) frames per epoch. "
+        "0.2 = 1 blank per 5 positive. Default -1 = uniform shuffle.",
+    )
+    context_frames: int = Field(
+        0,
+        description="Number of temporal context frames on each side (0 = single-frame, "
+        "2 = 5-channel input with 2 preceding + 2 following).",
+    )
+    skip_frame_check: CliImplicitFlag[bool] = Field(
+        False,
+        description="Skip the frame consistency check (use if you know frames have "
+        "mixed resolutions intentionally).",
+    )
 
     @classmethod
     def settings_customise_sources(
@@ -228,17 +398,26 @@ class TrainSettings(BaseSettings):
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (
-            CliSettingsSource(settings_cls, cli_parse_args=True),
+            CliSettingsSource(settings_cls, cli_parse_args=True, cli_kebab_case=True),
             TomlConfigSettingsSource(settings_cls),
         )
 
     def cli_cmd(self) -> None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        use_amp = device.type == "cuda"
-        print(f"Device: {device}  AMP: {use_amp}")
+        if device.type == "cuda":
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cudnn.benchmark = True
+
+        amp_dtype = _amp_dtype(device)
+        # FP16 needs GradScaler to avoid gradient underflow; BF16/CPU do not
+        scaler = torch.amp.GradScaler("cuda") if amp_dtype == torch.float16 else None
+        amp_label = {torch.bfloat16: "BF16", torch.float16: "FP16"}.get(
+            amp_dtype, "off"
+        )  # type: ignore[arg-type]
 
         # ── Resolve img size (from first JPEG if not specified) ────────────────
         dataset_dir = Path(self.dataset)
+        img_size_source = "explicit"
         if self.img_h and self.img_w:
             img_h, img_w = self.img_h, self.img_w
         else:
@@ -246,17 +425,54 @@ class TrainSettings(BaseSettings):
             if inferred is not None:
                 img_h = self.img_h or inferred[0]
                 img_w = self.img_w or inferred[1]
-                print(f"Image size inferred from dataset: {img_w}x{img_h}")
+                img_size_source = "inferred from ROI"
             else:
                 img_h = self.img_h or 384
                 img_w = self.img_w or 512
+                img_size_source = "default"
 
         arch = self.model
+        features = tuple(self.features)
+        context_frames = self.context_frames
+
+        # ── Early checkpoint inspection ───────────────────────────────────────
+        # Read saved config before building the dataset/model so that
+        # arch, features, in_channels, and context_frames all match.
+        ckpt_data = None
+        if self.resume:
+            ckpt_data = torch.load(self.resume, map_location=device, weights_only=False)
+            saved_cfg = ckpt_data.get("cfg", {})
+            saved_model = saved_cfg.get("model", arch)
+            saved_features = tuple(saved_cfg.get("features", list(features)))
+            saved_ctx = saved_cfg.get("context_frames", context_frames)
+            if saved_model != arch or saved_features != features or saved_ctx != context_frames:
+                print(
+                    f"NOTE: checkpoint was trained with --model {saved_model!r} "
+                    f"features={saved_features} context_frames={saved_ctx}, "
+                    f"switching to match"
+                )
+                arch = saved_model
+                features = saved_features
+                context_frames = saved_ctx
 
         ckpt_dir = self.checkpoint_dir or Path("checkpoints") / arch
         ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-        cfg = {**self.model_dump(), "img_h": img_h, "img_w": img_w, "model": arch}
+        in_channels = 1 + 2 * context_frames
+        cfg = {
+            **self.model_dump(),
+            "img_h": img_h,
+            "img_w": img_w,
+            "model": arch,
+            "features": list(features),
+            "in_channels": in_channels,
+            "context_frames": context_frames,
+        }
+
+        # ── Loss function ──────────────────────────────────────────────────────
+        loss_fn = make_loss_fn(
+            self.loss, self.pos_weight, self.focal_alpha, self.focal_gamma
+        )
 
         # ── Dataset ────────────────────────────────────────────────────────────
         shared_kwargs = dict(
@@ -264,20 +480,36 @@ class TrainSettings(BaseSettings):
             img_h=img_h,
             img_w=img_w,
             seed=self.seed,
+            context_frames=context_frames,
         )
         train_ds = TongueSegDataset(dataset_dir, train=True, **shared_kwargs)
         val_ds = TongueSegDataset(dataset_dir, train=False, **shared_kwargs)
-        print(f"Train: {len(train_ds)} samples   Val: {len(val_ds)} samples")
-        _check_rois(dataset_dir)
 
+        # ── Weighted sampler ──────────────────────────────────────────────────
+        sampler = None
+        sampler_label = "shuffle"
+        if self.neg_ratio >= 0:
+            pos_flags = train_ds.positive_mask()
+            n_pos = sum(pos_flags)
+            n_neg = len(pos_flags) - n_pos
+            weights = [1.0 if is_pos else self.neg_ratio for is_pos in pos_flags]
+            sampler = WeightedRandomSampler(
+                weights, num_samples=len(train_ds), replacement=True
+            )
+            sampler_label = (
+                f"{n_pos} positive, {n_neg} negative  neg_ratio={self.neg_ratio}"
+            )
+
+        mp = self.workers > 0
         train_loader = DataLoader(
             train_ds,
             batch_size=self.batch_size,
-            shuffle=True,
+            shuffle=(sampler is None),
+            sampler=sampler,
             num_workers=self.workers,
             pin_memory=(device.type == "cuda"),
-            persistent_workers=self.workers > 0,
-            prefetch_factor=4,
+            persistent_workers=mp,
+            prefetch_factor=4 if mp else None,
         )
         val_loader = DataLoader(
             val_ds,
@@ -285,51 +517,63 @@ class TrainSettings(BaseSettings):
             shuffle=False,
             num_workers=self.workers,
             pin_memory=(device.type == "cuda"),
-            persistent_workers=self.workers > 0,
-            prefetch_factor=4,
+            persistent_workers=mp,
+            prefetch_factor=4 if mp else None,
         )
 
         # ── Model + optimiser + scheduler ─────────────────────────────────────
-        model = build_model(arch).to(device)
-        print(f"Model: {arch}   Parameters: {count_parameters(model):,}")
+        model = build_model(arch, features=features, in_channels=in_channels).to(device)
+
+        # ── Config summary ────────────────────────────────────────────────────
+        if self.loss == "focal":
+            loss_label = (
+                f"focal+dice  alpha={self.focal_alpha}  gamma={self.focal_gamma}"
+            )
+        elif self.pos_weight != 1.0:
+            loss_label = f"bce+dice  pos_weight={self.pos_weight}"
+        else:
+            loss_label = "bce+dice"
+
+        ctx_label = ""
+        if context_frames:
+            ctx_label = f"  context_frames={context_frames}"
+
+        print(f"\n{'── Config ':─<52}")
+        print(f"Device:   {device}  AMP: {amp_label}")
+        print(f"Dataset:  {self.dataset}  ({len(train_ds)} train / {len(val_ds)} val)")
+        print(f"Image:    {img_w}x{img_h}  ({img_size_source})")
+        print(
+            f"Model:    {arch}  features={features}  "
+            f"params={count_parameters(model):,}"
+        )
+        print(f"          in_channels={in_channels}{ctx_label}")
+        print(f"Loss:     {loss_label}")
+        print(f"Sampler:  {sampler_label}")
+        print(
+            f"Epochs:   {self.epochs}  lr={self.lr}  "
+            f"batch={self.batch_size}  workers={self.workers}"
+        )
+        _check_rois(dataset_dir)
+        if not self.skip_frame_check:
+            _check_frame_consistency(dataset_dir)
+        print()
 
         optimizer = torch.optim.AdamW(model.parameters(), lr=self.lr, weight_decay=1e-4)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=self.epochs, eta_min=1e-6
         )
-        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
         start_epoch = 0
         best_val_loss = float("inf")
 
         # ── Resume ─────────────────────────────────────────────────────────────
-        if self.resume:
-            ckpt = torch.load(self.resume, map_location=device, weights_only=False)
-
-            saved_model = ckpt.get("cfg", {}).get("model", "unet")
-            if saved_model != arch:
-                print(
-                    f"WARNING: checkpoint was trained with --model {saved_model!r}, "
-                    f"switching to match (ignoring --model {arch!r})"
-                )
-                arch = saved_model
-                cfg["model"] = arch
-                model = build_model(arch).to(device)
-                # Recreate optimizer/scheduler for the new model so their
-                # parameter groups align with the checkpoint before loading state.
-                optimizer = torch.optim.AdamW(
-                    model.parameters(), lr=self.lr, weight_decay=1e-4
-                )
-                scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    optimizer, T_max=self.epochs, eta_min=1e-6
-                )
-
-            model.load_state_dict(ckpt["model"])
-            best_val_loss = ckpt["best_val_loss"]
+        if ckpt_data is not None:
+            model.load_state_dict(ckpt_data["model"])
+            best_val_loss = ckpt_data["best_val_loss"]
 
             if self.new_labels:
                 print(
-                    f"Loaded weights from epoch {ckpt['epoch'] + 1}. "
+                    f"Loaded weights from epoch {ckpt_data['epoch'] + 1}. "
                     f"Starting fresh schedule for {self.epochs} epochs "
                     f"(new-labels mode, lr={self.lr * 0.1:.2e})."
                 )
@@ -340,11 +584,16 @@ class TrainSettings(BaseSettings):
                     optimizer, T_max=self.epochs, eta_min=1e-7
                 )
             else:
-                optimizer.load_state_dict(ckpt["optimizer"])
-                scheduler.load_state_dict(ckpt["scheduler"])
-                scaler.load_state_dict(ckpt["scaler"])
-                start_epoch = ckpt["epoch"] + 1
+                optimizer.load_state_dict(ckpt_data["optimizer"])
+                scheduler.load_state_dict(ckpt_data["scheduler"])
+                if scaler is not None and "scaler" in ckpt_data:
+                    scaler.load_state_dict(ckpt_data["scaler"])
+                start_epoch = ckpt_data["epoch"] + 1
                 print(f"Resuming from epoch {start_epoch} → {self.epochs}")
+
+        # ── Compile ────────────────────────────────────────────────────────────
+        print("Compiling model (first epoch will be slow)...", flush=True)
+        model = torch.compile(model)
 
         # ── Training loop ──────────────────────────────────────────────────────
         log_path = ckpt_dir / "train_log.jsonl"
@@ -352,9 +601,11 @@ class TrainSettings(BaseSettings):
         for epoch in range(start_epoch, self.epochs):
             lr_now = optimizer.param_groups[0]["lr"]
             train_loss = train_one_epoch(
-                model, train_loader, optimizer, scaler, device, use_amp
+                model, train_loader, optimizer, device, amp_dtype, loss_fn, scaler
             )
-            val_loss, val_iou = eval_one_epoch(model, val_loader, device, use_amp)
+            val_loss, val_iou = eval_one_epoch(
+                model, val_loader, device, amp_dtype, loss_fn
+            )
             scheduler.step()
 
             improved = val_loss < best_val_loss
@@ -365,10 +616,10 @@ class TrainSettings(BaseSettings):
                     model,
                     optimizer,
                     scheduler,
-                    scaler,
                     epoch,
                     best_val_loss,
                     cfg,
+                    scaler,
                 )
 
             save_checkpoint(
@@ -376,10 +627,10 @@ class TrainSettings(BaseSettings):
                 model,
                 optimizer,
                 scheduler,
-                scaler,
                 epoch,
                 best_val_loss,
                 cfg,
+                scaler,
             )
 
             with open(log_path, "a") as f:

@@ -85,23 +85,25 @@ class AnnotationCanvas(QGraphicsScene):
         show_sam_points: bool = True,
         show_sam_masks: bool = True,
         sam_mask_alpha: float = 0.4,
+        mask_color: QColor | None = None,
+        display_mask: object | None = None,
+        background_mask: object | None = None,
+        background_mask_color: QColor | None = None,
         annotations: list | None = None,
         polygon_in_progress: list | None = None,
-        canvas_offset: tuple[float, float] = (0.0, 0.0),
+        crop_roi=None,
     ) -> None:
-        """Rebuild SAM2 overlays and user annotations.
+        """Rebuild SAM2 overlays, crop ROI, and user annotations.
 
-        Parameters
-        ----------
-        annotations:
-            list of ``Annotation`` objects to draw (full-frame coords).
-        polygon_in_progress:
-            list of ``[x, y]`` full-frame points currently being placed.
-        canvas_offset:
-            ``(ox, oy)`` to subtract from full-frame coords before drawing
-            (equals ``roi.x, roi.y`` when a crop-ROI is active).
+        All coordinates are in scene (= full-frame) pixels.
+        *display_mask* overrides ``fs.current_mask`` for rendering when set.
+        *background_mask* is drawn underneath the primary mask (e.g. dataset
+        mask shown alongside a prediction during review).
         """
         self._clear_overlays()
+
+        if crop_roi is not None:
+            self._draw_crop_roi(crop_roi)
 
         if sam2_frame_state is not None:
             self._draw_sam2_overlays(
@@ -109,13 +111,17 @@ class AnnotationCanvas(QGraphicsScene):
                 show_sam_points,
                 show_sam_masks,
                 sam_mask_alpha,
+                mask_color,
+                display_mask,
+                background_mask,
+                background_mask_color,
             )
 
         if annotations:
-            self._draw_annotations(annotations, canvas_offset)
+            self._draw_annotations(annotations)
 
         if polygon_in_progress:
-            self._draw_polygon_in_progress(polygon_in_progress, canvas_offset)
+            self._draw_polygon_in_progress(polygon_in_progress)
 
     def _clear_overlays(self) -> None:
         for item in self._overlay_items:
@@ -134,6 +140,10 @@ class AnnotationCanvas(QGraphicsScene):
         show_points: bool,
         show_masks: bool,
         mask_alpha: float,
+        mask_color: QColor | None = None,
+        display_mask: object | None = None,
+        background_mask: object | None = None,
+        background_mask_color: QColor | None = None,
     ) -> None:
         # Box (cyan dashed)
         if fs.box is not None:
@@ -168,10 +178,34 @@ class AnnotationCanvas(QGraphicsScene):
                 dot.setPos(nx, ny)  # Position in scene coordinates
                 self._add(dot, _Z_PROMPTS)
 
-        # Mask overlay (red)
-        if show_masks and fs.current_mask is not None:
+        # Background mask (e.g., dataset mask shown alongside prediction)
+        if show_masks and background_mask is not None:
             alpha = int(mask_alpha * 255)
-            self._draw_mask_overlay(fs.current_mask, QColor(255, 0, 0, alpha))
+            if background_mask_color is not None:
+                bg_color = QColor(background_mask_color)
+                bg_color.setAlpha(alpha)
+            else:
+                bg_color = QColor(255, 0, 0, alpha)
+            self._draw_mask_overlay(np.asarray(background_mask), bg_color)
+
+        # Mask overlay — display_mask overrides fs.current_mask when set
+        mask = display_mask if display_mask is not None else fs.current_mask
+        if show_masks and mask is not None:
+            alpha = int(mask_alpha * 255)
+            if mask_color is not None:
+                color = QColor(mask_color)
+                color.setAlpha(alpha)
+            else:
+                color = QColor(255, 0, 0, alpha)
+            self._draw_mask_overlay(np.asarray(mask), color)
+
+    def _draw_crop_roi(self, roi) -> None:
+        """Draw the crop ROI as a thin yellow rectangle overlay."""
+        pen = _make_pen(QColor("#FFFF00"), 1.0)
+        item = self.addRect(
+            QRectF(roi.x, roi.y, roi.w, roi.h), pen, QBrush(Qt.BrushStyle.NoBrush)
+        )
+        self._add(item, _Z_PROMPTS)
 
     def _draw_mask_overlay(self, mask: np.ndarray, color: QColor) -> None:
         """Render mask as colored polygon contours without outline."""
@@ -200,27 +234,20 @@ class AnnotationCanvas(QGraphicsScene):
     # Annotations                                                          #
     # ------------------------------------------------------------------ #
 
-    def _draw_annotations(
-        self, annotations: list, canvas_offset: tuple[float, float]
-    ) -> None:
-        """Draw all saved annotations offset by *canvas_offset*."""
-        ox, oy = canvas_offset
+    def _draw_annotations(self, annotations: list) -> None:
+        """Draw all saved annotations in scene coordinates."""
         for ann in annotations:
             color = _label_color(ann.label)
-            pts_canvas = [[p[0] - ox, p[1] - oy] for p in ann.data]
-            if ann.kind == "point" and pts_canvas:
-                self._draw_ann_point(pts_canvas[0][0], pts_canvas[0][1], ann.label, color)
-            elif ann.kind == "polygon" and len(pts_canvas) >= 2:
-                self._draw_ann_polygon(pts_canvas, ann.label, color)
+            pts = ann.data
+            if ann.kind == "point" and pts:
+                self._draw_ann_point(pts[0][0], pts[0][1], ann.label, color)
+            elif ann.kind == "polygon" and len(pts) >= 2:
+                self._draw_ann_polygon(pts, ann.label, color)
 
-    def _draw_polygon_in_progress(
-        self, pts_fullframe: list, canvas_offset: tuple[float, float]
-    ) -> None:
+    def _draw_polygon_in_progress(self, pts: list) -> None:
         """Draw an unfinished polygon while the user is still placing vertices."""
-        if not pts_fullframe:
+        if not pts:
             return
-        ox, oy = canvas_offset
-        pts = [[p[0] - ox, p[1] - oy] for p in pts_fullframe]
         color = QColor("#FFFF00")
 
         pen = _make_pen(color, 1.5, dashed=True)

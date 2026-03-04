@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
+from enum import Enum
+
+from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict
+
+
+class CurationStatus(str, Enum):
+    """Status of a prediction during review."""
+
+    PENDING = "pending"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    EDITED = "edited"
 
 
 class CropROI(BaseModel):
@@ -14,12 +26,6 @@ class CropROI(BaseModel):
     h: int
 
 
-class VideoSettings(BaseModel):
-    """Minimal video configuration."""
-
-    video_path: str
-
-
 class SAM2FrameState(BaseModel):
     """SAM2 prompts and mask for a specific frame."""
 
@@ -27,7 +33,12 @@ class SAM2FrameState(BaseModel):
     box: list[float] | None = None  # [x0, y0, x1, y1] in full frame coordinates
     pos_points: list[tuple[float, float]] = []  # Positive points
     neg_points: list[tuple[float, float]] = []  # Negative points
-    current_mask: object | None = None  # Current mask (numpy array)
+    current_mask: NDArray | None = None  # Current mask (numpy array)
+
+    @property
+    def has_user_prompts(self) -> bool:
+        """True if the user has placed any interactive prompts on this frame."""
+        return bool(self.pos_points) or bool(self.neg_points) or self.box is not None
 
 
 class Annotation(BaseModel):
@@ -41,31 +52,3 @@ class Annotation(BaseModel):
     label: str
     kind: str  # "point" or "polygon"
     data: list[list[float]]  # [[x, y], ...]  full-frame coordinates
-
-
-class AppState(BaseModel):
-    """Simplified application state - SAM2 only."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    open_videos: list[VideoSettings] = []
-    active_video_index: int | None = None
-    subsampled_indices: list[int] = []
-    current_frame_pos: int = 0
-    label_stack: dict[
-        str, list[int]
-    ] = {}  # video_path → frame indices marked for export
-    crop_rois: dict[str, CropROI] = {}  # video_path → crop ROI (visualization only)
-    annotations: dict[str, list[Annotation]] = {}  # video_path → list of annotations
-
-    # SAM2 state
-    sam2_frame_states: dict[
-        str, dict[int, SAM2FrameState]
-    ] = {}  # video_path → frame_idx → state
-    sam2_predictor: object | None = None
-    sam2_draw_box_mode: bool = False  # Whether we're in box drawing mode
-
-    # Visualization controls
-    show_sam_points: bool = True
-    show_sam_masks: bool = True
-    sam_mask_alpha: float = 0.4
