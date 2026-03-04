@@ -16,6 +16,7 @@ from typing import Optional
 import cv2
 import numpy as np
 import torch
+
 from PIL import Image
 
 # Hugging Face transformers imports
@@ -44,7 +45,11 @@ class SAM2Predictor:
     def __init__(
         self,
         model_size: str = "small",
-        device: str = "cuda" if torch.cuda.is_available() else "cpu",
+        device: str = (
+            "cuda" if torch.cuda.is_available()
+            else "mps" if torch.backends.mps.is_available()
+            else "cpu"
+        ),
         checkpoint_dir: Optional[Path] = None,  # Unused, kept for API compatibility
     ):
         if not SAM2_AVAILABLE:
@@ -60,12 +65,13 @@ class SAM2Predictor:
 
         self.device = device
         self.model_size = model_size
+        self.dtype = torch.bfloat16 if device == "cuda" else torch.float32
         model_id = MODEL_CONFIGS[model_size]
 
         print(f"\nLoading SAM2 video model: {model_size} ({model_id})")
 
         try:
-            self.processor, self.model = self._load_model(model_id, device)
+            self.processor, self.model = self._load_model(model_id, device, self.dtype)
         except Exception as e:
             print(f"\n✗ ERROR loading model: {e}\n")
             if "gated" in str(e).lower() or "access" in str(e).lower():
@@ -85,14 +91,14 @@ class SAM2Predictor:
         self.video_width: int = 0
 
     @staticmethod
-    def _load_model(model_id: str, device: str):
+    def _load_model(model_id: str, device: str, dtype: torch.dtype):
         """Load processor + model from local cache first, then HF Hub."""
         try:
             processor = Sam2VideoProcessor.from_pretrained(
                 model_id, local_files_only=True
             )
             model = Sam2VideoModel.from_pretrained(
-                model_id, local_files_only=True, torch_dtype=torch.bfloat16,
+                model_id, local_files_only=True, torch_dtype=dtype,
             ).to(device)
             model.eval()
             return processor, model
@@ -103,7 +109,7 @@ class SAM2Predictor:
         print("Downloading from Hugging Face Hub (first time only)...")
         processor = Sam2VideoProcessor.from_pretrained(model_id, token=hf_token)
         model = Sam2VideoModel.from_pretrained(
-            model_id, token=hf_token, torch_dtype=torch.bfloat16,
+            model_id, token=hf_token, torch_dtype=dtype,
         ).to(device)
         model.eval()
         return processor, model
@@ -134,7 +140,7 @@ class SAM2Predictor:
             video=None,
             inference_device=self.device,
             video_storage_device=video_storage_device or self.device,
-            dtype=torch.bfloat16,
+            dtype=self.dtype,
         )
 
     def _preprocess_frame(self, frame_rgb: np.ndarray) -> torch.Tensor:

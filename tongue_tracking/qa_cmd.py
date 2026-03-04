@@ -106,9 +106,11 @@ class QASettings(BaseSettings):
         temporal_stats(stats_list, masks=masks)
         flag_frames(stats_list, thresholds)
 
-        # Update export.json in-place
+        # Update export.json in-place, preserving gt_iou from inference
         for fid, s in zip(sorted_ids, stats_list):
-            frames[fid].setdefault("qa", {})
+            old_qa = frames[fid].get("qa", {})
+            if "gt_iou" in old_qa:
+                s["gt_iou"] = old_qa["gt_iou"]
             frames[fid]["qa"] = s
 
         export_data["qa"] = qa_summary(stats_list, sorted_ids, thresholds)

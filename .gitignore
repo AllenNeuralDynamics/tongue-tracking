@@ -9,6 +9,11 @@ wheels/
 # Virtual environments
 .venv
 
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
 # ── Data ──────────────────────────────────────────────────────────────────────
 
 # Raw video and tabular data
