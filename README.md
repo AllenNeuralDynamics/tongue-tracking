@@ -18,25 +18,27 @@ This section walks through the complete process from raw data to trained model a
 
 ### Step 1: Download behavior sessions (Optional)
 
-If you're working with AIND data infrastructure, you can download behavior sessions that include lickometer data and video:
+If you're working with AIND data infrastructure, you can download specific files and folders from each behavior session asset:
 
 ```bash
 # Configure sessions in tt-download.toml
 uv run tt-download
 ```
 
-The download tool will fetch:
-- Video data from `behavior-videos/` (filtered by camera names)
-- Lickometer data from `behavior/Lickometer.harp/`
+The download tool fetches every path listed in `paths` for every session, skipping entries that do not exist in a given asset.
+Set `dry_run = true` to print the files that would be downloaded, including sizes when S3 reports them.
 
 **Example configuration** (`tt-download.toml`):
 
 ```toml
 sessions = ["818151_2026-02-09_21-09-07", "818152_2026-02-17_21-00-25"]
-cameras = ["SideCamera"]
-lickometer_path = ["behavior/Lickometer.harp"]
+paths = [
+   "behavior-videos/SideCamera/",
+   "behavior/Lickometer.harp",
+]
 output_dir = "C:\\Data\\lickometer_benchmark"
 max_workers = 4
+dry_run = false
 ```
 
 ### Step 2: Select Region of Interest (ROI)

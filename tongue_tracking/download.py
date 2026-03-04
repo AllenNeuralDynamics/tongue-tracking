@@ -1,4 +1,4 @@
-"""Session download utilities for AIND behavior-video assets.
+"""Session download utilities for AIND assets.
 
 All settings can be stored in ``tt-download.toml`` in the working directory.
 CLI arguments always take priority over the TOML file.
@@ -8,9 +8,10 @@ Example ``tt-download.toml``::
     sessions = [
         "behavior_745305_2024-12-12_10-58-57",
     ]
-    cameras = ["side", "bottom"]   # omit to download all cameras
-    camera_style = "subdirectory"  # or "flat" for dynamic-foraging layout
-    lickometer_path = []           # empty list to skip lickometer
+    paths = [
+        "behavior-videos/SideCamera/",
+        "behavior/Lickometer.harp",
+    ]
     output_dir = "../data/vr_foraging"
     interactive = false
 """
@@ -50,22 +51,12 @@ class DownloadConfig(BaseModel):
     """Subset of download settings that describe *what* to fetch."""
 
     sessions: list[str] = Field(default_factory=list)
-    cameras: list[str] | None = Field(
-        default=None,
-        description="Camera names under behavior-videos/. Null downloads all cameras.",
-    )
-    camera_style: Literal["subdirectory", "flat"] = Field(
-        default="subdirectory",
+    paths: list[str] = Field(
+        default_factory=list,
         description=(
-            "How cameras are organised inside behavior-videos/. "
-            '"subdirectory" expects <CameraName>/video.mp4 (AIND file standards). '
-            '"flat" expects <camera_name>.avi alongside <camera_name>.csv '
-            "(dynamic foraging)."
+            "Asset-relative files or directories to sync for every session. "
+            "Examples: behavior-videos/SideCamera/ or behavior/Lickometer.harp"
         ),
-    )
-    lickometer_path: list[str] | None = Field(
-        default=["behavior/Lickometer.harp"],
-        description="Sub-paths to sync for lickometer data. Null or [] skips lickometer.",
     )
 
 
@@ -86,22 +77,12 @@ class DownloadSettings(BaseSettings):
 
     # ── DownloadConfig fields ──────────────────────────────────────────────────
     sessions: list[str] = Field(default_factory=list)
-    cameras: list[str] | None = Field(
-        default=None,
-        description="Camera names under behavior-videos/. Null downloads all cameras.",
-    )
-    camera_style: Literal["subdirectory", "flat"] = Field(
-        default="subdirectory",
+    paths: list[str] = Field(
+        default_factory=list,
         description=(
-            "How cameras are organised inside behavior-videos/. "
-            '"subdirectory" expects <CameraName>/video.mp4 (AIND file standards). '
-            '"flat" expects <camera_name>.avi alongside <camera_name>.csv '
-            "(dynamic foraging)."
+            "Asset-relative files or directories to sync for every session. "
+            "Examples: behavior-videos/SideCamera/ or behavior/Lickometer.harp"
         ),
-    )
-    lickometer_path: list[str] | None = Field(
-        default=["behavior/Lickometer.harp"],
-        description="Sub-paths to sync for lickometer data. Null or [] skips lickometer.",
     )
 
     # ── Behaviour fields ───────────────────────────────────────────────────────
@@ -116,6 +97,13 @@ class DownloadSettings(BaseSettings):
     interactive: bool = Field(
         True, description="Prompt for confirmation before downloading."
     )
+    dry_run: bool = Field(
+        False,
+        description=(
+            "List files that would be downloaded (with size when available) "
+            "without downloading them."
+        ),
+    )
     verbose: bool = Field(False, description="Enable verbose logging.")
 
     @property
@@ -123,9 +111,7 @@ class DownloadSettings(BaseSettings):
         """Return a :class:`DownloadConfig` built from the current settings."""
         return DownloadConfig(
             sessions=self.sessions,
-            cameras=self.cameras,
-            camera_style=self.camera_style,
-            lickometer_path=self.lickometer_path,
+            paths=self.paths,
         )
 
     @classmethod
@@ -149,12 +135,18 @@ class DownloadSettings(BaseSettings):
                 "No sessions specified. Add them to tt-download.toml "
                 "([sessions = [...]]) or pass --sessions on the CLI."
             )
+        if not self.paths:
+            raise SystemExit(
+                "No paths specified. Add them to tt-download.toml "
+                "([paths = [...]]) or pass --paths on the CLI."
+            )
 
         download_sessions(
             config=self.download_config,
             output_dir=self.output_dir,
             max_workers=self.max_workers,
             interactive=self.interactive,
+            dry_run=self.dry_run,
         )
 
 
@@ -226,65 +218,8 @@ def _run_s3_sync(src: str, dest: Path) -> None:
         logger.warning("AWS S3 sync stderr: %s", result.stderr)
 
 
-def _s3_ls(prefix: str) -> list[str]:
-    """Return immediate children (files and prefixes) under *prefix*.
-
-    Uses ``aws s3 ls`` with a trailing ``/`` so that S3 returns only
-    direct children (delimiter-based, no recursion).  Returns raw
-    output lines, or an empty list when the prefix does not exist.
-    """
-    result = subprocess.run(
-        ["aws", "s3", "ls", prefix if prefix.endswith("/") else prefix + "/"],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0 or not result.stdout.strip():
-        return []
-    return result.stdout.strip().splitlines()
-
-
-def _find_behavior_videos_prefix(s3_uri: str) -> str:
-    """Discover the S3 prefix that contains ``behavior-videos/``.
-
-    Strategy (at most 2 cheap ``aws s3 ls`` calls):
-
-    1. Check ``{s3_uri}/behavior-videos/`` directly (AIND file-standards layout).
-    2. Otherwise list ``{s3_uri}/behavior/`` and look one level deeper for a
-       sub-prefix that contains ``behavior-videos/`` (dynamic-foraging layout).
-
-    Returns the full S3 URI to the ``behavior-videos/`` directory.
-    Raises ``RuntimeError`` if it cannot be found.
-    """
-    base = s3_uri.rstrip("/")
-
-    # 1. Standard layout: behavior-videos/ at asset root
-    if _s3_ls(f"{base}/behavior-videos/"):
-        logger.debug("Found behavior-videos/ at asset root")
-        return f"{base}/behavior-videos"
-
-    # 2. Nested layout: behavior/<sub>/behavior-videos/
-    lines = _s3_ls(f"{base}/behavior/")
-    for line in lines:
-        # aws s3 ls lines for prefixes look like: "                           PRE <name>/"
-        if "PRE " in line:
-            sub = line.strip().removeprefix("PRE ").rstrip("/")
-            nested = f"{base}/behavior/{sub}/behavior-videos"
-            if _s3_ls(nested):
-                logger.debug("Found behavior-videos/ at behavior/%s/", sub)
-                return nested
-
-    raise RuntimeError(
-        f"Could not find behavior-videos/ in {s3_uri}. "
-        "Checked asset root and one level under behavior/."
-    )
-
-
-def _run_s3_sync_flat(src: str, dest: Path, cameras: list[str]) -> None:
-    """Sync specific cameras from a flat ``behavior-videos/`` directory.
-
-    Uses ``--exclude`` / ``--include`` so only files matching
-    ``<camera_name>.*`` are downloaded.
-    """
+def _run_s3_sync_filtered(src: str, dest: Path, include_patterns: list[str]) -> None:
+    """Run ``aws s3 sync`` while including only explicit filename patterns."""
     dest.mkdir(parents=True, exist_ok=True)
     cmd = [
         "aws",
@@ -297,9 +232,9 @@ def _run_s3_sync_flat(src: str, dest: Path, cameras: list[str]) -> None:
         "--exclude",
         "*",
     ]
-    for camera in cameras:
-        cmd += ["--include", f"{camera}.*"]
-    logger.info("Flat sync (%s): %s -> %s", ", ".join(cameras), src, dest)
+    for pattern in include_patterns:
+        cmd += ["--include", pattern]
+    logger.info("Syncing filtered %s -> %s (patterns=%s)", src, dest, include_patterns)
     result = subprocess.run(
         cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
     )
@@ -307,56 +242,168 @@ def _run_s3_sync_flat(src: str, dest: Path, cameras: list[str]) -> None:
         logger.warning("AWS S3 sync stderr: %s", result.stderr)
 
 
+def _s3_path_type(s3_uri: str) -> Literal["directory", "file", "missing"]:
+    """Return whether an S3 URI is a directory-like prefix, file, or missing."""
+    dir_result = subprocess.run(
+        ["aws", "s3", "ls", s3_uri if s3_uri.endswith("/") else s3_uri + "/"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if dir_result.returncode == 0 and dir_result.stdout.strip():
+        return "directory"
+
+    file_result = subprocess.run(
+        ["aws", "s3", "ls", s3_uri],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if file_result.returncode == 0 and file_result.stdout.strip():
+        return "file"
+
+    return "missing"
+
+
+def _parse_s3_ls_line(line: str) -> tuple[int, str] | None:
+    """Parse one ``aws s3 ls`` output line into ``(size_bytes, key)``."""
+    parts = line.strip().split(maxsplit=3)
+    if len(parts) < 4:
+        return None
+    try:
+        size = int(parts[2])
+    except ValueError:
+        return None
+    return size, parts[3]
+
+
+def _s3_file_size_bytes(s3_uri: str) -> int | None:
+    """Return size in bytes for one S3 file URI, if available."""
+    result = subprocess.run(
+        ["aws", "s3", "ls", s3_uri],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        parsed = _parse_s3_ls_line(line)
+        if parsed is not None:
+            return parsed[0]
+    return None
+
+
+def _s3_list_files_recursive(s3_uri: str) -> list[tuple[str, int]]:
+    """Return ``(s3_uri, size_bytes)`` entries under an S3 directory URI."""
+    src = s3_uri if s3_uri.endswith("/") else s3_uri + "/"
+    result = subprocess.run(
+        ["aws", "s3", "ls", src, "--recursive"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return []
+
+    bucket = urlparse(src).netloc
+    files: list[tuple[str, int]] = []
+    for line in result.stdout.splitlines():
+        parsed = _parse_s3_ls_line(line)
+        if parsed is None:
+            continue
+        size, key = parsed
+        files.append((f"s3://{bucket}/{key}", size))
+    return files
+
+
+def _format_size(size_bytes: int) -> str:
+    """Format byte size with binary units for logging."""
+    units = ("B", "KB", "MB", "GB", "TB")
+    value = float(size_bytes)
+    for unit in units:
+        if unit == "B" and value < 1024:
+            return f"{int(value)} {unit}"
+        if value < 1024 or unit == units[-1]:
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size_bytes} B"
+
+
 def _download_s3_asset(
     s3_uri: str,
     output_root: Path,
-    cameras: list[str] | None,
-    camera_style: Literal["subdirectory", "flat"],
-    lickometer_path: list[str] | None,
-) -> None:
-    """Download cameras (and optionally lickometer) from one S3 asset.
-
-    The ``behavior-videos/`` directory is auto-discovered (it may be at
-    the asset root or nested under ``behavior/<session>/``).
-
-    Steps:
-    1. Camera sync — all of ``behavior-videos/`` when *cameras* is ``None``,
-       or filtered by *camera_style* when a camera list is provided.
-    2. Lickometer sync — explicit sub-paths, only when *lickometer_path* is
-       non-empty (truthy). Use ``None`` or ``[]`` to skip.
-    """
+    paths: list[str],
+    dry_run: bool,
+) -> tuple[int, int]:
+    """Download explicit user-provided files/directories from one S3 asset."""
     parsed = urlparse(s3_uri)
     if parsed.scheme != "s3":
         logger.warning("Skipping non-s3 URI: %s", s3_uri)
-        return
+        return 0, 0
 
     prefix_name = Path(parsed.path).name or parsed.netloc
     dest_dir = output_root / prefix_name
     dest_dir.mkdir(parents=True, exist_ok=True)
 
+    files_count = 0
+    total_bytes = 0
     base_s3 = s3_uri.rstrip("/")
-    bv_prefix = _find_behavior_videos_prefix(base_s3)
-    bv_dest = dest_dir / "behavior-videos"
+    for raw_path in paths:
+        rel_path = raw_path.strip().strip("/")
+        if not rel_path:
+            logger.warning("Skipping empty path entry for asset %s", s3_uri)
+            continue
 
-    # 1. Camera (behavior-videos) sync ─────────────────────────────────────────
-    if not cameras:  # None or [] → download all
-        _run_s3_sync(bv_prefix + "/", bv_dest)
-    elif camera_style == "flat":
-        _run_s3_sync_flat(bv_prefix, bv_dest, cameras)
-    else:
-        for camera in cameras:
-            _run_s3_sync(
-                f"{bv_prefix}/{camera}/",
-                bv_dest / camera,
-            )
+        src = f"{base_s3}/{rel_path}"
+        dest = dest_dir / rel_path
+        path_type = _s3_path_type(src)
 
-    # 2. Lickometer sync ───────────────────────────────────────────────────────
-    if lickometer_path:  # falsy (None or []) → skip
-        for lp in lickometer_path:
-            lick_src = f"{base_s3}/{lp}/"
-            lick_dest = dest_dir / Path(lp)
-            logger.info("Lickometer sync: %s -> %s", lick_src, lick_dest)
-            _run_s3_sync(lick_src, lick_dest)
+        if path_type == "directory":
+            if dry_run:
+                src_prefix = src if src.endswith("/") else src + "/"
+                prefix_key = urlparse(src_prefix).path.lstrip("/")
+                files = _s3_list_files_recursive(src_prefix)
+                if not files:
+                    logger.info("[dry-run] %s -> %s (no files)", src_prefix, dest)
+                for file_uri, file_size in files:
+                    key = urlparse(file_uri).path.lstrip("/")
+                    rel_file = (
+                        key[len(prefix_key) :] if key.startswith(prefix_key) else key
+                    )
+                    dest_file = dest / rel_file
+                    logger.info(
+                        "[dry-run] %s -> %s (%s)",
+                        file_uri,
+                        dest_file,
+                        _format_size(file_size),
+                    )
+                    files_count += 1
+                    total_bytes += file_size
+            else:
+                _run_s3_sync(src + "/", dest)
+        elif path_type == "file":
+            if dry_run:
+                single_file_size = _s3_file_size_bytes(src)
+                size_label = (
+                    _format_size(single_file_size)
+                    if single_file_size is not None
+                    else "size unavailable"
+                )
+                logger.info("[dry-run] %s -> %s (%s)", src, dest, size_label)
+                files_count += 1
+                if single_file_size is not None:
+                    total_bytes += single_file_size
+            else:
+                src_parent, _, filename = src.rpartition("/")
+                if not src_parent or not filename:
+                    logger.warning("Unable to derive file parent for %s", src)
+                    continue
+                _run_s3_sync_filtered(src_parent + "/", dest.parent, [filename])
+        else:
+            logger.info("Path not found for %s: %s", s3_uri, rel_path)
+
+    return files_count, total_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +416,7 @@ def download_sessions(
     output_dir: str | Path = "assets",
     max_workers: int = MAX_CONCURRENT_DOWNLOADS,
     interactive: bool = True,
+    dry_run: bool = False,
 ) -> None:
     """Query DocDB for the sessions in *config* and download their S3 assets."""
     from aind_data_access_api.document_db import MetadataDbClient
@@ -453,10 +501,11 @@ def download_sessions(
 
     console = Console()
     if interactive:
+        action = "dry-run scan" if dry_run else "download"
         if not Confirm.ask(
-            f"About to download {len(uris)} sessions. Proceed?", default=False
+            f"About to {action} {len(uris)} sessions. Proceed?", default=False
         ):
-            logger.info("Download cancelled by user.")
+            logger.info("%s cancelled by user.", action.capitalize())
             return
 
     statuses: dict[str, str] = {uri: "Not started" for uri in uris}
@@ -475,7 +524,9 @@ def download_sessions(
         style_map = {
             "Not started": "dim",
             "Downloading": "cyan",
+            "Scanning": "cyan",
             "Done": "green",
+            "Scanned": "green",
             "Error": "red",
         }
         for uri in uris:
@@ -485,16 +536,17 @@ def download_sessions(
         return table
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        scanned_files = 0
+        scanned_bytes = 0
         futures: dict[Any, str] = {}
         for uri in uris:
-            statuses[uri] = "Downloading"
+            statuses[uri] = "Scanning" if dry_run else "Downloading"
             future = executor.submit(
                 _download_s3_asset,
                 uri,
                 output_root,
-                config.cameras,
-                config.camera_style,
-                config.lickometer_path,
+                config.paths,
+                dry_run,
             )
             futures[future] = uri
 
@@ -506,8 +558,11 @@ def download_sessions(
             for future in as_completed(futures):
                 uri = futures[future]
                 try:
-                    future.result()
-                    statuses[uri] = "Done"
+                    file_count, byte_count = future.result()
+                    if dry_run:
+                        scanned_files += file_count
+                        scanned_bytes += byte_count
+                    statuses[uri] = "Scanned" if dry_run else "Done"
                 except subprocess.CalledProcessError as exc:
                     statuses[uri] = "Error"
                     logger.error("Failed to download %s: %s", uri, exc)
@@ -518,9 +573,19 @@ def download_sessions(
                 progress.update(overall_task, advance=1)
                 live.update(Group(progress, _render_status_table()))
 
-    done = sum(1 for s in statuses.values() if s == "Done")
+    done_status = "Scanned" if dry_run else "Done"
+    done = sum(1 for s in statuses.values() if s == done_status)
     failed = sum(1 for s in statuses.values() if s == "Error")
-    logger.info("Download complete: %d succeeded, %d failed", done, failed)
+    if dry_run:
+        logger.info(
+            "Dry run complete: %d assets scanned, %d files listed (%s total), %d failed",
+            done,
+            scanned_files,
+            _format_size(scanned_bytes),
+            failed,
+        )
+    else:
+        logger.info("Download complete: %d succeeded, %d failed", done, failed)
 
 
 def main() -> None:
