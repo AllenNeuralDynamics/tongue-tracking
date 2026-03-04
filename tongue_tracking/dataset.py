@@ -413,7 +413,7 @@ class TongueSegDataset(Dataset):
         image_tensor = torch.cat(channels, dim=0)
 
         # Boundary simulation: randomly zero out context to train robustness
-        if self._train and random.random() < 0.15:
+        if self._train and random.random() < 0.02:
             image_tensor = self._simulate_boundary(
                 image_tensor, self._context_frames
             )
