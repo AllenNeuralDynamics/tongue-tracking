@@ -608,6 +608,7 @@ def infer_video(
                 print(f"Ground truth: {len(gt_masks)} masks from {gt_dataset_dir}")
     skipped_empty = 0
     skipped_labeled = 0
+    gt_iou_scores: list[float] = []
     export_candidate_count = 0  # counts frames that pass filters (for stride)
 
     frame_counter = 0
@@ -659,8 +660,24 @@ def infer_video(
 
             # Dataset export: skip labeled, filter by content, then stride
             if export_dataset_dir is not None:
-                # Skip frames that already have labels — no need to re-predict
+                # Skip frames that already have labels — no need to re-predict.
+                # But first compute GT IoU so we can evaluate prediction quality.
                 if frame_counter in gt_masks:
+                    gt_rgb = np.array(Image.open(gt_masks[frame_counter]))
+                    gt_bin = np.any(gt_rgb > 0, axis=-1).astype(np.uint8)
+                    # GT masks are full-frame; crop to ROI to match prediction
+                    if roi is not None:
+                        gt_crop = gt_bin[
+                            roi["y"]:roi["y"] + roi["h"],
+                            roi["x"]:roi["x"] + roi["w"],
+                        ]
+                    else:
+                        gt_crop = gt_bin
+                    if mask.shape == gt_crop.shape:
+                        intersection = int((mask & gt_crop).sum())
+                        union = int((mask | gt_crop).sum())
+                        iou = intersection / max(union, 1)
+                        gt_iou_scores.append(iou)
                     skipped_labeled += 1
                     frame_counter += 1
                     continue
@@ -691,25 +708,6 @@ def infer_video(
                     "frame_index": frame_counter,
                 }
                 stats = qa.frame_stats(mask, confidence)
-                # IoU against ground truth if available
-                if frame_counter in gt_masks:
-                    gt_rgb = np.array(Image.open(gt_masks[frame_counter]))
-                    gt_bin = np.any(gt_rgb > 0, axis=-1).astype(np.uint8)
-                    # GT masks are cropped to ROI; prediction full_mask
-                    # is full-frame — crop full_mask to ROI for comparison
-                    if roi is not None:
-                        pred_crop = full_mask[
-                            roi["y"]:roi["y"] + roi["h"],
-                            roi["x"]:roi["x"] + roi["w"],
-                        ]
-                    else:
-                        pred_crop = full_mask
-                    # Ensure shapes match
-                    if pred_crop.shape == gt_bin.shape:
-                        intersection = int((pred_crop & gt_bin).sum())
-                        union = int((pred_crop | gt_bin).sum())
-                        iou = intersection / max(union, 1)
-                        stats["gt_iou"] = round(iou, 4)
                 export_qa_stats.append((fid, stats))
                 export_qa_masks.append(mask)
 
@@ -820,6 +818,12 @@ def infer_video(
             parts.append(f"{skipped_labeled} already-labeled skipped")
         if skipped_empty:
             parts.append(f"{skipped_empty} empty skipped")
+        if gt_iou_scores:
+            arr = np.array(gt_iou_scores)
+            parts.append(
+                f"GT IoU: mean={arr.mean():.4f} median={np.median(arr):.4f} "
+                f"(n={len(arr)})"
+            )
         print(f"Saved dataset → {export_dataset_dir}  ({', '.join(parts)})")
 
 
