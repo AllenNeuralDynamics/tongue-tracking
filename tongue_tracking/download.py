@@ -396,27 +396,56 @@ def download_sessions(
             ): version
             for version in ("v1", "v2")
         }
-        seen_ids: set[str] = set()
-        records: list[dict[str, Any]] = []
+
+        records_by_version: dict[str, list[dict[str, Any]]] = {"v1": [], "v2": []}
         for future in as_completed(futures):
             version = futures[future]
             try:
-                for rec in future.result():
-                    rid = rec.get("_id", id(rec))
-                    if rid not in seen_ids:
-                        seen_ids.add(rid)
-                        records.append(rec)
+                records_by_version[version].extend(future.result())
             except Exception:
                 logger.warning("DocDB %s query failed", version, exc_info=True)
 
-    logger.info("Retrieved %d records from DocDB (v1+v2)", len(records))
+    def _record_key(record: dict[str, Any]) -> str:
+        """Stable key for cross-version de-duplication."""
+        name = record.get("name")
+        if isinstance(name, str) and name:
+            return f"name:{name}"
+
+        locs = sorted(_extract_s3_locations(record))
+        if locs:
+            return "loc:" + "|".join(locs)
+
+        rid = record.get("_id")
+        return f"id:{rid!s}"
+
+    v2_records = records_by_version["v2"]
+    v1_records = records_by_version["v1"]
+
+    v2_keys = {_record_key(rec) for rec in v2_records}
+    filtered_v1 = [rec for rec in v1_records if _record_key(rec) not in v2_keys]
+    overlap_count = len(v1_records) - len(filtered_v1)
+
+    # v2 first, then v1-only records
+    records = [*v2_records, *filtered_v1]
+
+    logger.info(
+        "Retrieved records: v1=%d, v2=%d, overlaps=%d, selected=%d (v2 preferred)",
+        len(v1_records),
+        len(v2_records),
+        overlap_count,
+        len(records),
+    )
     logger.debug(
-        "Records: %s", json.dumps(records, indent=4, sort_keys=True, default=str)
+        "Selected records: %s", json.dumps(records, indent=4, sort_keys=True, default=str)
     )
 
     uris: list[str] = []
+    seen_uris: set[str] = set()
     for record in records:
-        uris.extend(_extract_s3_locations(record))
+        for uri in _extract_s3_locations(record):
+            if uri not in seen_uris:
+                seen_uris.add(uri)
+                uris.append(uri)
 
     if not uris:
         logger.info("No S3 assets found to download.")
