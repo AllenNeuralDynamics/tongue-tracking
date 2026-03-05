@@ -358,6 +358,13 @@ class TrainSettings(BaseSettings):
     workers: int = Field(
         4, description="Parallel data-loading workers (0 = synchronous)"
     )
+    compile_mode: Literal["auto", "on", "off"] = Field(
+        "auto",
+        description=(
+            "Model compilation mode: auto (enable when likely supported), "
+            "on (force torch.compile), off (disable compile)."
+        ),
+    )
     seed: int = Field(42, description="Seed for train/val split")
     loss: Literal["bce", "focal"] = Field(
         "bce", description="Loss function: 'bce' (optionally weighted) or 'focal'"
@@ -592,8 +599,59 @@ class TrainSettings(BaseSettings):
                 print(f"Resuming from epoch {start_epoch} → {self.epochs}")
 
         # ── Compile ────────────────────────────────────────────────────────────
-        print("Compiling model (first epoch will be slow)...", flush=True)
-        model = torch.compile(model)
+        compile_requested = self.compile_mode != "off"
+        compile_blocked_reason: str | None = None
+
+        if compile_requested and not hasattr(torch, "compile"):
+            compile_requested = False
+            compile_blocked_reason = "torch.compile is not available in this PyTorch build"
+
+        if (
+            compile_requested
+            and self.compile_mode == "auto"
+            and device.type == "cuda"
+            and sys.platform.startswith("win")
+        ):
+            # CUDA+Windows typically lacks a working Triton backend for Inductor.
+            compile_requested = False
+            compile_blocked_reason = (
+                "compile_mode=auto skipped torch.compile on Windows CUDA "
+                "(Triton backend is usually unavailable)"
+            )
+
+        if compile_requested:
+            print("Compiling model (first epoch will be slow)...", flush=True)
+            compiled_model = torch.compile(model)
+            try:
+                # Trigger backend initialization early so we can gracefully
+                # fall back to eager mode before the training loop starts.
+                warmup_images, _ = next(iter(train_loader))
+                warmup_images = warmup_images[:1].to(device, non_blocking=True)
+                with torch.no_grad(), torch.autocast(
+                    device_type=device.type,
+                    dtype=amp_dtype or torch.float32,
+                    enabled=amp_dtype is not None,
+                ):
+                    _ = compiled_model(warmup_images)
+                model = compiled_model
+                print("Compile enabled", flush=True)
+            except Exception as e:
+                model = getattr(compiled_model, "_orig_mod", model)
+                msg = str(e)
+                if "triton" in msg.lower() or "inductor" in msg.lower():
+                    print(
+                        "Compile disabled: backend unavailable "
+                        "(Triton/Inductor). Continuing in eager mode.",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"Compile disabled due to error: {e}. "
+                        "Continuing in eager mode.",
+                        flush=True,
+                    )
+        elif compile_blocked_reason is not None:
+            print(f"Compile disabled: {compile_blocked_reason}", flush=True)
 
         # ── Training loop ──────────────────────────────────────────────────────
         log_path = ckpt_dir / "train_log.jsonl"
