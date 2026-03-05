@@ -33,11 +33,12 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import albumentations as A
 import cv2
@@ -902,6 +903,13 @@ class InferSettings(BaseSettings):
     batch_size: int = Field(
         _DEFAULT_BATCH_SIZE, description="Batch size for inference"
     )
+    compile_mode: Literal["auto", "on", "off"] = Field(
+        "auto",
+        description=(
+            "Model compilation mode: auto (enable when likely supported), "
+            "on (force torch.compile), off (disable compile)."
+        ),
+    )
     profile: bool = Field(
         False, description="Print per-stage timing breakdown (adds GPU sync overhead)"
     )
@@ -1002,8 +1010,61 @@ class InferSettings(BaseSettings):
         print()
 
         bs = self.batch_size
-        print("Compiling model (first batch will be slow)...", flush=True)
-        model = torch.compile(model)
+        compile_requested = self.compile_mode != "off"
+        compile_blocked_reason: str | None = None
+
+        if compile_requested and not hasattr(torch, "compile"):
+            compile_requested = False
+            compile_blocked_reason = "torch.compile is not available in this PyTorch build"
+
+        if (
+            compile_requested
+            and self.compile_mode == "auto"
+            and device.type == "cuda"
+            and sys.platform.startswith("win")
+        ):
+            # CUDA+Windows typically lacks a working Triton backend for Inductor.
+            compile_requested = False
+            compile_blocked_reason = (
+                "compile_mode=auto skipped torch.compile on Windows CUDA "
+                "(Triton backend is usually unavailable)"
+            )
+
+        if compile_requested:
+            print("Compiling model (first batch will be slow)...", flush=True)
+            compiled_model = torch.compile(model)
+            try:
+                # Trigger backend initialization before the main loop so we can
+                # gracefully fall back to eager mode if compilation backend fails.
+                warmup = torch.zeros(
+                    (1, in_channels, img_h, img_w), dtype=torch.float32, device=device
+                )
+                amp_dt = _amp_dtype(device)
+                with torch.no_grad(), torch.autocast(
+                    device_type=device.type,
+                    dtype=amp_dt or torch.float32,
+                    enabled=amp_dt is not None,
+                ):
+                    _ = compiled_model(warmup)
+                model = compiled_model
+                print("Compile enabled", flush=True)
+            except Exception as e:
+                model = getattr(compiled_model, "_orig_mod", model)
+                msg = str(e)
+                if "triton" in msg.lower() or "inductor" in msg.lower():
+                    print(
+                        "Compile disabled: backend unavailable "
+                        "(Triton/Inductor). Continuing in eager mode.",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"Compile disabled due to error: {e}. "
+                        "Continuing in eager mode.",
+                        flush=True,
+                    )
+        elif compile_blocked_reason is not None:
+            print(f"Compile disabled: {compile_blocked_reason}", flush=True)
 
         # Ground truth dataset for IoU comparison
         gt_dir: Path | None = None
