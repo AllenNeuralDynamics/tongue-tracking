@@ -231,6 +231,8 @@ class MainWindow(QMainWindow):
         self.model.load_workspace(
             labeled_frames_fn=lambda vp: set(self.dataset.labeled_frames(vp)),
         )
+        # Ensure export.json metadata reflects restored workspace state.
+        self._sync_export_metadata()
         self._refresh_video_list()
 
         # Show maximized
@@ -801,6 +803,7 @@ class MainWindow(QMainWindow):
         session.selected_frames_changed.connect(self._refresh_selected_list)
         session.crop_roi_changed.connect(self._on_crop_roi_changed)
         session.annotations_changed.connect(self._refresh_annotations_list)
+        session.annotations_changed.connect(self._sync_export_metadata)
         session.sam2_frame_updated.connect(self._on_sam2_frame_updated)
         session.curation_changed.connect(self._update_review_info)
         self._bound_session = session
@@ -812,6 +815,7 @@ class MainWindow(QMainWindow):
         session.selected_frames_changed.disconnect(self._refresh_selected_list)
         session.crop_roi_changed.disconnect(self._on_crop_roi_changed)
         session.annotations_changed.disconnect(self._refresh_annotations_list)
+        session.annotations_changed.disconnect(self._sync_export_metadata)
         session.sam2_frame_updated.disconnect(self._on_sam2_frame_updated)
         session.curation_changed.disconnect(self._update_review_info)
         self._bound_session = None
@@ -937,6 +941,7 @@ class MainWindow(QMainWindow):
     def _on_crop_roi_changed(self, roi: CropROI | None) -> None:
         """Persist ROIs and refresh canvas when a crop ROI changes."""
         self.model.save_rois()
+        self._sync_export_metadata()
         if roi is not None:
             self._roi_x_spin.blockSignals(True)
             self._roi_y_spin.blockSignals(True)
@@ -1493,6 +1498,16 @@ class MainWindow(QMainWindow):
         session = self.model.active_session
         if session is not None and session.current_frame_index == frame_idx:
             self._refresh_canvas()
+
+    def _sync_export_metadata(self) -> None:
+        """Write current ROI + annotation metadata into labeled-data/export.json."""
+        try:
+            self.dataset.update_metadata(
+                rois=self.model.collect_rois(),
+                annotations=self.model.collect_annotations(),
+            )
+        except Exception:
+            traceback.print_exc()
 
     # ======================================================================
     # Mouse handlers
@@ -2231,6 +2246,7 @@ class MainWindow(QMainWindow):
         self._save_prompted_frame()
         self.model.save_workspace()
         self.model.save_rois()
+        self._sync_export_metadata()
         session = self.model.active_session
         if session is not None:
             session.release()
