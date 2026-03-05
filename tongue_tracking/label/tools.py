@@ -33,6 +33,7 @@ class ToolContext(Protocol):
     def view_scale(self) -> float: ...
     def request_sam2_predict(self) -> None: ...
     def refresh_canvas(self) -> None: ...
+    def set_roi_preview(self, roi: CropROI | None) -> None: ...
     def status(self, msg: str, timeout: int = 2000) -> None: ...
     def ann_label_text(self) -> str: ...
     def restore_default_tool(self) -> None: ...
@@ -103,6 +104,23 @@ class PlaceROITool(Tool):
     def activate(self) -> None:
         self.ctx.status("Click canvas to place ROI center", 0)
 
+    def deactivate(self) -> None:
+        self.ctx.set_roi_preview(None)
+
+    def on_move(self, x, y) -> None:
+        session = self.ctx.session
+        if session is None:
+            return
+        roi = build_clamped_roi(
+            session.vm.width,
+            session.vm.height,
+            int(x),
+            int(y),
+            self._roi_w,
+            self._roi_h,
+        )
+        self.ctx.set_roi_preview(roi)
+
     def on_press(self, x, y, button, modifiers) -> None:
         if button != Qt.MouseButton.LeftButton:
             return
@@ -117,6 +135,7 @@ class PlaceROITool(Tool):
             self._roi_w,
             self._roi_h,
         )
+        self.ctx.set_roi_preview(None)
         session.set_crop_roi(roi)
         self.ctx.status(
             f"ROI placed: {roi.w}\u00d7{roi.h} at ({roi.x}, {roi.y})", 5000

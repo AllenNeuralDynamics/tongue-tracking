@@ -92,6 +92,7 @@ class AnnotationCanvas(QGraphicsScene):
         annotations: list | None = None,
         polygon_in_progress: list | None = None,
         crop_roi=None,
+        preview_roi=None,
     ) -> None:
         """Rebuild SAM2 overlays, crop ROI, and user annotations.
 
@@ -104,6 +105,9 @@ class AnnotationCanvas(QGraphicsScene):
 
         if crop_roi is not None:
             self._draw_crop_roi(crop_roi)
+
+        if preview_roi is not None:
+            self._draw_preview_roi(preview_roi)
 
         if sam2_frame_state is not None:
             self._draw_sam2_overlays(
@@ -202,6 +206,14 @@ class AnnotationCanvas(QGraphicsScene):
     def _draw_crop_roi(self, roi) -> None:
         """Draw the crop ROI as a thin yellow rectangle overlay."""
         pen = _make_pen(QColor("#FFFF00"), 1.0)
+        item = self.addRect(
+            QRectF(roi.x, roi.y, roi.w, roi.h), pen, QBrush(Qt.BrushStyle.NoBrush)
+        )
+        self._add(item, _Z_PROMPTS)
+
+    def _draw_preview_roi(self, roi) -> None:
+        """Draw a dashed ROI preview while the user is positioning it."""
+        pen = _make_pen(QColor("#FFD54A"), 2.0, dashed=True)
         item = self.addRect(
             QRectF(roi.x, roi.y, roi.w, roi.h), pen, QBrush(Qt.BrushStyle.NoBrush)
         )

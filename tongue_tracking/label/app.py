@@ -188,6 +188,7 @@ class MainWindow(QMainWindow):
 
         # Active mouse tool (Strategy pattern)
         self._active_tool: Tool | None = None
+        self._roi_preview: CropROI | None = None
 
         # SAM2 loading worker / dialog (kept alive during async load)
         self._sam2_worker: Optional[_Worker] = None
@@ -280,7 +281,7 @@ class MainWindow(QMainWindow):
         self.toolbar.addWidget(QLabel(" X:"))
         self._roi_x_spin = QSpinBox()
         self._roi_x_spin.setRange(0, 9999)
-        self._roi_x_spin.setFixedWidth(70)
+        self._roi_x_spin.setFixedWidth(90)
         self._roi_x_spin.setToolTip("ROI X offset (top-left corner)")
         self._roi_x_spin.valueChanged.connect(self._on_roi_xy_changed)
         self.toolbar.addWidget(self._roi_x_spin)
@@ -289,7 +290,7 @@ class MainWindow(QMainWindow):
         self.toolbar.addWidget(QLabel(" Y:"))
         self._roi_y_spin = QSpinBox()
         self._roi_y_spin.setRange(0, 9999)
-        self._roi_y_spin.setFixedWidth(70)
+        self._roi_y_spin.setFixedWidth(90)
         self._roi_y_spin.setToolTip("ROI Y offset (top-left corner)")
         self._roi_y_spin.valueChanged.connect(self._on_roi_xy_changed)
         self.toolbar.addWidget(self._roi_y_spin)
@@ -300,7 +301,7 @@ class MainWindow(QMainWindow):
         self._roi_w_spin.setRange(64, 9999)
         self._roi_w_spin.setValue(512)
         self._roi_w_spin.setSingleStep(32)
-        self._roi_w_spin.setFixedWidth(70)
+        self._roi_w_spin.setFixedWidth(90)
         self._roi_w_spin.setToolTip("ROI width (must be a multiple of 32)")
         self._roi_w_spin.valueChanged.connect(self._on_roi_w_changed)
         self.toolbar.addWidget(self._roi_w_spin)
@@ -311,7 +312,7 @@ class MainWindow(QMainWindow):
         self._roi_h_spin.setRange(64, 9999)
         self._roi_h_spin.setValue(384)
         self._roi_h_spin.setSingleStep(32)
-        self._roi_h_spin.setFixedWidth(70)
+        self._roi_h_spin.setFixedWidth(90)
         self._roi_h_spin.setToolTip("ROI height (must be a multiple of 32)")
         self._roi_h_spin.valueChanged.connect(self._on_roi_h_changed)
         self.toolbar.addWidget(self._roi_h_spin)
@@ -458,7 +459,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(2, 2, 2, 2)
 
         btn_row = QHBoxLayout()
-        add_btn = QPushButton("Select Frame [A]")
+        add_btn = QPushButton("Select Frame [F]")
         add_btn.clicked.connect(self._select_current_frame)
         btn_row.addWidget(add_btn)
         layout.addLayout(btn_row)
@@ -509,6 +510,19 @@ class MainWindow(QMainWindow):
         w = QWidget()
         layout = QVBoxLayout(w)
         layout.setContentsMargins(4, 4, 4, 4)
+
+        model_row = QHBoxLayout()
+        model_row.addWidget(QLabel("Model:"))
+        self.sam2_model_combo = QComboBox()
+        model_sizes = self._available_sam2_model_sizes()
+        self.sam2_model_combo.addItems(model_sizes)
+        default_model = "small" if "small" in model_sizes else model_sizes[0]
+        self.sam2_model_combo.setCurrentText(default_model)
+        self.sam2_model_combo.setToolTip(
+            "SAM2 checkpoint to load from Hugging Face/local cache"
+        )
+        model_row.addWidget(self.sam2_model_combo)
+        layout.addLayout(model_row)
 
         self.btn_sam2 = QPushButton("Enable SAM2")
         self.btn_sam2.setCheckable(True)
@@ -564,6 +578,17 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.sam2_prop_list)
 
         return w
+
+    def _available_sam2_model_sizes(self) -> list[str]:
+        """Return available SAM2 model sizes, with a safe fallback."""
+        fallback = ["tiny", "small", "base-plus", "large"]
+        try:
+            from ..sam2_model import MODEL_CONFIGS
+
+            model_sizes = list(MODEL_CONFIGS.keys())
+            return model_sizes or fallback
+        except Exception:
+            return fallback
 
     def _build_annotations_tab(self) -> QWidget:
         w = QWidget()
@@ -1434,6 +1459,10 @@ class MainWindow(QMainWindow):
     def refresh_canvas(self) -> None:
         self._refresh_canvas()
 
+    def set_roi_preview(self, roi: CropROI | None) -> None:
+        self._roi_preview = roi
+        self._refresh_canvas()
+
     def status(self, msg: str, timeout: int = 2000) -> None:
         self.statusBar().showMessage(msg, timeout)
 
@@ -1524,6 +1553,7 @@ class MainWindow(QMainWindow):
             self._active_tool.polygon_in_progress if self._active_tool else None
         )
         roi = session.crop_roi if not self.model.viz.roi_hidden else None
+        preview_roi = self._roi_preview if isinstance(self._active_tool, PlaceROITool) else None
         self.canvas.refresh_annotations(
             sam2_frame_state=sam2_fs,
             show_sam_points=self.model.viz.show_sam_points,
@@ -1538,6 +1568,7 @@ class MainWindow(QMainWindow):
             else None,
             polygon_in_progress=polygon_verts,
             crop_roi=roi,
+            preview_roi=preview_roi,
         )
 
         self._update_selected_border()
@@ -1572,12 +1603,16 @@ class MainWindow(QMainWindow):
         if self.model.sam2_predictor is not None:
             self.model.set_sam2_predictor(None)
             self.btn_sam2.setText("Enable SAM2")
+            self.sam2_model_combo.setEnabled(True)
             if isinstance(self._active_tool, (SAM2PointTool, SAM2BoxTool)):
                 self._active_tool.deactivate()
                 self._active_tool = None
             self.statusBar().showMessage("SAM2 disabled", 2000)
         else:
-            dlg = QProgressDialog("Loading SAM2 model…", "", 0, 0, self)
+            model_size = self.sam2_model_combo.currentText().strip() or "small"
+            dlg = QProgressDialog(
+                f"Loading SAM2 model ({model_size})…", "", 0, 0, self
+            )
             dlg.setWindowTitle("Please wait")
             dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
             dlg.setCancelButton(None)
@@ -1592,7 +1627,7 @@ class MainWindow(QMainWindow):
             def _load():
                 from ..sam2_model import SAM2Predictor
 
-                pred = SAM2Predictor(model_size="small")
+                pred = SAM2Predictor(model_size=model_size)
                 if video_path is not None:
                     pred.init_video(Path(video_path))
                 return pred
@@ -1602,6 +1637,7 @@ class MainWindow(QMainWindow):
             self._sam2_worker.error.connect(self._on_sam2_load_error)
             self._sam2_worker.start()
             self.btn_sam2.setEnabled(False)
+            self.sam2_model_combo.setEnabled(False)
 
     def _on_sam2_loaded(self, pred) -> None:
         if self._sam2_worker is not None:
@@ -1613,8 +1649,9 @@ class MainWindow(QMainWindow):
         self.model.set_sam2_predictor(pred)
         self.btn_sam2.setText("Disable SAM2")
         self.btn_sam2.setEnabled(True)
+        self.sam2_model_combo.setEnabled(False)
         self._active_tool = SAM2PointTool(self)
-        self.statusBar().showMessage("SAM2 ready", 3000)
+        self.statusBar().showMessage(f"SAM2 ready ({pred.model_size})", 3000)
 
     def _on_sam2_load_error(self, err: str) -> None:
         if self._sam2_worker is not None:
@@ -1623,7 +1660,9 @@ class MainWindow(QMainWindow):
         if self._sam2_loading_dialog is not None:
             self._sam2_loading_dialog.close()
             self._sam2_loading_dialog = None
+        self.btn_sam2.setChecked(False)
         self.btn_sam2.setEnabled(True)
+        self.sam2_model_combo.setEnabled(True)
         QMessageBox.warning(self, "SAM2 Error", f"Failed to load SAM2:\n{err}")
         traceback.print_exc()
 
