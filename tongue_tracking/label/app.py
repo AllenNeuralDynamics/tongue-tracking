@@ -8,6 +8,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 import numpy as np
+from pydantic import Field
+from pydantic_settings import (
+    BaseSettings,
+    CliApp,
+    CliSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    TomlConfigSettingsSource,
+)
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -181,9 +190,10 @@ class HorizontalSlider(QSlider):
 class MainWindow(QMainWindow):
     """Simplified SAM2-only annotation tool."""
 
-    def __init__(self) -> None:
+    def __init__(self, workspace: Path | None = None) -> None:
         super().__init__()
         self.setWindowTitle("Tongue Tracking — Label")
+        self._workspace_path = workspace
 
         # Domain model
         self.model = AppModel()
@@ -230,9 +240,12 @@ class MainWindow(QMainWindow):
         self._apply_shortcuts()
 
         # Load workspace
-        self.model.load_workspace(
+        ws_kwargs: dict = dict(
             labeled_frames_fn=lambda vp: set(self.dataset.labeled_frames(vp)),
         )
+        if self._workspace_path is not None:
+            ws_kwargs["path"] = self._workspace_path
+        self.model.load_workspace(**ws_kwargs)
         # Ensure export.json metadata reflects restored workspace state.
         self._sync_export_metadata()
         self._refresh_video_list()
@@ -2270,18 +2283,56 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
+class LabelSettings(BaseSettings):
+    """Settings for tt-label. Can be stored in ``tt-label.toml``."""
+
+    model_config = SettingsConfigDict(toml_file="tt-label.toml")
+
+    workspace: str | None = Field(
+        None,
+        description=(
+            "Path to tt-label-workspace.json "
+            "(default: tt-label-workspace.json in cwd)"
+        ),
+    )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (
+            CliSettingsSource(
+                settings_cls,
+                cli_parse_args=True,
+                cli_implicit_flags=True,
+                cli_kebab_case=True,
+            ),
+            TomlConfigSettingsSource(settings_cls),
+        )
+
+    def cli_cmd(self) -> None:
+        workspace_path = Path(self.workspace) if self.workspace else None
+
+        QApplication.setDesktopFileName("tt-label")
+        app = QApplication(sys.argv)
+        app.setApplicationName("Tongue Tracking — Label")
+        app.setApplicationDisplayName("Tongue Tracking — Label")
+        # Simple red/white icon for alt-tab / taskbar
+        px = QPixmap(64, 64)
+        px.fill(QColor(220, 50, 50))
+        app.setWindowIcon(QIcon(px))
+        window = MainWindow(workspace=workspace_path)
+        window.show()
+        sys.exit(app.exec())
+
+
 def main() -> None:
-    QApplication.setDesktopFileName("tt-label")
-    app = QApplication(sys.argv)
-    app.setApplicationName("Tongue Tracking — Label")
-    app.setApplicationDisplayName("Tongue Tracking — Label")
-    # Simple red/white icon for alt-tab / taskbar
-    px = QPixmap(64, 64)
-    px.fill(QColor(220, 50, 50))
-    app.setWindowIcon(QIcon(px))
-    window = MainWindow()
-    window.show()
-    sys.exit(app.exec())
+    CliApp.run(LabelSettings)
 
 
 if __name__ == "__main__":
