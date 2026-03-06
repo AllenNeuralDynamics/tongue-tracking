@@ -390,6 +390,7 @@ class VideoSession(QObject):
             self.next_frame()
             return True
         from .models import CurationStatus
+
         for pos in range(self._current_frame_pos + 1, len(self._subsampled_indices)):
             fi = self._subsampled_indices[pos]
             if self._review.curation_of(fi) == CurationStatus.PENDING:
@@ -641,9 +642,7 @@ class VideoSession(QObject):
     def frames_with_prompts(self) -> list[int]:
         """Return sorted frame indices that have user prompts."""
         return sorted(
-            fi
-            for fi, fs in self._sam2_frame_states.items()
-            if fs.has_user_prompts
+            fi for fi, fs in self._sam2_frame_states.items() if fs.has_user_prompts
         )
 
     # ------------------------------------------------------------------
@@ -659,7 +658,9 @@ class VideoSession(QObject):
         """
         # Remember which frame we're on before rebuilding
         old_fi = None
-        if self._subsampled_indices and self._current_frame_pos < len(self._subsampled_indices):
+        if self._subsampled_indices and self._current_frame_pos < len(
+            self._subsampled_indices
+        ):
             old_fi = self._subsampled_indices[self._current_frame_pos]
 
         if self._review_mode and self._review is not None:
@@ -674,7 +675,10 @@ class VideoSession(QObject):
         # Restore position: exact match or nearest frame
         if old_fi is not None and self._subsampled_indices:
             pos = bisect.bisect_left(self._subsampled_indices, old_fi)
-            if pos < len(self._subsampled_indices) and self._subsampled_indices[pos] == old_fi:
+            if (
+                pos < len(self._subsampled_indices)
+                and self._subsampled_indices[pos] == old_fi
+            ):
                 self._current_frame_pos = pos
             else:
                 # Snap to nearest neighbour

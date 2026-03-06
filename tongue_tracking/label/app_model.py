@@ -218,7 +218,9 @@ class AppModel(QObject):
                 "videos": list(dict.fromkeys(s.video_path for s in self._sessions)),
                 "active_video_index": self._active_index,
                 "selected_frames": {
-                    s.video_path: s.selected_frames for s in self._sessions if s.selected_frames
+                    s.video_path: s.selected_frames
+                    for s in self._sessions
+                    if s.selected_frames
                 },
                 "annotations": {
                     s.video_path: [a.model_dump() for a in s.annotations]
@@ -284,9 +286,7 @@ class AppModel(QObject):
             # Restore per-session state.
             # Build a lookup from resolved path → session.video_path so we
             # can match old absolute-path keys to new relative sessions.
-            saved_selections = data.get(
-                "selected_frames", data.get("label_stack", {})
-            )
+            saved_selections = data.get("selected_frames", data.get("label_stack", {}))
             annotations_data = data.get("annotations", {})
 
             def _find_vp(stored_key: str) -> str | None:

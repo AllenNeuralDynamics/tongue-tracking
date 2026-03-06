@@ -79,7 +79,11 @@ class BatchWorker(QThread):
                 return False
             if job.quality_threshold > 0 and score < job.quality_threshold:
                 return False
-            self.progress.emit(count, job.max_frames, f"Propagating to frame {fi + 1} (score {score:.2f})...")
+            self.progress.emit(
+                count,
+                job.max_frames,
+                f"Propagating to frame {fi + 1} (score {score:.2f})...",
+            )
             self.mask_ready.emit(fi, mask)
             count += 1
             return True

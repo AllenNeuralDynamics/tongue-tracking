@@ -137,9 +137,7 @@ class PlaceROITool(Tool):
         )
         self.ctx.set_roi_preview(None)
         session.set_crop_roi(roi)
-        self.ctx.status(
-            f"ROI placed: {roi.w}\u00d7{roi.h} at ({roi.x}, {roi.y})", 5000
-        )
+        self.ctx.status(f"ROI placed: {roi.w}\u00d7{roi.h} at ({roi.x}, {roi.y})", 5000)
         self.ctx.refresh_canvas()
         self.ctx.restore_default_tool()
 

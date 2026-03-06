@@ -151,7 +151,11 @@ class DatasetStore(QObject):
                 export_data.setdefault("annotations", {})
             except Exception:
                 pass
-        for frame_id, (video_path, frame_idx, roi) in self._pending_export_frames.items():
+        for frame_id, (
+            video_path,
+            frame_idx,
+            roi,
+        ) in self._pending_export_frames.items():
             rel_video = os.path.relpath(video_path)
             export_data["frames"][frame_id] = {
                 "video": rel_video,

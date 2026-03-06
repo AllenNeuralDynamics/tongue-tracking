@@ -381,12 +381,16 @@ def _frame_reader(
     # Transforms are applied once per frame on entry, not re-applied each
     # time the window slides.
     window_size = 1 + 2 * n_ctx
-    window: deque[tuple[np.ndarray, np.ndarray, torch.Tensor] | None] = deque(maxlen=window_size)
+    window: deque[tuple[np.ndarray, np.ndarray, torch.Tensor] | None] = deque(
+        maxlen=window_size
+    )
 
     # Pre-compute the zero-padding tensor
     zero_t: torch.Tensor | None = None
 
-    def _decode_entry(frame_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
+    def _decode_entry(
+        frame_bgr: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, torch.Tensor]:
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
         crop = crop_to_roi(gray, roi) if roi is not None else gray
         t = transform(image=crop[:, :, np.newaxis])["image"]
@@ -600,8 +604,12 @@ def infer_video(
     export_qa_masks: list[np.ndarray] = []  # masks for boundary_iou
     rel_video = os.path.relpath(str(video_path))
     if export_dataset_dir is not None:
-        for subdir in ("JPEGImages", "SegmentationClass", "SegmentationObject",
-                        "ImageSets/Segmentation"):
+        for subdir in (
+            "JPEGImages",
+            "SegmentationClass",
+            "SegmentationObject",
+            "ImageSets/Segmentation",
+        ):
             (export_dataset_dir / subdir).mkdir(parents=True, exist_ok=True)
     if stride <= 0:
         stride = 1
@@ -655,7 +663,9 @@ def infer_video(
         crop_sizes = [(c.shape[0], c.shape[1]) for c in crops_gray]
         if profile and device.type == "cuda":
             torch.cuda.synchronize(device)
-        results = predict_batch(model, list(tensors), crop_sizes, device, threshold, batch_size)
+        results = predict_batch(
+            model, list(tensors), crop_sizes, device, threshold, batch_size
+        )
         if profile and device.type == "cuda":
             torch.cuda.synchronize(device)
         t_predict += time.perf_counter() - t0
@@ -684,8 +694,8 @@ def infer_video(
                     # GT masks are full-frame; crop to ROI to match prediction
                     if roi is not None:
                         gt_crop = gt_bin[
-                            roi["y"]:roi["y"] + roi["h"],
-                            roi["x"]:roi["x"] + roi["w"],
+                            roi["y"] : roi["y"] + roi["h"],
+                            roi["x"] : roi["x"] + roi["w"],
                         ]
                     else:
                         gt_crop = gt_bin
@@ -747,12 +757,16 @@ def infer_video(
     if profile:
         t_total = t_queue + t_predict + t_post
         print(f"\n── Profile ({'with' if oq else 'without'} overlay) ──")
-        print(f"  Decode/queue wait: {t_queue:7.1f}s  ({t_queue/t_total*100:4.1f}%)")
-        print(f"  Transform + GPU:   {t_predict:7.1f}s  ({t_predict/t_total*100:4.1f}%)")
-        print(f"  Mask + enqueue:    {t_post:7.1f}s  ({t_post/t_total*100:4.1f}%)")
+        print(
+            f"  Decode/queue wait: {t_queue:7.1f}s  ({t_queue / t_total * 100:4.1f}%)"
+        )
+        print(
+            f"  Transform + GPU:   {t_predict:7.1f}s  ({t_predict / t_total * 100:4.1f}%)"
+        )
+        print(f"  Mask + enqueue:    {t_post:7.1f}s  ({t_post / t_total * 100:4.1f}%)")
         print(f"  Total:             {t_total:7.1f}s")
         if oq is not None and writer_times:
-            print(f"  Writer thread:")
+            print("  Writer thread:")
             print(f"    Overlay:         {writer_times['overlay']:7.1f}s")
             print(f"    ffmpeg write:    {writer_times['write']:7.1f}s")
     if proc is not None:
@@ -767,6 +781,7 @@ def infer_video(
     if masks_file is not None:
         masks_file.close()
         import math
+
         sidecar = masks_output.with_suffix(".json")
         meta = {
             "shape": [mask_count, mask_h, mask_w],
@@ -915,9 +930,7 @@ class InferSettings(BaseSettings):
     no_roi: bool = Field(
         False, description="Disable ROI cropping and run inference on the full frame"
     )
-    batch_size: int = Field(
-        _DEFAULT_BATCH_SIZE, description="Batch size for inference"
-    )
+    batch_size: int = Field(_DEFAULT_BATCH_SIZE, description="Batch size for inference")
     compile_mode: Literal["auto", "on", "off"] = Field(
         "auto",
         description=(
@@ -968,7 +981,12 @@ class InferSettings(BaseSettings):
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (
-            CliSettingsSource(settings_cls, cli_parse_args=True, cli_implicit_flags=True, cli_kebab_case=True),
+            CliSettingsSource(
+                settings_cls,
+                cli_parse_args=True,
+                cli_implicit_flags=True,
+                cli_kebab_case=True,
+            ),
             TomlConfigSettingsSource(settings_cls),
         )
 
@@ -1023,7 +1041,9 @@ class InferSettings(BaseSettings):
         print(f"\n{'── Config ':─<52}")
         print(f"Device:     {device}")
         print(f"Checkpoint: {self.checkpoint}  (epoch {epoch})")
-        print(f"Model:      {model_name}  features={features}  in_channels={in_channels}")
+        print(
+            f"Model:      {model_name}  features={features}  in_channels={in_channels}"
+        )
         print(f"Image:      {img_w}x{img_h}{ctx_label}")
         print(f"Threshold:  {self.threshold}  batch_size={self.batch_size}")
         print(f"Output:     {', '.join(outputs)}")
@@ -1044,7 +1064,9 @@ class InferSettings(BaseSettings):
 
         if compile_requested and not hasattr(torch, "compile"):
             compile_requested = False
-            compile_blocked_reason = "torch.compile is not available in this PyTorch build"
+            compile_blocked_reason = (
+                "torch.compile is not available in this PyTorch build"
+            )
 
         if (
             compile_requested
@@ -1069,10 +1091,13 @@ class InferSettings(BaseSettings):
                     (1, in_channels, img_h, img_w), dtype=torch.float32, device=device
                 )
                 amp_dt = _amp_dtype(device)
-                with torch.no_grad(), torch.autocast(
-                    device_type=device.type,
-                    dtype=amp_dt or torch.float32,
-                    enabled=amp_dt is not None,
+                with (
+                    torch.no_grad(),
+                    torch.autocast(
+                        device_type=device.type,
+                        dtype=amp_dt or torch.float32,
+                        enabled=amp_dt is not None,
+                    ),
                 ):
                     _ = compiled_model(warmup)
                 model = compiled_model

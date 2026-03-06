@@ -168,9 +168,7 @@ def _preextract_context_frames(
         for i in range(1, context_frames + 1):
             for prefix in ("m", "p"):
                 if not (ctx_dir / f"{frame_id}_{prefix}{i}.jpg").exists():
-                    by_video.setdefault(video_path, []).append(
-                        (frame_id, center_fi)
-                    )
+                    by_video.setdefault(video_path, []).append((frame_id, center_fi))
                     break
             else:
                 continue
@@ -214,9 +212,7 @@ def _preextract_context_frames(
                 out_path = ctx_dir / f"{frame_id}_{key}.jpg"
                 if not out_path.exists():
                     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    cv2.imwrite(
-                        str(out_path), gray, [cv2.IMWRITE_JPEG_QUALITY, 95]
-                    )
+                    cv2.imwrite(str(out_path), gray, [cv2.IMWRITE_JPEG_QUALITY, 95])
 
             # Write black frames for boundary positions that don't exist
             for i in range(1, n + 1):
@@ -284,9 +280,7 @@ class TongueSegDataset(Dataset):
         selected = [pairs[i] for i in (idx[n_val:] if train else idx[:n_val])]
         self.image_paths, self.mask_paths = zip(*selected)
 
-        self._roi_map, self._fp_ids, self._video_info = _parse_export_json(
-            dataset_dir
-        )
+        self._roi_map, self._fp_ids, self._video_info = _parse_export_json(dataset_dir)
         self._context_frames = context_frames
         self._train = train
         self.transforms = build_transforms(train, img_h, img_w, context_frames)
@@ -311,7 +305,9 @@ class TongueSegDataset(Dataset):
             self._has_positive = []
             for mask_path in self.mask_paths:
                 mask_rgb = np.array(Image.open(mask_path).convert("RGB"))
-                self._has_positive.append(bool(np.any(np.all(mask_rgb == TONGUE_RGB, axis=-1))))
+                self._has_positive.append(
+                    bool(np.any(np.all(mask_rgb == TONGUE_RGB, axis=-1)))
+                )
         return self._has_positive
 
     def false_positive_mask(self) -> list[bool]:
@@ -414,9 +410,7 @@ class TongueSegDataset(Dataset):
 
         # Boundary simulation: randomly zero out context to train robustness
         if self._train and random.random() < 0.02:
-            image_tensor = self._simulate_boundary(
-                image_tensor, self._context_frames
-            )
+            image_tensor = self._simulate_boundary(image_tensor, self._context_frames)
 
         # mask shape after ToTensorV2: (H, W) → add channel dim → (1, H, W)
         return image_tensor, out["mask"].unsqueeze(0)

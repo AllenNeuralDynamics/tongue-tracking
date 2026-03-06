@@ -18,7 +18,7 @@ Resuming
 import json
 from pathlib import Path
 from typing import Callable, Literal
-
+import sys
 import torch
 import torch.nn as nn
 from pydantic import Field
@@ -201,10 +201,12 @@ def make_loss_fn(
     """
     if loss == "focal":
 
-        def _focal_combined(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-            return 0.5 * focal_loss(logits, targets, focal_alpha, focal_gamma) + 0.5 * dice_loss(
-                logits, targets
-            )
+        def _focal_combined(
+            logits: torch.Tensor, targets: torch.Tensor
+        ) -> torch.Tensor:
+            return 0.5 * focal_loss(
+                logits, targets, focal_alpha, focal_gamma
+            ) + 0.5 * dice_loss(logits, targets)
 
         return _focal_combined
 
@@ -452,7 +454,11 @@ class TrainSettings(BaseSettings):
             saved_model = saved_cfg.get("model", arch)
             saved_features = tuple(saved_cfg.get("features", list(features)))
             saved_ctx = saved_cfg.get("context_frames", context_frames)
-            if saved_model != arch or saved_features != features or saved_ctx != context_frames:
+            if (
+                saved_model != arch
+                or saved_features != features
+                or saved_ctx != context_frames
+            ):
                 print(
                     f"NOTE: checkpoint was trained with --model {saved_model!r} "
                     f"features={saved_features} context_frames={saved_ctx}, "
@@ -550,8 +556,7 @@ class TrainSettings(BaseSettings):
         print(f"Dataset:  {self.dataset}  ({len(train_ds)} train / {len(val_ds)} val)")
         print(f"Image:    {img_w}x{img_h}  ({img_size_source})")
         print(
-            f"Model:    {arch}  features={features}  "
-            f"params={count_parameters(model):,}"
+            f"Model:    {arch}  features={features}  params={count_parameters(model):,}"
         )
         print(f"          in_channels={in_channels}{ctx_label}")
         print(f"Loss:     {loss_label}")
@@ -604,7 +609,9 @@ class TrainSettings(BaseSettings):
 
         if compile_requested and not hasattr(torch, "compile"):
             compile_requested = False
-            compile_blocked_reason = "torch.compile is not available in this PyTorch build"
+            compile_blocked_reason = (
+                "torch.compile is not available in this PyTorch build"
+            )
 
         if (
             compile_requested
@@ -627,10 +634,13 @@ class TrainSettings(BaseSettings):
                 # fall back to eager mode before the training loop starts.
                 warmup_images, _ = next(iter(train_loader))
                 warmup_images = warmup_images[:1].to(device, non_blocking=True)
-                with torch.no_grad(), torch.autocast(
-                    device_type=device.type,
-                    dtype=amp_dtype or torch.float32,
-                    enabled=amp_dtype is not None,
+                with (
+                    torch.no_grad(),
+                    torch.autocast(
+                        device_type=device.type,
+                        dtype=amp_dtype or torch.float32,
+                        enabled=amp_dtype is not None,
+                    ),
                 ):
                     _ = compiled_model(warmup_images)
                 model = compiled_model

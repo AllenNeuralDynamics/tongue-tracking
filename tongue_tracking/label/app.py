@@ -21,7 +21,6 @@ from pydantic_settings import (
 if TYPE_CHECKING:
     from numpy.typing import NDArray
 
-    from ..sam2_model import SAM2Predictor
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
@@ -108,7 +107,6 @@ class _Worker(QThread):
         except Exception as e:
             traceback.print_exc()
             self.error.emit(str(e))
-
 
 
 class AnnotationView(QGraphicsView):
@@ -344,7 +342,9 @@ class MainWindow(QMainWindow):
         self._hide_roi_btn = QCheckBox("ROI")
         self._hide_roi_btn.setChecked(True)
         self._hide_roi_btn.setToolTip("Toggle ROI visualization")
-        self._hide_roi_btn.toggled.connect(lambda checked: self.model.set_roi_hidden(not checked))
+        self._hide_roi_btn.toggled.connect(
+            lambda checked: self.model.set_roi_hidden(not checked)
+        )
         self.toolbar.addWidget(self._hide_roi_btn)
 
         self.ann_show_cb = QCheckBox("Annotations")
@@ -582,7 +582,9 @@ class MainWindow(QMainWindow):
         btn.clicked.connect(self._sam2_clear_propagated)
         layout.addWidget(btn)
         btn = QPushButton("Accept Propagated")
-        btn.setToolTip("Export propagated masks to dataset and add frames to selected frames")
+        btn.setToolTip(
+            "Export propagated masks to dataset and add frames to selected frames"
+        )
         btn.clicked.connect(self._sam2_add_propagated_to_labeled)
         layout.addWidget(btn)
         layout.addWidget(QLabel("Propagated frames:"))
@@ -673,7 +675,9 @@ class MainWindow(QMainWindow):
         filter_row.addWidget(QLabel("Filter:"))
         self.review_filter_combo = QComboBox()
         self.review_filter_combo.addItems(["Pending", "Flagged", "All"])
-        self.review_filter_combo.currentTextChanged.connect(self._on_review_filter_changed)
+        self.review_filter_combo.currentTextChanged.connect(
+            self._on_review_filter_changed
+        )
         filter_row.addWidget(self.review_filter_combo)
         layout.addLayout(filter_row)
 
@@ -1057,7 +1061,10 @@ class MainWindow(QMainWindow):
             return
         self._auto_mark_review_edited()
         self._mark_dirty()
-        new_pos = max(0, min(len(session.subsampled_indices) - 1, session.current_frame_pos + delta))
+        new_pos = max(
+            0,
+            min(len(session.subsampled_indices) - 1, session.current_frame_pos + delta),
+        )
         if new_pos != session.current_frame_pos:
             session.navigate_to_pos(new_pos)
 
@@ -1222,7 +1229,9 @@ class MainWindow(QMainWindow):
         if fi is None:
             return
         if session.select_frame(fi):
-            self.statusBar().showMessage(f"Added frame {fi + 1} to selected frames", 2000)
+            self.statusBar().showMessage(
+                f"Added frame {fi + 1} to selected frames", 2000
+            )
 
     def _refresh_selected_list(self) -> None:
         self.stack_list.blockSignals(True)
@@ -1240,7 +1249,9 @@ class MainWindow(QMainWindow):
 
         self._update_selected_border()
 
-    def _on_stack_item_selected(self, current: QListWidgetItem | None, previous: QListWidgetItem | None) -> None:
+    def _on_stack_item_selected(
+        self, current: QListWidgetItem | None, previous: QListWidgetItem | None
+    ) -> None:
         if current is None:
             return
         widget = self.stack_list.itemWidget(current)
@@ -1252,7 +1263,9 @@ class MainWindow(QMainWindow):
         fi = widget.frame_index
         self._save_prompted_frame()
         if not session.navigate_to_frame(fi):
-            self.statusBar().showMessage(f"Frame {fi + 1} not in current view mode", 2000)
+            self.statusBar().showMessage(
+                f"Frame {fi + 1} not in current view mode", 2000
+            )
 
     def _deselect_frame(self, frame_index: int) -> None:
         session = self.model.active_session
@@ -1570,7 +1583,7 @@ class MainWindow(QMainWindow):
     # ======================================================================
 
     _CONTEXT_COLORS = {
-        "label": QColor(255, 0, 0),       # red — accepted / user-owned
+        "label": QColor(255, 0, 0),  # red — accepted / user-owned
         "prediction": QColor(0, 120, 255),  # blue — proposed / unreviewed
     }
 
@@ -1598,7 +1611,9 @@ class MainWindow(QMainWindow):
             self._active_tool.polygon_in_progress if self._active_tool else None
         )
         roi = session.crop_roi if not self.model.viz.roi_hidden else None
-        preview_roi = self._roi_preview if isinstance(self._active_tool, PlaceROITool) else None
+        preview_roi = (
+            self._roi_preview if isinstance(self._active_tool, PlaceROITool) else None
+        )
         self.canvas.refresh_annotations(
             sam2_frame_state=sam2_fs,
             show_sam_points=self.model.viz.show_sam_points,
@@ -1629,10 +1644,10 @@ class MainWindow(QMainWindow):
         if session.review_mode and session.review is not None and fi is not None:
             status = session.review.curation_of(fi)
             color = {
-                CurationStatus.PENDING: "#CCCC00",   # yellow
-                CurationStatus.ACCEPTED: "#00FF00",   # green
-                CurationStatus.REJECTED: "#FF4444",   # red
-                CurationStatus.EDITED: "#4488FF",     # blue
+                CurationStatus.PENDING: "#CCCC00",  # yellow
+                CurationStatus.ACCEPTED: "#00FF00",  # green
+                CurationStatus.REJECTED: "#FF4444",  # red
+                CurationStatus.EDITED: "#4488FF",  # blue
             }.get(status, "#444")
             self.view.setStyleSheet(f"QGraphicsView {{ border: 2px solid {color}; }}")
         elif fi is not None and fi in session.selected_frames:
@@ -1655,9 +1670,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("SAM2 disabled", 2000)
         else:
             model_size = self.sam2_model_combo.currentText().strip() or "small"
-            dlg = QProgressDialog(
-                f"Loading SAM2 model ({model_size})…", "", 0, 0, self
-            )
+            dlg = QProgressDialog(f"Loading SAM2 model ({model_size})…", "", 0, 0, self)
             dlg.setWindowTitle("Please wait")
             dlg.setWindowModality(Qt.WindowModality.ApplicationModal)
             dlg.setCancelButton(None)
@@ -1840,7 +1853,9 @@ class MainWindow(QMainWindow):
             seed_mask = self.dataset.load_mask(fi, session.video_path)
 
         if seed_mask is None:
-            QMessageBox.warning(self, "SAM2", "No mask on current frame to propagate from")
+            QMessageBox.warning(
+                self, "SAM2", "No mask on current frame to propagate from"
+            )
             return
 
         # Clear old propagated masks (keep frames with user prompts)
@@ -1896,7 +1911,9 @@ class MainWindow(QMainWindow):
         self.sam2_prop_list.blockSignals(False)
         return next_fi
 
-    def _on_prop_item_selected(self, current: QListWidgetItem | None, previous: QListWidgetItem | None) -> None:
+    def _on_prop_item_selected(
+        self, current: QListWidgetItem | None, previous: QListWidgetItem | None
+    ) -> None:
         if current is None:
             return
         widget = self.sam2_prop_list.itemWidget(current)
@@ -1908,7 +1925,9 @@ class MainWindow(QMainWindow):
         fi = widget.frame_index
         self._save_prompted_frame()
         if not session.navigate_to_frame(fi):
-            self.statusBar().showMessage(f"Frame {fi + 1} not in current view mode", 2000)
+            self.statusBar().showMessage(
+                f"Frame {fi + 1} not in current view mode", 2000
+            )
 
     def _delete_from_sam2_frames(self, frame_index: int) -> None:
         session = self.model.active_session
@@ -1984,6 +2003,7 @@ class MainWindow(QMainWindow):
         self._cleanup_batch()
         self._refresh_sam2_prop_list()
         self.statusBar().showMessage(f"Propagated {count} frames", 5000)
+
     def _on_batch_error(self, msg: str) -> None:
         self._cleanup_batch()
         QMessageBox.warning(self, "Batch Error", msg)
@@ -2006,7 +2026,9 @@ class MainWindow(QMainWindow):
     # ======================================================================
 
     def _import_predictions_dialog(self) -> None:
-        dir_path = QFileDialog.getExistingDirectory(self, "Select Predictions Directory")
+        dir_path = QFileDialog.getExistingDirectory(
+            self, "Select Predictions Directory"
+        )
         if not dir_path:
             return
         predictions_dir = Path(dir_path)
@@ -2146,13 +2168,17 @@ class MainWindow(QMainWindow):
             return
         # Snapshot accepted frames before bulk accept to find newly accepted
         prev_accepted = {
-            fi for fi, s in session.review.curation.items()
+            fi
+            for fi, s in session.review.curation.items()
             if s in (CurationStatus.ACCEPTED, CurationStatus.EDITED)
         }
         count = session.review.accept_all_unflagged()
         # Add newly accepted frames to selected list
         for fi, s in session.review.curation.items():
-            if s in (CurationStatus.ACCEPTED, CurationStatus.EDITED) and fi not in prev_accepted:
+            if (
+                s in (CurationStatus.ACCEPTED, CurationStatus.EDITED)
+                and fi not in prev_accepted
+            ):
                 session.select_frame(fi)
         session.curation_changed.emit()
         self._update_review_info()
@@ -2232,7 +2258,9 @@ class MainWindow(QMainWindow):
             flags = info.get("flags", [])
             if flags:
                 self.review_flags_label.setText(f"Flags: {', '.join(flags)}")
-                self.review_flags_label.setStyleSheet("color: #FF8800; font-weight: bold;")
+                self.review_flags_label.setStyleSheet(
+                    "color: #FF8800; font-weight: bold;"
+                )
             else:
                 self.review_flags_label.setText("Flags: none")
                 self.review_flags_label.setStyleSheet("color: #888;")
@@ -2291,8 +2319,7 @@ class LabelSettings(BaseSettings):
     workspace: str | None = Field(
         None,
         description=(
-            "Path to tt-label-workspace.json "
-            "(default: tt-label-workspace.json in cwd)"
+            "Path to tt-label-workspace.json (default: tt-label-workspace.json in cwd)"
         ),
     )
 

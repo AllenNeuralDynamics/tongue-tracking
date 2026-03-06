@@ -83,7 +83,7 @@ def frame_stats(
         stats["perimeter"] = round(float(perimeter), 2)
         if perimeter > 0:
             stats["circularity"] = round(
-                float(4 * np.pi * cv2.contourArea(largest_contour) / (perimeter ** 2)),
+                float(4 * np.pi * cv2.contourArea(largest_contour) / (perimeter**2)),
                 4,
             )
 
@@ -144,7 +144,12 @@ def temporal_stats(
             s["centroid_jitter"] = 0.0
 
         # Boundary IoU between consecutive masks
-        if masks is not None and i > 0 and s["area"] > 0 and stats_list[i - 1]["area"] > 0:
+        if (
+            masks is not None
+            and i > 0
+            and s["area"] > 0
+            and stats_list[i - 1]["area"] > 0
+        ):
             s["boundary_iou"] = round(_boundary_iou(masks[i - 1], masks[i]), 4)
         else:
             s.setdefault("boundary_iou", 0.0)

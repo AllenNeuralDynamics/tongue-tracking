@@ -163,7 +163,10 @@ class AnnotationCanvas(QGraphicsScene):
             # Positive points (green, 10×10 dots - 5px radius)
             for px, py in fs.pos_points:
                 dot = self.addEllipse(
-                    -5, -5, 10, 10,  # Centered at origin with 5px radius
+                    -5,
+                    -5,
+                    10,
+                    10,  # Centered at origin with 5px radius
                     _make_pen(QColor("white"), 1),
                     QBrush(QColor("#00FF00")),
                 )
@@ -174,7 +177,10 @@ class AnnotationCanvas(QGraphicsScene):
             # Negative points (red, 10×10 dots - 5px radius)
             for nx, ny in fs.neg_points:
                 dot = self.addEllipse(
-                    -5, -5, 10, 10,  # Centered at origin with 5px radius
+                    -5,
+                    -5,
+                    10,
+                    10,  # Centered at origin with 5px radius
                     _make_pen(QColor("white"), 1),
                     QBrush(QColor("#FF0000")),
                 )
@@ -274,10 +280,10 @@ class AnnotationCanvas(QGraphicsScene):
             dot.setPos(p[0], p[1])
             self._add(dot, _Z_ANNOTATIONS)
 
-    def _draw_ann_point(
-        self, x: float, y: float, label: str, color: QColor
-    ) -> None:
-        outer = self.addEllipse(-6, -6, 12, 12, _make_pen(color, 2), QBrush(Qt.BrushStyle.NoBrush))
+    def _draw_ann_point(self, x: float, y: float, label: str, color: QColor) -> None:
+        outer = self.addEllipse(
+            -6, -6, 12, 12, _make_pen(color, 2), QBrush(Qt.BrushStyle.NoBrush)
+        )
         outer.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
         outer.setPos(x, y)
         self._add(outer, _Z_ANNOTATIONS)
@@ -294,9 +300,7 @@ class AnnotationCanvas(QGraphicsScene):
     ) -> None:
         q_pts = [QPointF(p[0], p[1]) for p in pts_canvas]
         fill = QColor(color.red(), color.green(), color.blue(), 50)
-        item = self.addPolygon(
-            QPolygonF(q_pts), _make_pen(color, 1.8), QBrush(fill)
-        )
+        item = self.addPolygon(QPolygonF(q_pts), _make_pen(color, 1.8), QBrush(fill))
         self._add(item, _Z_ANNOTATIONS)
 
         # Label at centroid

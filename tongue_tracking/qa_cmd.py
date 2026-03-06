@@ -62,7 +62,9 @@ class QASettings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        return (CliSettingsSource(settings_cls, cli_parse_args=True, cli_kebab_case=True),)
+        return (
+            CliSettingsSource(settings_cls, cli_parse_args=True, cli_kebab_case=True),
+        )
 
     def cli_cmd(self) -> None:
         dataset_dir = Path(self.dataset)
@@ -82,7 +84,9 @@ class QASettings(BaseSettings):
         frames = export_data.get("frames", {})
 
         # Sort frame IDs by frame_index for temporal coherence
-        sorted_ids = sorted(frames.keys(), key=lambda fid: frames[fid].get("frame_index", 0))
+        sorted_ids = sorted(
+            frames.keys(), key=lambda fid: frames[fid].get("frame_index", 0)
+        )
 
         thresholds = {
             "area_delta": self.area_delta_threshold,
@@ -120,7 +124,9 @@ class QASettings(BaseSettings):
 
         # Print summary
         summary = export_data["qa"]
-        print(f"QA: {summary['total_frames']} frames, {summary['flagged_count']} flagged")
+        print(
+            f"QA: {summary['total_frames']} frames, {summary['flagged_count']} flagged"
+        )
         if summary["flagged_frames"]:
             for fid in summary["flagged_frames"]:
                 flags = frames[fid]["qa"].get("flags", [])

@@ -107,7 +107,9 @@ class FrameCurator(QObject):
         has_dataset = self._dataset.has_frame(fi, session.video_path)
 
         if fs is not None and fs.current_mask is not None:
-            info = DisplayInfo(mask_context="label" if fs.has_user_prompts else "prediction")
+            info = DisplayInfo(
+                mask_context="label" if fs.has_user_prompts else "prediction"
+            )
             if not fs.has_user_prompts and has_dataset:
                 info.background_mask = self._dataset.load_mask(fi, session.video_path)
                 info.background_context = "label"
@@ -147,7 +149,11 @@ class FrameCurator(QObject):
             return False
 
         self._dataset.save_frame(
-            fi, session.video_path, frame_bgr, mask, session.crop_roi,
+            fi,
+            session.video_path,
+            frame_bgr,
+            mask,
+            session.crop_roi,
         )
         session.select_frame(fi)
 
@@ -186,7 +192,11 @@ class FrameCurator(QObject):
         frame_bgr = session.vm.get_frame(fi)
         if frame_bgr is not None:
             self._dataset.save_frame(
-                fi, session.video_path, frame_bgr, None, session.crop_roi,
+                fi,
+                session.video_path,
+                frame_bgr,
+                None,
+                session.crop_roi,
             )
         session.select_frame(fi)
 
@@ -196,7 +206,8 @@ class FrameCurator(QObject):
         # Set empty SAM2 state so the prediction mask doesn't reload on revisit
         fs = session.get_or_create_frame_state(fi)
         fs.current_mask = np.zeros(
-            (session.vm.height, session.vm.width), dtype=np.float32,
+            (session.vm.height, session.vm.width),
+            dtype=np.float32,
         )
         fs.pos_points = []
         fs.neg_points = []
@@ -252,7 +263,11 @@ class FrameCurator(QObject):
             if fs is not None and fs.current_mask is not None:
                 frame_bgr = session.vm.get_frame(fi)
                 if frame_bgr is not None and self._dataset.save_frame(
-                    fi, session.video_path, frame_bgr, fs.current_mask, roi,
+                    fi,
+                    session.video_path,
+                    frame_bgr,
+                    fs.current_mask,
+                    roi,
                     defer_metadata=True,
                 ):
                     exported += 1

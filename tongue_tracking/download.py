@@ -484,7 +484,8 @@ def download_sessions(
         len(records),
     )
     logger.debug(
-        "Selected records: %s", json.dumps(records, indent=4, sort_keys=True, default=str)
+        "Selected records: %s",
+        json.dumps(records, indent=4, sort_keys=True, default=str),
     )
 
     uris: list[str] = []

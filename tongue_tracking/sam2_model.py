@@ -46,8 +46,10 @@ class SAM2Predictor:
         self,
         model_size: str = "small",
         device: str = (
-            "cuda" if torch.cuda.is_available()
-            else "mps" if torch.backends.mps.is_available()
+            "cuda"
+            if torch.cuda.is_available()
+            else "mps"
+            if torch.backends.mps.is_available()
             else "cpu"
         ),
         checkpoint_dir: Optional[Path] = None,  # Unused, kept for API compatibility
@@ -98,7 +100,9 @@ class SAM2Predictor:
                 model_id, local_files_only=True
             )
             model = Sam2VideoModel.from_pretrained(
-                model_id, local_files_only=True, torch_dtype=dtype,
+                model_id,
+                local_files_only=True,
+                torch_dtype=dtype,
             ).to(device)
             model.eval()
             return processor, model
@@ -109,7 +113,9 @@ class SAM2Predictor:
         print("Downloading from Hugging Face Hub (first time only)...")
         processor = Sam2VideoProcessor.from_pretrained(model_id, token=hf_token)
         model = Sam2VideoModel.from_pretrained(
-            model_id, token=hf_token, torch_dtype=dtype,
+            model_id,
+            token=hf_token,
+            torch_dtype=dtype,
         ).to(device)
         model.eval()
         return processor, model
@@ -210,7 +216,9 @@ class SAM2Predictor:
             or (neg_points is not None and len(neg_points) > 0)
         )
         if not has_prompts:
-            raise ValueError("predict_frame requires at least one prompt (box or points)")
+            raise ValueError(
+                "predict_frame requires at least one prompt (box or points)"
+            )
 
         frame_rgb = self._load_frame(frame_idx)
         h, w = frame_rgb.shape[:2]

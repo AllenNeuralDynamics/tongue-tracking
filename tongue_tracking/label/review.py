@@ -94,7 +94,8 @@ class PredictionReview:
     def pending_indices(self) -> list[int]:
         """Frame indices with PENDING curation status."""
         return sorted(
-            fi for fi, status in self.curation.items()
+            fi
+            for fi, status in self.curation.items()
             if status == CurationStatus.PENDING
         )
 
@@ -232,11 +233,15 @@ class PredictionReview:
 
     def false_positive_ids(self) -> list[str]:
         """Return frame IDs of false positives (for persistence)."""
-        return [self._fi_to_fid[fi] for fi in sorted(self.false_positives)
-                if fi in self._fi_to_fid]
+        return [
+            self._fi_to_fid[fi]
+            for fi in sorted(self.false_positives)
+            if fi in self._fi_to_fid
+        ]
 
-    def restore_curation(self, curation_map: dict[str, str],
-                         false_positive_ids: list[str] | None = None) -> None:
+    def restore_curation(
+        self, curation_map: dict[str, str], false_positive_ids: list[str] | None = None
+    ) -> None:
         """Restore curation from a saved {frame_id: status_value} dict."""
         for fid, status_str in curation_map.items():
             fi = self._fid_to_fi.get(fid)
@@ -258,10 +263,12 @@ class PredictionReview:
             status = self.curation.get(fi, CurationStatus.PENDING)
             if status in (CurationStatus.ACCEPTED, CurationStatus.EDITED):
                 info = self.frames[fi]
-                result.append({
-                    "fi": fi,
-                    "frame_id": info["frame_id"],
-                    "video_path": info["video"],
-                    "status": status.value,
-                })
+                result.append(
+                    {
+                        "fi": fi,
+                        "frame_id": info["frame_id"],
+                        "video_path": info["video"],
+                        "status": status.value,
+                    }
+                )
         return result

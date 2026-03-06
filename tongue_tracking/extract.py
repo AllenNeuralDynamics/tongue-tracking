@@ -20,7 +20,6 @@ images in JPEGImages/ and masks in SegmentationClass/.
 """
 
 import json
-import os
 import shutil
 from pathlib import Path
 
@@ -107,7 +106,10 @@ def _write_black_mask(mask_path: Path, seg_obj_path: Path, h: int, w: int) -> No
 def _refresh_default_file(dataset_dir: Path) -> int:
     image_dir = dataset_dir / "JPEGImages"
     mask_dir = dataset_dir / "SegmentationClass"
-    ids = sorted({p.stem for p in image_dir.glob("*.jpg")} & {p.stem for p in mask_dir.glob("*.png")})
+    ids = sorted(
+        {p.stem for p in image_dir.glob("*.jpg")}
+        & {p.stem for p in mask_dir.glob("*.png")}
+    )
 
     default_file = dataset_dir / "ImageSets" / "Segmentation" / "default.txt"
     default_file.parent.mkdir(parents=True, exist_ok=True)
@@ -157,9 +159,7 @@ def extract_frames(
     print(f"  {len(frames)} frames from {len(by_video)} video(s)")
     print(f"  {n_with_mask} frames with segmentation masks\n")
     if added_selected:
-        print(
-            f"  + merged {added_selected} selected frame(s) from {workspace_path}"
-        )
+        print(f"  + merged {added_selected} selected frame(s) from {workspace_path}")
         if skip_empty_selected:
             print("  + skip-empty-selected enabled\n")
         else:
@@ -204,11 +204,7 @@ def extract_frames(
             need_image = not out_path.exists()
             need_mask = not mask_path.exists()
 
-            if (
-                need_mask
-                and skip_empty_selected
-                and frame_id in added_selected_ids
-            ):
+            if need_mask and skip_empty_selected and frame_id in added_selected_ids:
                 # Caller requested only frames that already have masks.
                 final_frames.pop(frame_id, None)
                 skipped_empty_selected_count += 1

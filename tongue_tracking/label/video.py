@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import io
 from collections import OrderedDict
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -54,7 +52,9 @@ class VideoManager:
                 self._cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             ok, frame = self._cap.read()
             if not ok:
-                raise ValueError(f"Could not read frame {frame_idx} from {self.video_path}")
+                raise ValueError(
+                    f"Could not read frame {frame_idx} from {self.video_path}"
+                )
             self._next_frame = frame_idx + 1
             self._cache[frame_idx] = frame
             if len(self._cache) > self._cache_size:
