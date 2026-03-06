@@ -343,6 +343,7 @@ def _frame_reader(
     batch_size: int,
     q: queue.Queue,
     context_frames: int = 0,
+    max_frames: int | None = None,
 ) -> None:
     """Background thread: decode, crop, and transform batches.
 
@@ -356,9 +357,12 @@ def _frame_reader(
 
     if n_ctx == 0:
         # Original fast path — no context
+        frames_read = 0
         while True:
             batch: list[tuple[np.ndarray, np.ndarray, torch.Tensor]] = []
             for _ in range(batch_size):
+                if max_frames is not None and frames_read >= max_frames:
+                    break
                 ret, frame = cap.read()
                 if not ret:
                     break
@@ -366,6 +370,7 @@ def _frame_reader(
                 crop = crop_to_roi(gray, roi) if roi is not None else gray
                 tensor = transform(image=crop[:, :, np.newaxis])["image"]
                 batch.append((frame, crop, tensor))
+                frames_read += 1
             q.put(batch if batch else None)
             if not batch:
                 break
@@ -530,12 +535,21 @@ def infer_video(
     skip_empty: bool = True,
     gt_dataset_dir: Optional[Path] = None,
     context_frames: int = 0,
+    start_frame: int = 0,
+    end_frame: Optional[int] = None,
 ) -> None:
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS)
     vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    if start_frame > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+    max_frames: int | None = None
+    if end_frame is not None:
+        max_frames = end_frame - start_frame
+        total = max_frames
 
     proc = None
     cv2_vw = None
@@ -619,6 +633,7 @@ def infer_video(
     reader = threading.Thread(
         target=_frame_reader,
         args=(cap, roi, transform, batch_size, rq, context_frames),
+        kwargs={"max_frames": max_frames},
         daemon=True,
     )
     reader.start()
@@ -928,6 +943,20 @@ class InferSettings(BaseSettings):
         None,
         description="Ground truth dataset dir for IoU comparison (default: labeled-data/)",
     )
+    overlay_start: float | None = Field(
+        None,
+        description=(
+            "Start time in seconds for the overlay video. "
+            "Only applies when --overlay is specified."
+        ),
+    )
+    overlay_end: float | None = Field(
+        None,
+        description=(
+            "End time in seconds for the overlay video. "
+            "Only applies when --overlay is specified."
+        ),
+    )
 
     @classmethod
     def settings_customise_sources(
@@ -1074,6 +1103,21 @@ class InferSettings(BaseSettings):
             elif Path("labeled-data/export.json").exists():
                 gt_dir = Path("labeled-data")
 
+        # Overlay trim: convert optional start/end times (seconds) to frame indices
+        overlay_start_frame = 0
+        overlay_end_frame: int | None = None
+        if overlay_path is not None and (
+            self.overlay_start is not None or self.overlay_end is not None
+        ):
+            _cap = cv2.VideoCapture(str(video_path))
+            _fps = _cap.get(cv2.CAP_PROP_FPS) or 30.0
+            _total = int(_cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            _cap.release()
+            if self.overlay_start is not None:
+                overlay_start_frame = max(0, round(self.overlay_start * _fps))
+            if self.overlay_end is not None:
+                overlay_end_frame = min(_total, round(self.overlay_end * _fps))
+
         infer_video(
             model,
             video_path,
@@ -1090,6 +1134,8 @@ class InferSettings(BaseSettings):
             skip_empty=not self.include_empty,
             gt_dataset_dir=gt_dir,
             context_frames=ctx,
+            start_frame=overlay_start_frame,
+            end_frame=overlay_end_frame,
         )
 
 

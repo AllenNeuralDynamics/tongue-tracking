@@ -164,11 +164,13 @@ class HorizontalSlider(QSlider):
         super().__init__(orientation, parent)
 
     def keyPressEvent(self, event):
+        ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        step = 10 if ctrl else self.singleStep()
         if event.key() == Qt.Key.Key_Left:
-            self.setValue(self.value() - self.singleStep())
+            self.setValue(self.value() - step)
             event.accept()
         elif event.key() == Qt.Key.Key_Right:
-            self.setValue(self.value() + self.singleStep())
+            self.setValue(self.value() + step)
             event.accept()
         elif event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
             event.ignore()
@@ -371,6 +373,8 @@ class MainWindow(QMainWindow):
             "<table cellpadding='4'>"
             "<tr><td><b>Left / A</b></td><td>Previous frame</td></tr>"
             "<tr><td><b>Right / D</b></td><td>Next frame</td></tr>"
+            "<tr><td><b>Ctrl+Left</b></td><td>Back 10 frames</td></tr>"
+            "<tr><td><b>Ctrl+Right</b></td><td>Forward 10 frames</td></tr>"
             "<tr><td><b>F</b></td><td>Select / deselect current frame</td></tr>"
             "<tr><td><b>V</b></td><td>Toggle annotation visibility</td></tr>"
             "<tr><td><b>Esc</b></td><td>Cancel current tool</td></tr>"
@@ -719,7 +723,7 @@ class MainWindow(QMainWindow):
 
     def _build_timeline(self) -> QWidget:
         w = QWidget()
-        w.setFixedHeight(44)
+        w.setMinimumHeight(44)
         layout = QHBoxLayout(w)
         layout.setContentsMargins(6, 4, 6, 4)
         layout.setSpacing(6)
@@ -743,17 +747,17 @@ class MainWindow(QMainWindow):
         self.frame_spinbox = QSpinBox()
         self.frame_spinbox.setMinimum(1)
         self.frame_spinbox.setMaximum(1)
-        self.frame_spinbox.setFixedWidth(70)
+        self.frame_spinbox.setFixedWidth(80)
         self.frame_spinbox.editingFinished.connect(self._on_spinbox_changed)
         layout.addWidget(self.frame_spinbox)
 
         self.total_label = QLabel("/ 0")
-        self.total_label.setFixedWidth(60)
+        self.total_label.setMinimumWidth(70)
         layout.addWidget(self.total_label)
 
         self.frame_number_label = QLabel("F: —")
-        self.frame_number_label.setToolTip("Video frame number")
-        self.frame_number_label.setFixedWidth(70)
+        self.frame_number_label.setToolTip("Video frame number (absolute)")
+        self.frame_number_label.setMinimumWidth(80)
         layout.addWidget(self.frame_number_label)
 
         return w
@@ -777,6 +781,8 @@ class MainWindow(QMainWindow):
         shortcuts = [
             (QKeySequence(Qt.Key.Key_Left), self._prev_frame),
             (QKeySequence(Qt.Key.Key_Right), self._next_frame),
+            (QKeySequence("Ctrl+Left"), lambda: self._step_frames(-10)),
+            (QKeySequence("Ctrl+Right"), lambda: self._step_frames(10)),
             (QKeySequence("A"), self._prev_frame),
             (QKeySequence("D"), self._next_frame),
             (QKeySequence("F"), self._select_current_frame),
@@ -1030,6 +1036,17 @@ class MainWindow(QMainWindow):
             self._update_review_info()
             return True
         return False
+
+    def _step_frames(self, delta: int) -> None:
+        """Move *delta* positions forward (positive) or backward (negative)."""
+        session = self.model.active_session
+        if session is None:
+            return
+        self._auto_mark_review_edited()
+        self._mark_dirty()
+        new_pos = max(0, min(len(session.subsampled_indices) - 1, session.current_frame_pos + delta))
+        if new_pos != session.current_frame_pos:
+            session.navigate_to_pos(new_pos)
 
     def _prev_frame(self) -> None:
         session = self.model.active_session
