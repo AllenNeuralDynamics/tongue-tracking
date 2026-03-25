@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import functools
 import json
+import shutil
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
 from .models import CurationStatus
+
+_TONGUE_COLOR = (250, 50, 83)  # RGB — same value as in DatasetStore
 
 
 class PredictionReview:
@@ -47,10 +51,18 @@ class PredictionReview:
             self._fid_to_fi[fid] = fi
             self._fi_to_fid[fi] = fid
 
-        # Curation state — all start PENDING
-        self.curation: dict[int, CurationStatus] = {
-            fi: CurationStatus.PENDING for fi in self.frames
-        }
+        # Curation state — load persisted decisions from export.json, default PENDING
+        self.curation: dict[int, CurationStatus] = {}
+        for finfo_val in raw_frames.values():
+            fi_val = finfo_val["frame_index"]
+            decision = finfo_val.get("review_decision")
+            if decision:
+                try:
+                    self.curation[fi_val] = CurationStatus(decision)
+                except ValueError:
+                    self.curation[fi_val] = CurationStatus.PENDING
+            else:
+                self.curation[fi_val] = CurationStatus.PENDING
 
         # Frames where a positive prediction was marked as "no tongue"
         self.false_positives: set[int] = set()
@@ -75,6 +87,54 @@ class PredictionReview:
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
         tmp.replace(export_json)
         self.roi = roi
+
+    def persist_curation(self, fi: int, status: CurationStatus) -> None:
+        """Persist a curation decision for a frame into the reviewed export.json."""
+        fid = self._fi_to_fid.get(fi)
+        if fid is None:
+            return
+        export_json = self.predictions_dir / "export.json"
+        try:
+            data = json.loads(export_json.read_text(encoding="utf-8"))
+            if fid in data.get("frames", {}):
+                data["frames"][fid]["review_decision"] = status.value
+                tmp = export_json.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                tmp.replace(export_json)
+        except Exception as e:
+            print(f"Failed to persist curation for {fid}: {e}")
+
+    def save_reviewed_frame(
+        self, fi: int, frame_bgr: np.ndarray, mask: np.ndarray | None
+    ) -> None:
+        """Save updated image and mask for a frame into the reviewed dataset."""
+        fid = self._fi_to_fid.get(fi)
+        if fid is None:
+            return
+        jpeg_dir = self.predictions_dir / "JPEGImages"
+        seg_class_dir = self.predictions_dir / "SegmentationClass"
+        seg_obj_dir = self.predictions_dir / "SegmentationObject"
+        for d in (jpeg_dir, seg_class_dir, seg_obj_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        jpeg_path = jpeg_dir / f"{fid}.jpg"
+        cv2.imwrite(str(jpeg_path), frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+        if mask is not None:
+            mask_rgb = np.zeros((mask.shape[0], mask.shape[1], 3), dtype=np.uint8)
+            mask_binary = (mask > 0).astype(np.uint8)
+            mask_rgb[mask_binary == 1] = _TONGUE_COLOR
+        else:
+            h, w = frame_bgr.shape[:2]
+            mask_rgb = np.zeros((h, w, 3), dtype=np.uint8)
+
+        seg_class_path = seg_class_dir / f"{fid}.png"
+        Image.fromarray(mask_rgb).save(seg_class_path)
+        seg_obj_path = seg_obj_dir / f"{fid}.png"
+        shutil.copy(seg_class_path, seg_obj_path)
+
+        # Invalidate the per-frame mask cache so load_mask returns the new data
+        self._load_mask_cached.cache_clear()
 
     # ------------------------------------------------------------------
     # Properties

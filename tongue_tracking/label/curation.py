@@ -135,15 +135,38 @@ class FrameCurator(QObject):
     # ------------------------------------------------------------------
 
     def accept(self, fi: int) -> bool:
-        """Accept a frame: save mask to dataset, select frame, update curation.
+        """Accept a frame: update review curation (review mode) or save to
+        canonical dataset (normal/propagated mode).
 
-        Returns True if the mask was saved successfully.
+        In review mode the reviewed dataset is the staging area.  No data is
+        written to the canonical dataset; that happens only on explicit merge.
+
+        Returns True if the action was completed successfully.
         """
+        session = self._session
+
+        if session.review_mode and session.review is not None:
+            review = session.review
+            fs = session.sam2_frame_states.get(fi)
+            # If the user placed SAM prompts, save the new mask to the reviewed
+            # dataset so the staging area reflects the edited result.
+            if fs is not None and fs.current_mask is not None and fs.has_user_prompts:
+                frame_bgr = session.vm.get_frame(fi)
+                if frame_bgr is not None:
+                    review.save_reviewed_frame(fi, frame_bgr, fs.current_mask)
+                status = CurationStatus.EDITED
+            else:
+                status = CurationStatus.ACCEPTED
+            session.sam2_frame_states.pop(fi, None)
+            session.set_curation(fi, status)
+            review.persist_curation(fi, status)
+            return True
+
+        # Non-review mode: resolve mask and save to canonical dataset.
         mask, was_edited = self.resolve_mask(fi)
         if mask is None:
             return False
 
-        session = self._session
         frame_bgr = session.vm.get_frame(fi)
         if frame_bgr is None:
             return False
@@ -157,38 +180,62 @@ class FrameCurator(QObject):
         )
         session.select_frame(fi)
 
-        if session.review_mode and session.review is not None:
-            status = CurationStatus.EDITED if was_edited else CurationStatus.ACCEPTED
-            session.set_curation(fi, status)
-
         # Mask is now persisted to dataset — clean up SAM2 state
         session.sam2_frame_states.pop(fi, None)
 
         return True
 
     def reject(self, fi: int) -> bool:
-        """Reject a frame: remove from dataset, deselect, update curation.
+        """Reject a frame.
+
+        In review mode, only the reviewed dataset curation status is updated.
+        The canonical dataset is untouched until merge.
 
         Returns True after processing (always succeeds).
         """
         session = self._session
-        self._dataset.remove_frame(fi, session.video_path)
-        session.deselect_frame(fi)
 
         if session.review_mode and session.review is not None:
             session.set_curation(fi, CurationStatus.REJECTED)
+            session.review.persist_curation(fi, CurationStatus.REJECTED)
+            return True
 
+        # Non-review mode: remove from canonical dataset.
+        self._dataset.remove_frame(fi, session.video_path)
+        session.deselect_frame(fi)
         return True
 
     def clear(self, fi: int) -> bool:
-        """Mark a frame as false positive: save empty mask, select, update curation.
+        """Clear the mask for a frame and mark it accepted.
 
-        Sets an empty SAM2 state to prevent the prediction mask from
-        reloading when the user revisits the frame.
+        In review mode, writes a blank mask into the reviewed dataset so the
+        staging area records a "no tongue" result.  The canonical dataset is
+        not modified until merge.
+
+        In normal mode, saves an empty mask to the canonical dataset.
 
         Returns True after processing (always succeeds).
         """
         session = self._session
+
+        if session.review_mode and session.review is not None:
+            review = session.review
+            frame_bgr = session.vm.get_frame(fi)
+            if frame_bgr is not None:
+                review.save_reviewed_frame(fi, frame_bgr, None)
+            # Update in-memory SAM2 state so the canvas shows the empty mask
+            fs = session.get_or_create_frame_state(fi)
+            fs.current_mask = np.zeros(
+                (session.vm.height, session.vm.width), dtype=np.float32
+            )
+            fs.pos_points = []
+            fs.neg_points = []
+            fs.box = None
+            session.set_curation(fi, CurationStatus.EDITED)
+            review.persist_curation(fi, CurationStatus.EDITED)
+            return True
+
+        # Non-review mode: save empty mask to canonical dataset.
         frame_bgr = session.vm.get_frame(fi)
         if frame_bgr is not None:
             self._dataset.save_frame(
@@ -212,9 +259,6 @@ class FrameCurator(QObject):
         fs.pos_points = []
         fs.neg_points = []
         fs.box = None
-
-        if session.review_mode and session.review is not None:
-            session.set_curation(fi, CurationStatus.EDITED)
 
         return True
 
@@ -283,6 +327,9 @@ class FrameCurator(QObject):
     def reject_all_pending(self) -> int:
         """Batch-reject all PENDING review frames.
 
+        Only updates curation status in the reviewed dataset.  The canonical
+        dataset is never modified during review.
+
         Uses ``review.set_curation`` directly (bypassing
         ``session.set_curation`` which does per-frame inline nav removal)
         for batch efficiency.  Caller should rebuild nav indices afterward.
@@ -294,9 +341,8 @@ class FrameCurator(QObject):
             return 0
         pending = list(session.review.pending_indices)
         for fi in pending:
-            self._dataset.remove_frame(fi, session.video_path)
-            session.deselect_frame(fi)
             session.review.set_curation(fi, CurationStatus.REJECTED)
+            session.review.persist_curation(fi, CurationStatus.REJECTED)
         if pending:
             session.curation_changed.emit()
         return len(pending)
@@ -326,7 +372,8 @@ class FrameCurator(QObject):
         """Navigate to the next frame after a curation action."""
         session = self._session
         if session.review_mode:
-            session.next_pending_frame()
+            # Always step exactly one frame forward regardless of curation status.
+            session.next_frame()
         elif session.only_propagated:
             session.rebuild_nav_indices()
         else:
@@ -357,7 +404,7 @@ class FrameCurator(QObject):
             self.curated.emit(fi, "rejected")
 
     def curation_clear(self, fi: int) -> bool:
-        """Handle C key: false positive in review or propagated mode.
+        """Handle C key / Clear Mask button: clear mask in review or propagated mode.
 
         Returns True if handled (review or propagated), False if the
         caller should fall through to normal-mode "clear prompts" behavior.
@@ -376,3 +423,55 @@ class FrameCurator(QObject):
             self.curated.emit(fi, "cleared")
             return True
         return False
+
+    def review_redo_with_sam(self, fi: int) -> bool:
+        """Save the current SAM2 mask into the reviewed dataset and mark accepted.
+
+        Only works when in review mode and a SAM2 mask is present in memory.
+        Does not copy to the canonical dataset—that happens only on merge.
+
+        Returns True if the mask was saved successfully.
+        """
+        session = self._session
+        if not (session.review_mode and session.review is not None):
+            return False
+        fs = session.sam2_frame_states.get(fi)
+        if fs is None or fs.current_mask is None:
+            return False
+        review = session.review
+        frame_bgr = session.vm.get_frame(fi)
+        if frame_bgr is not None:
+            review.save_reviewed_frame(fi, frame_bgr, fs.current_mask)
+        session.sam2_frame_states.pop(fi, None)
+        session.set_curation(fi, CurationStatus.EDITED)
+        review.persist_curation(fi, CurationStatus.EDITED)
+        return True
+
+    def curation_redo_with_sam(self, fi: int) -> None:
+        """Redo With SAM button: save SAM mask to reviewed dataset, advance."""
+        if self.review_redo_with_sam(fi):
+            self._advance()
+            self.curated.emit(fi, "accepted")
+
+    def review_clear_mask_only(self, fi: int) -> bool:
+        """Clear Mask button: blank the mask in the reviewed dataset but do NOT
+        change the curation status or advance.  The user must accept explicitly.
+
+        Returns True if the mask was cleared.
+        """
+        session = self._session
+        if not (session.review_mode and session.review is not None):
+            return False
+        review = session.review
+        frame_bgr = session.vm.get_frame(fi)
+        if frame_bgr is not None:
+            review.save_reviewed_frame(fi, frame_bgr, None)
+        # Update in-memory SAM2 state so the canvas shows the empty mask
+        fs = session.get_or_create_frame_state(fi)
+        fs.current_mask = np.zeros(
+            (session.vm.height, session.vm.width), dtype=np.float32
+        )
+        fs.pos_points = []
+        fs.neg_points = []
+        fs.box = None
+        return True

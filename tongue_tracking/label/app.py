@@ -670,17 +670,6 @@ class MainWindow(QMainWindow):
         btn_clear.clicked.connect(self._clear_predictions)
         layout.addWidget(btn_clear)
 
-        # Filter
-        filter_row = QHBoxLayout()
-        filter_row.addWidget(QLabel("Filter:"))
-        self.review_filter_combo = QComboBox()
-        self.review_filter_combo.addItems(["Pending", "Flagged", "All"])
-        self.review_filter_combo.currentTextChanged.connect(
-            self._on_review_filter_changed
-        )
-        filter_row.addWidget(self.review_filter_combo)
-        layout.addLayout(filter_row)
-
         # Frame info
         info_group = QGroupBox("Frame Info")
         info_layout = QVBoxLayout(info_group)
@@ -706,6 +695,22 @@ class MainWindow(QMainWindow):
         btn_reject.clicked.connect(self._review_reject)
         btn_row.addWidget(btn_reject)
         layout.addLayout(btn_row)
+
+        # Redo With SAM / Clear Mask
+        sam_row = QHBoxLayout()
+        btn_redo_sam = QPushButton("Redo With SAM")
+        btn_redo_sam.setToolTip(
+            "Replace the reviewed mask with the current SAM2 result and mark accepted"
+        )
+        btn_redo_sam.clicked.connect(self._review_redo_with_sam)
+        sam_row.addWidget(btn_redo_sam)
+        btn_clear_mask = QPushButton("Clear Mask")
+        btn_clear_mask.setToolTip(
+            "Save an empty mask to the reviewed dataset and mark accepted"
+        )
+        btn_clear_mask.clicked.connect(self._review_clear_mask)
+        sam_row.addWidget(btn_clear_mask)
+        layout.addLayout(sam_row)
 
         # Progress
         self.review_progress_label = QLabel("Progress: — / —")
@@ -734,6 +739,14 @@ class MainWindow(QMainWindow):
         self.review_mode_cb.setToolTip("Toggle between review and normal navigation")
         self.review_mode_cb.stateChanged.connect(self._on_review_mode_toggled)
         layout.addWidget(self.review_mode_cb)
+
+        # Merge reviewed data into canonical dataset
+        btn_merge = QPushButton("Merge Dataset")
+        btn_merge.setToolTip(
+            "Copy all accepted reviewed frames into the canonical labeled dataset"
+        )
+        btn_merge.clicked.connect(self._merge_dataset)
+        layout.addWidget(btn_merge)
 
         layout.addStretch()
         return w
@@ -2119,11 +2132,6 @@ class MainWindow(QMainWindow):
         self._refresh_canvas()
         self.statusBar().showMessage("Predictions cleared", 3000)
 
-    def _on_review_filter_changed(self, text: str) -> None:
-        session = self.model.active_session
-        if session is not None:
-            session.set_review_filter(text.lower())
-
     def _on_review_mode_toggled(self, state: int) -> None:
         session = self.model.active_session
         if session is not None:
@@ -2161,6 +2169,66 @@ class MainWindow(QMainWindow):
         fi = session.current_frame_index
         if fi is not None:
             self._curator.curation_reject(fi)
+
+    def _review_redo_with_sam(self) -> None:
+        """Redo With SAM: save the current SAM2 mask to the reviewed dataset and mark accepted."""
+        session = self.model.active_session
+        if session is None or self._curator is None:
+            return
+        if not (session.review_mode and session.review is not None):
+            return
+        fi = session.current_frame_index
+        if fi is None:
+            return
+        if self.model.sam2_predictor is None:
+            self.statusBar().showMessage("Load SAM2 first (SAM2 tab)", 3000)
+            return
+        fs = session.sam2_frame_states.get(fi)
+        if fs is None or fs.current_mask is None:
+            self.statusBar().showMessage(
+                "Add SAM2 prompts first (box or point tool)", 3000
+            )
+            return
+        self._curator.curation_redo_with_sam(fi)
+
+    def _review_clear_mask(self) -> None:
+        """Clear Mask: blank the mask in the reviewed dataset. Does not accept — user must click Accept."""
+        session = self.model.active_session
+        if session is None or self._curator is None:
+            return
+        if not (session.review_mode and session.review is not None):
+            return
+        fi = session.current_frame_index
+        if fi is None:
+            return
+        if self._curator.review_clear_mask_only(fi):
+            self._refresh_canvas()
+            self._update_review_info()
+
+    def _merge_dataset(self) -> None:
+        """Merge accepted reviewed frames into the canonical labeled dataset."""
+        session = self.model.active_session
+        if session is None or session.review is None:
+            return
+        accepted = session.review.accepted_frames()
+        if not accepted:
+            QMessageBox.information(
+                self, "Merge Dataset", "No accepted frames to merge."
+            )
+            return
+        reply = QMessageBox.question(
+            self,
+            "Merge Dataset",
+            f"Copy {len(accepted)} accepted reviewed frame(s) into the canonical\n"
+            f"dataset at '{self.dataset._root}'?\n\n"
+            "Reviewed frames override canonical frames on ID clash.",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        count = self.dataset.merge_from_reviewed(session.review)
+        self._refresh_video_list()
+        self._update_review_info()
+        self.statusBar().showMessage(f"Merged {count} frame(s) into the dataset", 5000)
 
     def _review_accept_all_unflagged(self) -> None:
         session = self.model.active_session
@@ -2274,6 +2342,15 @@ class MainWindow(QMainWindow):
 
             status = review.curation_of(fi)  # type: ignore[arg-type]  # fi is not None when info is not None
             self.review_status_label.setText(f"Status: {status.value}")
+            _STATUS_COLORS = {
+                CurationStatus.PENDING: "color: #FF8800; font-weight: bold;",
+                CurationStatus.ACCEPTED: "color: #44BB44; font-weight: bold;",
+                CurationStatus.EDITED: "color: #44BB44; font-weight: bold;",
+                CurationStatus.REJECTED: "color: #EE4444; font-weight: bold;",
+            }
+            self.review_status_label.setStyleSheet(
+                _STATUS_COLORS.get(status, "")
+            )
         else:
             self.review_id_label.setText("ID: —")
             self.review_origin_label.setText("Origin: —")
