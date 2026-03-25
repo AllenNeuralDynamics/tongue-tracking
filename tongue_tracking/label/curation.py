@@ -372,7 +372,18 @@ class FrameCurator(QObject):
         """Navigate to the next frame after a curation action."""
         session = self._session
         if session.review_mode:
-            session.next_pending_frame()
+            if session.review is not None and session.review.review_filter != "all":
+                # set_curation already removed the curated frame from the nav
+                # list and repositioned _current_frame_pos onto what was the
+                # next frame.  Calling next_pending_frame() again would skip
+                # that frame, so we just emit frame_changed for the new pos.
+                fi = session.current_frame_index
+                if fi is not None:
+                    session.frame_changed.emit(fi)
+            else:
+                # "all" filter: frame is never removed from nav, so we do
+                # need to actually advance.
+                session.next_pending_frame()
         elif session.only_propagated:
             session.rebuild_nav_indices()
         else:
@@ -451,3 +462,26 @@ class FrameCurator(QObject):
         if self.review_redo_with_sam(fi):
             self._advance()
             self.curated.emit(fi, "accepted")
+
+    def review_clear_mask_only(self, fi: int) -> bool:
+        """Clear Mask button: blank the mask in the reviewed dataset but do NOT
+        change the curation status or advance.  The user must accept explicitly.
+
+        Returns True if the mask was cleared.
+        """
+        session = self._session
+        if not (session.review_mode and session.review is not None):
+            return False
+        review = session.review
+        frame_bgr = session.vm.get_frame(fi)
+        if frame_bgr is not None:
+            review.save_reviewed_frame(fi, frame_bgr, None)
+        # Update in-memory SAM2 state so the canvas shows the empty mask
+        fs = session.get_or_create_frame_state(fi)
+        fs.current_mask = np.zeros(
+            (session.vm.height, session.vm.width), dtype=np.float32
+        )
+        fs.pos_points = []
+        fs.neg_points = []
+        fs.box = None
+        return True

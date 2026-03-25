@@ -2208,15 +2208,18 @@ class MainWindow(QMainWindow):
         self._curator.curation_redo_with_sam(fi)
 
     def _review_clear_mask(self) -> None:
-        """Clear Mask: save a blank mask to the reviewed dataset and mark accepted."""
+        """Clear Mask: blank the mask in the reviewed dataset. Does not accept — user must click Accept."""
         session = self.model.active_session
         if session is None or self._curator is None:
             return
         if not (session.review_mode and session.review is not None):
             return
         fi = session.current_frame_index
-        if fi is not None:
-            self._curator.curation_clear(fi)
+        if fi is None:
+            return
+        if self._curator.review_clear_mask_only(fi):
+            self._refresh_canvas()
+            self._update_review_info()
 
     def _merge_dataset(self) -> None:
         """Merge accepted reviewed frames into the canonical labeled dataset."""
