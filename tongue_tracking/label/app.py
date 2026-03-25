@@ -670,17 +670,6 @@ class MainWindow(QMainWindow):
         btn_clear.clicked.connect(self._clear_predictions)
         layout.addWidget(btn_clear)
 
-        # Filter
-        filter_row = QHBoxLayout()
-        filter_row.addWidget(QLabel("Filter:"))
-        self.review_filter_combo = QComboBox()
-        self.review_filter_combo.addItems(["Pending", "Flagged", "All"])
-        self.review_filter_combo.currentTextChanged.connect(
-            self._on_review_filter_changed
-        )
-        filter_row.addWidget(self.review_filter_combo)
-        layout.addLayout(filter_row)
-
         # Frame info
         info_group = QGroupBox("Frame Info")
         info_layout = QVBoxLayout(info_group)
@@ -2143,11 +2132,6 @@ class MainWindow(QMainWindow):
         self._refresh_canvas()
         self.statusBar().showMessage("Predictions cleared", 3000)
 
-    def _on_review_filter_changed(self, text: str) -> None:
-        session = self.model.active_session
-        if session is not None:
-            session.set_review_filter(text.lower())
-
     def _on_review_mode_toggled(self, state: int) -> None:
         session = self.model.active_session
         if session is not None:
@@ -2358,6 +2342,15 @@ class MainWindow(QMainWindow):
 
             status = review.curation_of(fi)  # type: ignore[arg-type]  # fi is not None when info is not None
             self.review_status_label.setText(f"Status: {status.value}")
+            _STATUS_COLORS = {
+                CurationStatus.PENDING: "color: #FF8800; font-weight: bold;",
+                CurationStatus.ACCEPTED: "color: #44BB44; font-weight: bold;",
+                CurationStatus.EDITED: "color: #44BB44; font-weight: bold;",
+                CurationStatus.REJECTED: "color: #EE4444; font-weight: bold;",
+            }
+            self.review_status_label.setStyleSheet(
+                _STATUS_COLORS.get(status, "")
+            )
         else:
             self.review_id_label.setText("ID: —")
             self.review_origin_label.setText("Origin: —")

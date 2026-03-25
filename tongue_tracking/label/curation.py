@@ -372,18 +372,8 @@ class FrameCurator(QObject):
         """Navigate to the next frame after a curation action."""
         session = self._session
         if session.review_mode:
-            if session.review is not None and session.review.review_filter != "all":
-                # set_curation already removed the curated frame from the nav
-                # list and repositioned _current_frame_pos onto what was the
-                # next frame.  Calling next_pending_frame() again would skip
-                # that frame, so we just emit frame_changed for the new pos.
-                fi = session.current_frame_index
-                if fi is not None:
-                    session.frame_changed.emit(fi)
-            else:
-                # "all" filter: frame is never removed from nav, so we do
-                # need to actually advance.
-                session.next_pending_frame()
+            # All review frames stay in nav; advance to the next pending one.
+            session.next_pending_frame()
         elif session.only_propagated:
             session.rebuild_nav_indices()
         else:

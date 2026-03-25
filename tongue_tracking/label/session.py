@@ -321,27 +321,7 @@ class VideoSession(QObject):
     def set_curation(self, fi: int, status: CurationStatus) -> None:
         if self._review is not None:
             self._review.set_curation(fi, status)
-            # Remove the frame from the nav list if it no longer matches the filter
-            if (
-                self._review_mode
-                and self._review.review_filter != "all"
-                and fi in self._subsampled_indices
-            ):
-                pos = self._subsampled_indices.index(fi)
-                self._subsampled_indices.remove(fi)
-                if self._subsampled_indices:
-                    if pos < self._current_frame_pos:
-                        # Removed a frame before current — shift back
-                        self._current_frame_pos -= 1
-                    elif pos == self._current_frame_pos:
-                        # Removed the current frame — clamp to list bounds
-                        self._current_frame_pos = min(
-                            pos, len(self._subsampled_indices) - 1
-                        )
-                    # pos > current_frame_pos: no adjustment needed
-                else:
-                    self._current_frame_pos = 0
-                self.nav_indices_changed.emit(len(self._subsampled_indices))
+            # All review frames stay in the nav list; only emit change signals.
             self.curation_changed.emit()
 
     # ------------------------------------------------------------------
@@ -664,7 +644,8 @@ class VideoSession(QObject):
             old_fi = self._subsampled_indices[self._current_frame_pos]
 
         if self._review_mode and self._review is not None:
-            self._subsampled_indices = self._review.filtered_indices()
+            # Always show every reviewed frame — curation status is shown visually.
+            self._subsampled_indices = self._review.frame_indices
         elif self._only_propagated:
             self._subsampled_indices = self.frames_with_masks()
         elif self._only_selected_frames and self._selected_frames:
