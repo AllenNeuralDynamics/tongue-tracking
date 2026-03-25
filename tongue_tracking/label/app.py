@@ -707,6 +707,22 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(btn_reject)
         layout.addLayout(btn_row)
 
+        # Redo With SAM / Clear Mask
+        sam_row = QHBoxLayout()
+        btn_redo_sam = QPushButton("Redo With SAM")
+        btn_redo_sam.setToolTip(
+            "Replace the reviewed mask with the current SAM2 result and mark accepted"
+        )
+        btn_redo_sam.clicked.connect(self._review_redo_with_sam)
+        sam_row.addWidget(btn_redo_sam)
+        btn_clear_mask = QPushButton("Clear Mask")
+        btn_clear_mask.setToolTip(
+            "Save an empty mask to the reviewed dataset and mark accepted"
+        )
+        btn_clear_mask.clicked.connect(self._review_clear_mask)
+        sam_row.addWidget(btn_clear_mask)
+        layout.addLayout(sam_row)
+
         # Progress
         self.review_progress_label = QLabel("Progress: — / —")
         layout.addWidget(self.review_progress_label)
@@ -734,6 +750,14 @@ class MainWindow(QMainWindow):
         self.review_mode_cb.setToolTip("Toggle between review and normal navigation")
         self.review_mode_cb.stateChanged.connect(self._on_review_mode_toggled)
         layout.addWidget(self.review_mode_cb)
+
+        # Merge reviewed data into canonical dataset
+        btn_merge = QPushButton("Merge Dataset")
+        btn_merge.setToolTip(
+            "Copy all accepted reviewed frames into the canonical labeled dataset"
+        )
+        btn_merge.clicked.connect(self._merge_dataset)
+        layout.addWidget(btn_merge)
 
         layout.addStretch()
         return w
@@ -2161,6 +2185,63 @@ class MainWindow(QMainWindow):
         fi = session.current_frame_index
         if fi is not None:
             self._curator.curation_reject(fi)
+
+    def _review_redo_with_sam(self) -> None:
+        """Redo With SAM: save the current SAM2 mask to the reviewed dataset and mark accepted."""
+        session = self.model.active_session
+        if session is None or self._curator is None:
+            return
+        if not (session.review_mode and session.review is not None):
+            return
+        fi = session.current_frame_index
+        if fi is None:
+            return
+        if self.model.sam2_predictor is None:
+            self.statusBar().showMessage("Load SAM2 first (SAM2 tab)", 3000)
+            return
+        fs = session.sam2_frame_states.get(fi)
+        if fs is None or fs.current_mask is None:
+            self.statusBar().showMessage(
+                "Add SAM2 prompts first (box or point tool)", 3000
+            )
+            return
+        self._curator.curation_redo_with_sam(fi)
+
+    def _review_clear_mask(self) -> None:
+        """Clear Mask: save a blank mask to the reviewed dataset and mark accepted."""
+        session = self.model.active_session
+        if session is None or self._curator is None:
+            return
+        if not (session.review_mode and session.review is not None):
+            return
+        fi = session.current_frame_index
+        if fi is not None:
+            self._curator.curation_clear(fi)
+
+    def _merge_dataset(self) -> None:
+        """Merge accepted reviewed frames into the canonical labeled dataset."""
+        session = self.model.active_session
+        if session is None or session.review is None:
+            return
+        accepted = session.review.accepted_frames()
+        if not accepted:
+            QMessageBox.information(
+                self, "Merge Dataset", "No accepted frames to merge."
+            )
+            return
+        reply = QMessageBox.question(
+            self,
+            "Merge Dataset",
+            f"Copy {len(accepted)} accepted reviewed frame(s) into the canonical\n"
+            f"dataset at '{self.dataset._root}'?\n\n"
+            "Reviewed frames override canonical frames on ID clash.",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        count = self.dataset.merge_from_reviewed(session.review)
+        self._refresh_video_list()
+        self._update_review_info()
+        self.statusBar().showMessage(f"Merged {count} frame(s) into the dataset", 5000)
 
     def _review_accept_all_unflagged(self) -> None:
         session = self.model.active_session

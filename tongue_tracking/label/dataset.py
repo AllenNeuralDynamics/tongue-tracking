@@ -238,6 +238,101 @@ class DatasetStore(QObject):
         if changed:
             self._atomic_write_json(self._export_json, export_data)
 
+    def merge_from_reviewed(self, review: "PredictionReview") -> int:
+        """Copy accepted frames from a reviewed dataset into this canonical dataset.
+
+        For each accepted frame in *review*:
+        - Copies JPEGImages, SegmentationClass, SegmentationObject files.
+        - Updates canonical export.json (reviewed entry overrides canonical on clash).
+        - Rebuilds ImageSets/Segmentation/default.txt.
+
+        Returns the number of frames merged.
+        """
+        from .review import PredictionReview  # local import avoids circular dep at module level
+
+        accepted = review.accepted_frames()
+        if not accepted:
+            return 0
+
+        pred_dir = review.predictions_dir
+        pred_jpeg = pred_dir / "JPEGImages"
+        pred_seg_class = pred_dir / "SegmentationClass"
+        pred_seg_obj = pred_dir / "SegmentationObject"
+        pred_export_json = pred_dir / "export.json"
+
+        # Load reviewed export.json for original frame metadata
+        pred_export_data: dict = {}
+        if pred_export_json.exists():
+            try:
+                pred_export_data = json.loads(
+                    pred_export_json.read_text(encoding="utf-8")
+                )
+            except Exception:
+                pass
+
+        # Ensure canonical directories exist
+        for d in (
+            self._jpeg_dir,
+            self._seg_class_dir,
+            self._seg_obj_dir,
+            self._imageset_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+        # Load canonical export.json
+        canonical_export: dict = {"frames": {}, "rois": {}, "annotations": {}}
+        if self._export_json.exists():
+            try:
+                canonical_export = json.loads(
+                    self._export_json.read_text(encoding="utf-8")
+                )
+                canonical_export.setdefault("frames", {})
+                canonical_export.setdefault("rois", {})
+                canonical_export.setdefault("annotations", {})
+            except Exception:
+                pass
+
+        count = 0
+        for frame_info in accepted:
+            fid: str = frame_info["frame_id"]
+
+            # Copy image
+            src_jpg = pred_jpeg / f"{fid}.jpg"
+            dst_jpg = self._jpeg_dir / f"{fid}.jpg"
+            if src_jpg.exists():
+                shutil.copy2(src_jpg, dst_jpg)
+
+            # Copy segmentation class mask
+            src_seg = pred_seg_class / f"{fid}.png"
+            dst_seg_class = self._seg_class_dir / f"{fid}.png"
+            if src_seg.exists():
+                shutil.copy2(src_seg, dst_seg_class)
+
+            # Copy segmentation object mask (fall back to seg class if missing)
+            src_obj = pred_seg_obj / f"{fid}.png"
+            dst_obj = self._seg_obj_dir / f"{fid}.png"
+            if src_obj.exists():
+                shutil.copy2(src_obj, dst_obj)
+            elif src_seg.exists():
+                shutil.copy2(src_seg, dst_obj)
+
+            # Update canonical export.json — reviewed metadata overrides canonical
+            pred_frame_meta = pred_export_data.get("frames", {}).get(fid)
+            if pred_frame_meta:
+                canonical_export["frames"][fid] = {
+                    "video": pred_frame_meta.get("video", frame_info.get("video_path", "")),
+                    "frame_index": frame_info["fi"],
+                }
+
+            self._index.add(fid)
+            count += 1
+
+        if count:
+            self._flush_index()
+            self._atomic_write_json(self._export_json, canonical_export)
+
+        return count
+
     def update_metadata(
         self,
         rois: dict[str, CropROI],
