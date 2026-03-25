@@ -344,6 +344,7 @@ def _frame_reader(
     q: queue.Queue,
     context_frames: int = 0,
     max_frames: int | None = None,
+    skip_frames: int = 0,
 ) -> None:
     """Background thread: decode, crop, and transform batches.
 
@@ -352,6 +353,9 @@ def _frame_reader(
 
     When *context_frames* > 0, a sliding window of neighbouring frames is
     maintained and stacked along the channel dimension of the tensor.
+
+    When *skip_frames* > 0, the reader seeks forward by that many positions
+    after each decoded frame (subset mode: only every Nth frame is inferred).
     """
     n_ctx = context_frames
 
@@ -371,6 +375,9 @@ def _frame_reader(
                 tensor = transform(image=crop[:, :, np.newaxis])["image"]
                 batch.append((frame, crop, tensor))
                 frames_read += 1
+                if skip_frames > 0:
+                    cur = cap.get(cv2.CAP_PROP_POS_FRAMES)
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, cur + skip_frames)
             q.put(batch if batch else None)
             if not batch:
                 break
@@ -541,6 +548,7 @@ def infer_video(
     context_frames: int = 0,
     start_frame: int = 0,
     end_frame: Optional[int] = None,
+    subset: bool = False,
 ) -> None:
     cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -622,6 +630,24 @@ def infer_video(
     if stride <= 0:
         stride = 1
 
+    # Subset mode: skip non-strided frames at the read/decode level instead of
+    # at export time.  Requires stride > 1 and no context window.
+    if subset and context_frames > 0:
+        print(
+            "Warning: --subset is not supported with context frames; ignoring --subset"
+        )
+        subset = False
+    _subset_active = subset and stride > 1
+    reader_skip_frames = stride - 1 if _subset_active else 0
+    reader_max_frames = max_frames
+    if _subset_active and max_frames is not None:
+        reader_max_frames = (max_frames + stride - 1) // stride
+    if _subset_active:
+        total = (total + stride - 1) // stride
+    # Per-frame counter step: in subset mode each decoded frame represents
+    # <stride> raw video frames.
+    frame_step = stride if _subset_active else 1
+
     # Ground truth masks for IoU comparison
     gt_masks: dict[int, Path] = {}
     if gt_dataset_dir is not None and export_dataset_dir is not None:
@@ -649,7 +675,7 @@ def infer_video(
     reader = threading.Thread(
         target=_frame_reader,
         args=(cap, roi, transform, batch_size, rq, context_frames),
-        kwargs={"max_frames": max_frames},
+        kwargs={"max_frames": reader_max_frames, "skip_frames": reader_skip_frames},
         daemon=True,
     )
     reader.start()
@@ -713,18 +739,21 @@ def infer_video(
                         iou = intersection / max(union, 1)
                         gt_iou_scores.append(iou)
                     skipped_labeled += 1
-                    frame_counter += 1
+                    frame_counter += frame_step
                     continue
                 area = int(mask.sum())
                 if skip_empty and area == 0:
                     skipped_empty += 1
-                    frame_counter += 1
+                    frame_counter += frame_step
                     continue
-                # Stride downsamples the candidate frames, not raw video frames
-                export_candidate_count += 1
-                if (export_candidate_count - 1) % stride != 0:
-                    frame_counter += 1
-                    continue
+                # Stride downsamples the candidate frames, not raw video frames.
+                # In subset mode frames are already strided at read time, so skip
+                # this filter.
+                if not _subset_active:
+                    export_candidate_count += 1
+                    if (export_candidate_count - 1) % stride != 0:
+                        frame_counter += frame_step
+                        continue
                 fid = make_frame_id(frame_counter, rel_video)
                 # Save full-frame JPEG
                 jpeg_path = export_dataset_dir / "JPEGImages" / f"{fid}.jpg"
@@ -745,7 +774,7 @@ def infer_video(
                 export_qa_stats.append((fid, stats))
                 export_qa_masks.append(mask)
 
-            frame_counter += 1
+            frame_counter += frame_step
         if oq is not None and write_batch:
             oq.put(write_batch)
         t_post += time.perf_counter() - t0
@@ -955,6 +984,14 @@ class InferSettings(BaseSettings):
     stride: int | None = Field(
         None,
         description="Keep every Nth candidate frame after filtering (default: 1, no downsampling)",
+    )
+    subset: bool = Field(
+        False,
+        description=(
+            "When combined with --stride, only read and infer every Nth frame "
+            "instead of striding at export time. Faster than full inference — "
+            "use with --export_dataset to build a quick review subset."
+        ),
     )
     include_empty: bool = Field(
         False, description="Include frames with no detected tongue in the export"
@@ -1168,6 +1205,7 @@ class InferSettings(BaseSettings):
             context_frames=ctx,
             start_frame=overlay_start_frame,
             end_frame=overlay_end_frame,
+            subset=self.subset,
         )
 
 
