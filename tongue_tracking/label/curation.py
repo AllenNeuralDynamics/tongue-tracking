@@ -372,8 +372,8 @@ class FrameCurator(QObject):
         """Navigate to the next frame after a curation action."""
         session = self._session
         if session.review_mode:
-            # All review frames stay in nav; advance to the next pending one.
-            session.next_pending_frame()
+            # Always step exactly one frame forward regardless of curation status.
+            session.next_frame()
         elif session.only_propagated:
             session.rebuild_nav_indices()
         else:
