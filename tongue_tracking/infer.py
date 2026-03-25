@@ -585,16 +585,24 @@ def infer_video(
         overlay_th.start()
         write_th.start()
 
-    # Mask output: .npz (in-memory, compressed) or .bin (streamed, packed bits + JSON sidecar)
+    # Mask output: .npz (streamed packed bits, saved compressed at end) or .bin (streamed, packed bits + JSON sidecar)
     masks_file = None
-    masks_array: np.ndarray | None = None
+    masks_packed: bytearray | None = None
     mask_count = 0
     mask_h = roi["h"] if roi else vid_h
     mask_w = roi["w"] if roi else vid_w
     if masks_output is not None:
         masks_output.parent.mkdir(parents=True, exist_ok=True)
         if masks_output.suffix == ".npz":
-            masks_array = np.zeros((total, mask_h, mask_w), dtype=np.uint8)
+            estimated_gib = total * ((mask_h * mask_w + 7) // 8) / (1024 ** 3)
+            if estimated_gib > 1.0:
+                raise ValueError(
+                    f"Estimated mask data is {estimated_gib:.1f} GiB for {total} frames "
+                    f"({mask_h}×{mask_w}px packed) — too large to buffer in RAM. "
+                    f"Use .bin instead (streams to disk): "
+                    f"--save-masks {masks_output.with_suffix('.bin')}"
+                )
+            masks_packed = bytearray()
         else:
             masks_file = open(masks_output, "wb")
 
@@ -678,8 +686,8 @@ def infer_video(
             if masks_file is not None:
                 masks_file.write(np.packbits(mask, axis=None).tobytes())
                 mask_count += 1
-            elif masks_array is not None:
-                masks_array[mask_count] = mask
+            elif masks_packed is not None:
+                masks_packed += np.packbits(mask, axis=None).tobytes()
                 mask_count += 1
             if oq is not None:
                 write_batch.append((frame, crop_gray, mask))
@@ -797,17 +805,16 @@ def infer_video(
             f"({mask_count} frames, {mask_h}×{mask_w}px)\n"
             f"Packed: {raw_mb:.1f} MB → {packed_mb:.2f} MB ({raw_mb / packed_mb:.1f}x)"
         )
-    elif masks_array is not None:
-        masks_array = masks_array[:mask_count]
-        packed = np.packbits(masks_array, axis=None)
+    elif masks_packed is not None:
+        packed = np.frombuffer(bytes(masks_packed), dtype=np.uint8)
         np.savez_compressed(
             masks_output,
             packed_masks=packed,
-            shape=masks_array.shape,
+            shape=np.array([mask_count, mask_h, mask_w]),
             roi=roi if roi else {},
             fps=fps,
         )
-        raw_mb = masks_array.nbytes / (1024 * 1024)
+        raw_mb = mask_count * mask_h * mask_w / (1024 * 1024)
         compressed_mb = masks_output.stat().st_size / (1024 * 1024)
         print(
             f"Saved binary masks → {masks_output}  "
