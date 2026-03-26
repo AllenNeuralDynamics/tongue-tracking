@@ -63,6 +63,7 @@ class QASettings(BaseSettings):
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (
+            init_settings,
             CliSettingsSource(settings_cls, cli_parse_args=True, cli_kebab_case=True),
         )
 
