@@ -62,8 +62,9 @@ class QASettings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
+        if init_settings.init_kwargs:
+            return (init_settings,)
         return (
-            init_settings,
             CliSettingsSource(settings_cls, cli_parse_args=True, cli_kebab_case=True),
         )
 
