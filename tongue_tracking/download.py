@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Literal
@@ -35,8 +36,15 @@ from pydantic_settings import (
     SettingsConfigDict,
     TomlConfigSettingsSource,
 )
+from rich.console import Console
 
 logger = logging.getLogger(__name__)
+
+# Module-level Console shared between logging (RichHandler) and the Live
+# display.  Without a single shared Console, rich's Live area paints over
+# the tail of any log record emitted while Live is active — symptom: an
+# exception's final "ErrorType: message" line is silently clipped.
+_console = Console(force_terminal=sys.stdout.isatty(), stderr=False)
 
 API_GATEWAY_HOST = "api.allenneuraldynamics.org"
 MAX_CONCURRENT_DOWNLOADS = 4
@@ -131,7 +139,14 @@ class DownloadSettings(BaseSettings):
         )
 
     def cli_cmd(self) -> None:
-        logging.basicConfig(level=logging.DEBUG if self.verbose else logging.INFO)
+        from rich.logging import RichHandler
+
+        logging.basicConfig(
+            level=logging.DEBUG if self.verbose else logging.INFO,
+            format="%(name)s: %(message)s",
+            datefmt="[%X]",
+            handlers=[RichHandler(console=_console, rich_tracebacks=True, show_path=False)],
+        )
         if not self.sessions:
             raise SystemExit(
                 "No sessions specified. Add them to tt-download.toml "
@@ -422,7 +437,7 @@ def download_sessions(
 ) -> None:
     """Query DocDB for the sessions in *config* and download their S3 assets."""
     from aind_data_access_api.document_db import MetadataDbClient
-    from rich.console import Console, Group
+    from rich.console import Group
     from rich.live import Live
     from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
     from rich.prompt import Confirm
@@ -502,7 +517,7 @@ def download_sessions(
         logger.info("No S3 assets found to download.")
         return
 
-    console = Console()
+    console = _console
     if interactive:
         action = "dry-run scan" if dry_run else "download"
         if not Confirm.ask(
