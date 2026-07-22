@@ -3,6 +3,8 @@ Reusable I/O helpers for loading masks produced by ``tt-infer``.
 
 Supported formats
 -----------------
+- ``.parquet`` — COCO RLE per frame (see :mod:`tongue_tracking.mask_rle`).
+  Compact for sparse masks and the recommended format for long videos.
 - ``.npz`` — Compressed packed masks. Required keys: ``packed_masks`` (uint8),
   ``shape`` (array of [frames, h, w]).
 - ``.bin`` — Raw packed bits per frame with a ``.json`` sidecar of the same
@@ -17,8 +19,9 @@ All functions return or yield arrays of dtype ``uint8`` with values in
 
 Memory notes
 ------------
-For ``.npz`` files, :func:`iter_masks` unpacks the full bit array into RAM
-before yielding chunks.  Use ``.bin`` for true streaming over large datasets.
+For ``.npz`` and ``.parquet`` files, :func:`iter_masks` reads the packed/encoded
+data into RAM before yielding chunks.  Use ``.bin`` for true streaming over large
+datasets.
 """
 
 import json
@@ -138,8 +141,11 @@ def load_masks(
         return _npz_load(path, start=start, stop=stop, step=step)
     if suffix == ".bin":
         return _bin_load(path, start=start, stop=stop, step=step)
+    if suffix == ".parquet":
+        return _parquet_load_masks(path, start=start, stop=stop, step=step)
     raise ValueError(
-        f"Unsupported file format {suffix!r} for {path}. Expected '.npz' or '.bin'."
+        f"Unsupported file format {suffix!r} for {path}. "
+        "Expected '.npz', '.bin', or '.parquet'."
     )
 
 
@@ -194,9 +200,14 @@ def iter_masks(
         yield from _npz_iter(path, start=start, stop=stop, step=step, chunk_size=chunk_size)
     elif suffix == ".bin":
         yield from _bin_iter(path, start=start, stop=stop, step=step, chunk_size=chunk_size)
+    elif suffix == ".parquet":
+        yield from _parquet_iter_masks(
+            path, start=start, stop=stop, step=step, chunk_size=chunk_size
+        )
     else:
         raise ValueError(
-            f"Unsupported file format {suffix!r} for {path}. Expected '.npz' or '.bin'."
+            f"Unsupported file format {suffix!r} for {path}. "
+            "Expected '.npz', '.bin', or '.parquet'."
         )
 
 
@@ -256,3 +267,21 @@ def _bin_iter(
                 raw = f.read(bpf)
                 chunk[j] = np.unpackbits(np.frombuffer(raw, dtype=np.uint8))[: h * w].reshape(h, w)
             yield chunk
+
+
+def _parquet_load_masks(path: Path, *, start, stop, step: int) -> np.ndarray:
+    from .mask_rle import _parquet_dims, parquet_load
+
+    n_frames, _, _ = _parquet_dims(path)
+    indices = list(_extract_indices(n_frames, start, stop, step))
+    return parquet_load(path, indices)
+
+
+def _parquet_iter_masks(
+    path: Path, *, start, stop, step: int, chunk_size: int
+) -> Iterator[np.ndarray]:
+    from .mask_rle import _parquet_dims, parquet_iter
+
+    n_frames, _, _ = _parquet_dims(path)
+    indices = list(_extract_indices(n_frames, start, stop, step))
+    yield from parquet_iter(path, indices, chunk_size)

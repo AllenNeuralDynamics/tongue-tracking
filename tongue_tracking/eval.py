@@ -169,6 +169,9 @@ class EvalSettings(BaseSettings):
 
             img_h = cfg.get("img_h", 384)
             img_w = cfg.get("img_w", 512)
+            # Must match the checkpoint's channel count, else a context model
+            # (in_channels > 1) is fed single-channel input and the conv fails.
+            context_frames = cfg.get("context_frames", 0)
 
             val_ds = TongueSegDataset(
                 dataset_dir,
@@ -177,6 +180,7 @@ class EvalSettings(BaseSettings):
                 img_h=img_h,
                 img_w=img_w,
                 seed=self.seed,
+                context_frames=context_frames,
             )
             val_loader = DataLoader(
                 val_ds,

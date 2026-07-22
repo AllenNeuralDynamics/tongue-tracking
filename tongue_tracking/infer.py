@@ -61,8 +61,15 @@ from tqdm import tqdm
 
 from . import qa
 from .frame_id import make_frame_id
+from .mask_rle import ParquetMaskWriter
 from .roi import crop_to_roi
 from .unet import build_model
+from .viz import (
+    embed_roi as _embed_roi,
+    mask_to_rgb as _mask_to_rgb,
+    overlay_mask as overlay,
+    place_mask_in_frame as _embed_mask_in_frame,
+)
 
 _MEAN = (0.449,)
 _STD = (0.226,)
@@ -236,51 +243,9 @@ def predict_batch(
 _DEFAULT_BATCH_SIZE = 64
 
 
-def overlay(image_bgr: np.ndarray, mask: np.ndarray, alpha: float = 0.45) -> np.ndarray:
-    colour = np.full_like(image_bgr, (50, 50, 220))
-    blended = cv2.addWeighted(image_bgr, 1 - alpha, colour, alpha, 0)
-    return np.where(mask[:, :, np.newaxis] == 1, blended, image_bgr)
-
-
-def _embed_roi(
-    full_frame: np.ndarray, roi_overlay: np.ndarray, roi: dict
-) -> np.ndarray:
-    """Place the overlaid ROI crop back into the full frame for video output."""
-    out = full_frame.copy()
-    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
-    out[y : y + h, x : x + w] = cv2.resize(
-        roi_overlay, (w, h), interpolation=cv2.INTER_LINEAR
-    )
-    cv2.rectangle(out, (x, y), (x + w, y + h), (255, 255, 255), 1)
-    return out
-
-
-# ── Dataset export helpers ─────────────────────────────────────────────────────
-
-TONGUE_COLOR = (250, 50, 83)  # RGB — matches label/dataset.py
-
-
-def _embed_mask_in_frame(
-    mask: np.ndarray, roi: dict | None, frame_h: int, frame_w: int
-) -> np.ndarray:
-    """Place a crop-sized binary mask into a full-frame-sized image at ROI coords.
-
-    Returns *mask* unchanged if *roi* is None.
-    """
-    if roi is None:
-        return mask
-    full = np.zeros((frame_h, frame_w), dtype=np.uint8)
-    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
-    resized = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
-    full[y : y + h, x : x + w] = resized
-    return full
-
-
-def _mask_to_rgb(mask: np.ndarray) -> np.ndarray:
-    """Convert a binary (0/1) mask to an RGB image using TONGUE_COLOR."""
-    rgb = np.zeros((mask.shape[0], mask.shape[1], 3), dtype=np.uint8)
-    rgb[mask > 0] = TONGUE_COLOR
-    return rgb
+# Overlay rendering (`overlay`, `_embed_roi`), ROI mask placement
+# (`_embed_mask_in_frame`), and `_mask_to_rgb` now live in `tongue_tracking.viz`
+# and are imported at the top of this module.
 
 
 # ── Video encoding ─────────────────────────────────────────────────────────────
@@ -417,8 +382,14 @@ def _frame_reader(
         else:
             window.append(_decode_entry(frame))
 
+    # ``skip_frames`` (subset mode) is not supported alongside context frames —
+    # the caller disables it — so only ``max_frames`` needs honouring here.
     batch: list[tuple[np.ndarray, np.ndarray, torch.Tensor]] = []
+    emitted = 0
     while True:
+        if max_frames is not None and emitted >= max_frames:
+            break
+
         # Center is always at index n_ctx in the window
         entries = list(window)
         center = entries[n_ctx]
@@ -440,6 +411,7 @@ def _frame_reader(
 
         tensor = torch.cat(channels, dim=0)
         batch.append((frame_bgr, center_crop, tensor))
+        emitted += 1
 
         if len(batch) == batch_size:
             q.put(batch)
@@ -593,9 +565,13 @@ def infer_video(
         overlay_th.start()
         write_th.start()
 
-    # Mask output: .npz (streamed packed bits, saved compressed at end) or .bin (streamed, packed bits + JSON sidecar)
+    # Mask output formats:
+    #   .parquet — COCO RLE per frame, streamed (compact, standard, random-access)
+    #   .bin     — raw packed bits per frame, streamed + JSON sidecar
+    #   .npz     — packed bits buffered in RAM, saved zlib-compressed (≤1 GiB cap)
     masks_file = None
     masks_packed: bytearray | None = None
+    parquet_writer: ParquetMaskWriter | None = None
     mask_count = 0
     mask_h = roi["h"] if roi else vid_h
     mask_w = roi["w"] if roi else vid_w
@@ -607,10 +583,12 @@ def infer_video(
                 raise ValueError(
                     f"Estimated mask data is {estimated_gib:.1f} GiB for {total} frames "
                     f"({mask_h}×{mask_w}px packed) — too large to buffer in RAM. "
-                    f"Use .bin instead (streams to disk): "
-                    f"--save-masks {masks_output.with_suffix('.bin')}"
+                    f"Use .parquet (COCO RLE, compact) or .bin (raw, streamed): "
+                    f"--save-masks {masks_output.with_suffix('.parquet')}"
                 )
             masks_packed = bytearray()
+        elif masks_output.suffix == ".parquet":
+            parquet_writer = ParquetMaskWriter(masks_output, mask_h, mask_w, roi, fps)
         else:
             masks_file = open(masks_output, "wb")
 
@@ -668,7 +646,10 @@ def infer_video(
     gt_iou_scores: list[float] = []
     export_candidate_count = 0  # counts frames that pass filters (for stride)
 
-    frame_counter = 0
+    # Absolute video-frame index of the frame currently being processed.
+    # Seeded at start_frame so mask frame_index, gt_masks lookup, and
+    # make_frame_id stay correct when the run is trimmed (start_frame > 0).
+    frame_counter = start_frame
 
     # Prefetch batches so decode overlaps with GPU inference
     rq: queue.Queue = queue.Queue(maxsize=4)
@@ -714,6 +695,9 @@ def infer_video(
                 mask_count += 1
             elif masks_packed is not None:
                 masks_packed += np.packbits(mask, axis=None).tobytes()
+                mask_count += 1
+            elif parquet_writer is not None:
+                parquet_writer.add(frame_counter, mask, confidence)
                 mask_count += 1
             if oq is not None:
                 write_batch.append((frame, crop_gray, mask))
@@ -850,6 +834,17 @@ def infer_video(
             f"({mask_count} frames, {mask_h}×{mask_w}px)\n"
             f"Compressed: {raw_mb:.1f} MB → {compressed_mb:.2f} MB ({raw_mb / compressed_mb:.1f}x)"
         )
+    elif parquet_writer is not None:
+        parquet_writer.close()
+        raw_mb = mask_count * mask_h * mask_w / (1024 * 1024)
+        rle_mb = masks_output.stat().st_size / (1024 * 1024)
+        print(
+            f"Saved COCO-RLE masks → {masks_output}  "
+            f"({mask_count} frames, {mask_h}×{mask_w}px)\n"
+            f"RLE+Parquet: {raw_mb:.1f} MB raw → {rle_mb:.2f} MB "
+            f"({raw_mb / max(rle_mb, 1e-9):.1f}x).  Load: "
+            f"tongue_tracking.mask_rle.load_rle_table('{masks_output.name}')"
+        )
 
     # Write dataset export (default.txt + export.json with QA)
     if export_dataset_dir is not None and export_qa_stats:
@@ -947,7 +942,12 @@ class InferSettings(BaseSettings):
         description="Save overlay video to this path (e.g. predictions/overlay.mp4)",
     )
     save_masks: str | None = Field(
-        None, description="Save packed binary masks to file (e.g. masks.bin)"
+        None,
+        description=(
+            "Save per-frame masks. Format from extension: .parquet (COCO RLE, "
+            "compact + standard, recommended for long videos), .bin (raw packed "
+            "bits + JSON sidecar, streamed), .npz (packed bits, ≤1 GiB in RAM)."
+        ),
     )
     threshold: float = Field(0.5, description="Sigmoid threshold for binary mask")
     img_h: int | None = Field(
