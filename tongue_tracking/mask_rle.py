@@ -77,7 +77,7 @@ class ParquetMaskWriter:
         mask_w: int,
         roi: dict | None,
         fps: float,
-        batch_rows: int = 20_000,
+        batch_rows: int = 250_000,
         compression: str = "zstd",
         keep_largest: bool = True,
     ) -> None:
