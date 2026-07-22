@@ -64,6 +64,12 @@ from .frame_id import make_frame_id
 from .mask_rle import ParquetMaskWriter
 from .roi import crop_to_roi
 from .unet import build_model
+from .viz import (
+    embed_roi as _embed_roi,
+    mask_to_rgb as _mask_to_rgb,
+    overlay_mask as overlay,
+    place_mask_in_frame as _embed_mask_in_frame,
+)
 
 _MEAN = (0.449,)
 _STD = (0.226,)
@@ -237,51 +243,9 @@ def predict_batch(
 _DEFAULT_BATCH_SIZE = 64
 
 
-def overlay(image_bgr: np.ndarray, mask: np.ndarray, alpha: float = 0.45) -> np.ndarray:
-    colour = np.full_like(image_bgr, (50, 50, 220))
-    blended = cv2.addWeighted(image_bgr, 1 - alpha, colour, alpha, 0)
-    return np.where(mask[:, :, np.newaxis] == 1, blended, image_bgr)
-
-
-def _embed_roi(
-    full_frame: np.ndarray, roi_overlay: np.ndarray, roi: dict
-) -> np.ndarray:
-    """Place the overlaid ROI crop back into the full frame for video output."""
-    out = full_frame.copy()
-    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
-    out[y : y + h, x : x + w] = cv2.resize(
-        roi_overlay, (w, h), interpolation=cv2.INTER_LINEAR
-    )
-    cv2.rectangle(out, (x, y), (x + w, y + h), (255, 255, 255), 1)
-    return out
-
-
-# ── Dataset export helpers ─────────────────────────────────────────────────────
-
-TONGUE_COLOR = (250, 50, 83)  # RGB — matches label/dataset.py
-
-
-def _embed_mask_in_frame(
-    mask: np.ndarray, roi: dict | None, frame_h: int, frame_w: int
-) -> np.ndarray:
-    """Place a crop-sized binary mask into a full-frame-sized image at ROI coords.
-
-    Returns *mask* unchanged if *roi* is None.
-    """
-    if roi is None:
-        return mask
-    full = np.zeros((frame_h, frame_w), dtype=np.uint8)
-    x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
-    resized = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
-    full[y : y + h, x : x + w] = resized
-    return full
-
-
-def _mask_to_rgb(mask: np.ndarray) -> np.ndarray:
-    """Convert a binary (0/1) mask to an RGB image using TONGUE_COLOR."""
-    rgb = np.zeros((mask.shape[0], mask.shape[1], 3), dtype=np.uint8)
-    rgb[mask > 0] = TONGUE_COLOR
-    return rgb
+# Overlay rendering (`overlay`, `_embed_roi`), ROI mask placement
+# (`_embed_mask_in_frame`), and `_mask_to_rgb` now live in `tongue_tracking.viz`
+# and are imported at the top of this module.
 
 
 # ── Video encoding ─────────────────────────────────────────────────────────────
