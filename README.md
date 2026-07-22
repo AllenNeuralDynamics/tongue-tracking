@@ -155,16 +155,18 @@ Generate predictions on your video:
 # Overlay video with segmentation masks
 uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
 
-# Save compressed per-frame binary masks
-uv run tt-infer video.mp4 --save_masks predictions/masks.npz
+# Save per-frame masks (format is chosen from the file extension)
+uv run tt-infer video.mp4 --save-masks predictions/masks.parquet   # recommended for long videos
+uv run tt-infer video.mp4 --save-masks predictions/masks.npz       # compact, loads into RAM
 
 # Both at once
-uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save_masks predictions/masks.npz
+uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save-masks predictions/masks.parquet
 ```
 
 **Outputs:**
 - `predictions/overlay.mp4` — Video with red tongue overlay (ROI border shown if active)
-- `predictions/masks.npz` — Compressed binary masks for all frames (see "Working with compressed masks" below)
+- `predictions/masks.parquet` — COCO-RLE masks + per-frame stats, streamed (see "Working with saved masks" below)
+- `predictions/masks.npz` — Compressed binary masks for all frames, buffered in RAM (see below)
 
 The ROI is read automatically from `labeled-data/export.json`. A `ROI check: [OK]` / `[MISSING]` line is printed at startup.
 
@@ -181,16 +183,16 @@ export_json  = "labeled-data/export.json" # source of per-video ROIs
 
 ```bash
 # Use a specific checkpoint
-uv run tt-infer video.mp4 --checkpoint checkpoints/last.pth --save_masks masks.npz
+uv run tt-infer video.mp4 --checkpoint checkpoints/last.pth --save-masks masks.npz
 
 # Adjust binarization threshold
-uv run tt-infer video.mp4 --save_masks masks.npz --threshold 0.4
+uv run tt-infer video.mp4 --save-masks masks.npz --threshold 0.4
 
 # Ignore ROI and run on full frame
-uv run tt-infer video.mp4 --save_masks masks.npz --no-roi
+uv run tt-infer video.mp4 --save-masks masks.npz --no-roi
 
 # Point to a different export.json
-uv run tt-infer video.mp4 --export-json /other/path/export.json --save_masks masks.npz
+uv run tt-infer video.mp4 --export-json /other/path/export.json --save-masks masks.npz
 ```
 
 ### Step 7: Iterative refinement (Optional)
@@ -474,59 +476,79 @@ Combined BCE + Dice (50/50 split). Dice handles the class imbalance from small t
 # Overlay segmentation on the full video (ROI applied automatically from export.json):
 uv run tt-infer video.mp4 --overlay predictions/overlay.mp4
 
-# Save compressed binary masks for offline analysis:
-uv run tt-infer video.mp4 --save_masks masks.npz
+# Save per-frame masks for offline analysis (format chosen by file extension):
+uv run tt-infer video.mp4 --save-masks masks.parquet   # COCO-RLE + stats, streamed (long videos)
+uv run tt-infer video.mp4 --save-masks masks.npz       # packed bits, buffered in RAM
+uv run tt-infer video.mp4 --save-masks masks.bin        # packed bits, streamed to disk
 
 # Both at once:
-uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save_masks masks.npz
+uv run tt-infer video.mp4 --overlay predictions/overlay.mp4 --save-masks masks.parquet
 
 # Use a specific checkpoint or threshold:
-uv run tt-infer video.mp4 --save_masks masks.npz --checkpoint checkpoints/last.pth --threshold 0.4
+uv run tt-infer video.mp4 --save-masks masks.npz --checkpoint checkpoints/last.pth --threshold 0.4
 
 # Disable ROI and run on the full frame:
-uv run tt-infer video.mp4 --save_masks masks.npz --no-roi
+uv run tt-infer video.mp4 --save-masks masks.npz --no-roi
 
 # Point to a different export.json:
-uv run tt-infer video.mp4 --save_masks masks.npz --export-json /other/path/export.json
+uv run tt-infer video.mp4 --save-masks masks.npz --export-json /other/path/export.json
 ```
 
 **Outputs:**
 
-| Flag                        | Content                                        |
-|-----------------------------|------------------------------------------------|
-| `predictions/overlay.mp4`   | Full frame with red tongue overlay (ROI region marked with a border if active) |
-| `predictions/masks.npz`     | Compressed binary masks at ROI size (see below) |
-| `*.npz` (if `--save_masks`) | Compressed binary masks for all frames — optimized for offline analysis |
+| Output (from `--save-masks <ext>`) | Content |
+|------------------------------------|---------|
+| `overlay.mp4` (`--overlay`)        | Full frame with red tongue overlay (ROI region marked with a border if active) |
+| `masks.parquet`                    | One COCO-RLE mask per frame **plus** per-frame stats (area, bbox, centroid, connected-component count, circularity, mean confidence); streamed, RAM-bounded — **recommended for long videos** |
+| `masks.npz`                        | Packed-bits binary masks for all frames, buffered in RAM (≤1 GiB) |
+| `masks.bin`                        | Packed-bits binary masks streamed to disk + a `.json` sidecar |
 
-The image size used at inference is read from the checkpoint so it always matches training.
+Masks are stored at ROI size; the image size used at inference is read from the checkpoint so it always matches training.
 
-### Working with compressed masks
+### Working with saved masks
 
-When using `--save_masks`, tt-infer saves all binary masks in a highly compressed format:
+The format is picked from the `--save-masks` file extension. All three store the
+same binary masks; they differ in layout and what extra metadata they carry.
+
+**`.parquet` — COCO-RLE + per-frame stats (recommended).** Each row is one frame:
+the mask as standard COCO run-length encoding (`pycocotools`) plus derived columns
+(`area`, `bbox_*`, `cx/cy`, `num_components`, `circularity`, `confidence_mean`).
+Written in a streaming, RAM-bounded fashion, so it scales to millions of frames,
+and the stats let you flag/filter frames without decoding every mask.
 
 ```python
-# Load masks
+import pyarrow.parquet as pq
+import numpy as np
+from pycocotools import mask as coco
+
+pf = pq.ParquetFile('masks.parquet')
+meta = {k.decode(): v.decode() for k, v in (pf.schema_arrow.metadata or {}).items()}
+H, W = int(meta['mask_h']), int(meta['mask_w'])   # roi/fps also live here
+
+df = pf.read().to_pandas()                 # one row per frame
+row = df[df.area > 0].iloc[0]              # first frame with a tongue
+m = coco.decode({'size': [H, W], 'counts': row.counts})   # (H, W) uint8 0/1
+```
+
+Coordinates and masks are in ROI space; add the ROI offset (`meta['roi']`) to map
+back to the full frame. See **`examples/read_masks.py`** for a small `MaskReader`
+helper (`segment(row)`, `show(row)`, `save(row)`) that decodes a mask and renders
+the source frame in grayscale with the tongue overlaid in pink.
+
+**`.npz` / `.bin` — packed bits.** `np.packbits` (8 pixels/byte) + zlib; ~50–200×
+smaller than raw arrays, lossless, with fast random access. `.npz` buffers in RAM
+(≤1 GiB); `.bin` streams to disk with a `.json` sidecar.
+
+```python
 import numpy as np
 data = np.load('masks.npz')
-packed = data['packed_masks']
-shape = tuple(data['shape'])
-masks = np.unpackbits(packed).reshape(shape)  # (frames, h, w) uint8
-
-# Get mask for frame i
-frame_mask = masks[i]  # Binary mask (0 or 1)
-
-# Metadata
+masks = np.unpackbits(data['packed_masks']).reshape(tuple(data['shape']))  # (frames, h, w)
+frame_mask = masks[i]                                    # binary mask (0 or 1)
 roi = data['roi'].item() if data['roi'].size > 0 else None
 fps = float(data['fps'])
 ```
 
-**Compression details:**
-- Uses `np.packbits` (8 pixels per byte) + zlib compression
-- Typical compression: 50-200× smaller than raw binary arrays
-- Completely lossless — perfect reconstruction
-- Fast random access to any frame
-
-**Example script:** See `examples/load_masks.py` for a complete working example.
+**Example scripts:** `examples/read_masks.py` (`.parquet`) and `examples/load_masks.py` (`.npz`).
 
 ---
 
