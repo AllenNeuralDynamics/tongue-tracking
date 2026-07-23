@@ -28,7 +28,7 @@ def overlay_mask(
     image_bgr: np.ndarray,
     mask: np.ndarray,
     colour: tuple[int, int, int] = OVERLAY_BGR,
-    alpha: float = 0.45,
+    alpha: float = 0.3,
 ) -> np.ndarray:
     """Composite a translucent *colour* over *image_bgr* where *mask* is set.
 
@@ -112,7 +112,7 @@ def render_gray_overlay(
     mask: np.ndarray,
     roi: dict | None,
     colour: tuple[int, int, int] = OVERLAY_BGR,
-    alpha: float = 0.45,
+    alpha: float = 0.3,
     draw_box: bool = True,
 ) -> np.ndarray:
     """Render *frame_bgr* as grayscale with an ROI-space *mask* overlaid.
