@@ -64,6 +64,7 @@ from .frame_id import make_frame_id
 from .mask_rle import ParquetMaskWriter
 from .roi import crop_to_roi
 from .unet import build_model
+from .video_seek import build_frame_index, seek_to_frame
 from .viz import (
     embed_roi as _embed_roi,
     mask_to_rgb as _mask_to_rgb,
@@ -309,7 +310,9 @@ def _frame_reader(
     q: queue.Queue,
     context_frames: int = 0,
     max_frames: int | None = None,
-    skip_frames: int = 0,
+    start_frame: int = 0,
+    stride: int = 1,
+    mp4_index=None,
 ) -> None:
     """Background thread: decode, crop, and transform batches.
 
@@ -319,14 +322,17 @@ def _frame_reader(
     When *context_frames* > 0, a sliding window of neighbouring frames is
     maintained and stacked along the channel dimension of the tensor.
 
-    When *skip_frames* > 0, the reader seeks forward by that many positions
-    after each decoded frame (subset mode: only every Nth frame is inferred).
+    When *stride* > 1 (subset mode) only every *stride*-th frame is decoded.
+    The reader seeks to each target by its absolute presentation index
+    (frame-exact via *mp4_index*, starting at *start_frame*) rather than
+    skipping by frame count, which mis-lands on non-uniform timelines.
     """
     n_ctx = context_frames
 
     if n_ctx == 0:
         # Original fast path — no context
         frames_read = 0
+        abs_idx = start_frame  # absolute presentation index of the next read
         while True:
             batch: list[tuple[np.ndarray, np.ndarray, torch.Tensor]] = []
             for _ in range(batch_size):
@@ -340,9 +346,12 @@ def _frame_reader(
                 tensor = transform(image=crop[:, :, np.newaxis])["image"]
                 batch.append((frame, crop, tensor))
                 frames_read += 1
-                if skip_frames > 0:
-                    cur = cap.get(cv2.CAP_PROP_POS_FRAMES)
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, cur + skip_frames)
+                abs_idx += stride
+                if stride > 1:
+                    # Subset mode: seek to the next target by absolute index. A
+                    # frame-count skip (POS_FRAMES += stride) mis-lands on these
+                    # non-uniform timelines and would desync the saved frame_index.
+                    seek_to_frame(cap, abs_idx, mp4_index)
             q.put(batch if batch else None)
             if not batch:
                 break
@@ -526,10 +535,20 @@ def infer_video(
     fps = cap.get(cv2.CAP_PROP_FPS)
     vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    # Parse the moov once: reused for the start-frame seek and subset-mode reader
+    # below, and n_samples is more reliable than CAP_PROP_FRAME_COUNT here.
+    mp4_index = build_frame_index(video_path)
+    total = (
+        mp4_index.n_samples
+        if mp4_index is not None
+        else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    )
 
     if start_frame > 0:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        # cv2's frame-number seek is inaccurate on these non-uniform timelines
+        # (off by 1-2 frames), which would offset every saved frame_index in a
+        # trimmed run. Seek by true presentation time instead.
+        seek_to_frame(cap, start_frame, mp4_index)
     max_frames: int | None = None
     if end_frame is not None:
         max_frames = end_frame - start_frame
@@ -616,7 +635,7 @@ def infer_video(
         )
         subset = False
     _subset_active = subset and stride > 1
-    reader_skip_frames = stride - 1 if _subset_active else 0
+    reader_stride = stride if _subset_active else 1
     reader_max_frames = max_frames
     if _subset_active and max_frames is not None:
         reader_max_frames = (max_frames + stride - 1) // stride
@@ -656,7 +675,12 @@ def infer_video(
     reader = threading.Thread(
         target=_frame_reader,
         args=(cap, roi, transform, batch_size, rq, context_frames),
-        kwargs={"max_frames": reader_max_frames, "skip_frames": reader_skip_frames},
+        kwargs={
+            "max_frames": reader_max_frames,
+            "start_frame": start_frame,
+            "stride": reader_stride,
+            "mp4_index": mp4_index,
+        },
         daemon=True,
     )
     reader.start()

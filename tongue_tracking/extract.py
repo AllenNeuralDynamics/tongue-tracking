@@ -38,6 +38,7 @@ from pydantic_settings import (
 )
 
 from .frame_id import make_frame_id
+from .video_seek import build_frame_index, seek_to_frame
 
 
 def _normalize_path(path: str) -> str:
@@ -181,7 +182,14 @@ def extract_frames(
             errors += len(frame_list)
             continue
 
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        # Parsed once per video for frame-exact seeking; n_samples is also more
+        # reliable than CAP_PROP_FRAME_COUNT for the bounds check below.
+        index = build_frame_index(video_path)
+        total = (
+            index.n_samples
+            if index is not None
+            else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        )
         print(
             f"  {Path(video_path).name}: {total} frames  "
             f"({int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
@@ -214,7 +222,7 @@ def extract_frames(
                 skipped += 1
                 continue
 
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+            seek_to_frame(cap, frame_idx, index)
             ret, frame = cap.read()
             if not ret:
                 print(

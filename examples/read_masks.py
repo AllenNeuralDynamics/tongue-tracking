@@ -61,7 +61,10 @@ class MaskReader:
         self.roi: dict | None = self.table.attrs["roi"]
         self.fps: float | None = self.table.attrs["fps"]
         self.video_path = str(video_path) if video_path is not None else None
-        self._cap: cv2.VideoCapture | None = None
+        # Built lazily on first overlay and reused across every frame read: the
+        # MP4 moov frame index + ffprobe output that extract_frame_by_index needs.
+        self._index = None
+        self._probe = None
 
     # ── metadata / masks (no video needed) ──────────────────────────────────
 
@@ -90,20 +93,38 @@ class MaskReader:
 
     # ── overlay rendering (needs the video) ─────────────────────────────────
 
-    def frame(self, row: int) -> np.ndarray:
-        """Read the source-video frame for *row* as a BGR image."""
+    def _ensure_video(self) -> None:
+        """Parse the MP4 moov frame index + ffprobe output once, for reuse."""
         if self.video_path is None:
             raise ValueError("MaskReader was created without a video_path")
-        if self._cap is None:
-            self._cap = cv2.VideoCapture(self.video_path)
-            if not self._cap.isOpened():
-                raise RuntimeError(f"could not open video {self.video_path}")
-        frame_index = int(self.table.iloc[row].frame_index)
-        self._cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-        ok, frame_bgr = self._cap.read()
-        if not ok:
-            raise RuntimeError(f"could not read frame {frame_index} from the video")
-        return frame_bgr
+        if self._index is not None:
+            return
+        from aind_video_utils import probe, read_mp4_frame_index
+
+        self._index = read_mp4_frame_index(self.video_path)
+        self._probe = probe(self.video_path)
+
+    def frame(self, row: int) -> np.ndarray:
+        """Read the exact source-video frame for *row* as a BGR image.
+
+        Uses ``aind_video_utils.extract_frame_by_index``: it reads the frame's
+        true presentation PTS from the MP4 ``moov`` and seeks straight to it, so
+        it is frame-exact even on the non-uniform ("seam-glitch") timelines this
+        project's videos have — where OpenCV's ``CAP_PROP_POS_FRAMES`` mis-seeks
+        by 1-2 frames and would silently pair a correct mask with the wrong
+        image. ``frame_index`` in the Parquet is presentation order, which is
+        exactly the ``display_index`` this addresses by.
+        """
+        self._ensure_video()
+        from aind_video_utils import extract_frame_by_index
+
+        rgb = extract_frame_by_index(
+            self.video_path,
+            int(self.table.iloc[row].frame_index),
+            index=self._index,
+            probe_json=self._probe,
+        )
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
     def overlay(self, row: int, draw_box: bool = True) -> np.ndarray:
         """Full-frame BGR image: the gray source frame with the tongue in pink."""
@@ -133,13 +154,11 @@ class MaskReader:
         return str(out_path)
 
     def close(self) -> None:
-        """Release the video handle (optional; also runs at garbage collection)."""
-        if self._cap is not None:
-            self._cap.release()
-            self._cap = None
+        """No-op, kept for API compatibility.
 
-    def __del__(self):  # best-effort cleanup
-        self.close()
+        Frames are read with one-shot ffmpeg calls, so there is no persistent
+        video handle to release.
+        """
 
 
 def _main() -> None:
