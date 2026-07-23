@@ -13,6 +13,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 
 from .roi import crop_to_roi
+from .video_seek import build_frame_index, seek_to_frame
 
 # Tongue class color as defined in labelmap.txt
 TONGUE_RGB = np.array([250, 50, 83], dtype=np.uint8)
@@ -187,7 +188,12 @@ def _preextract_context_frames(
             print(f"  WARNING: cannot open {video_path}, skipping")
             continue
 
-        vid_len = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        index = build_frame_index(video_path)
+        vid_len = (
+            index.n_samples
+            if index is not None
+            else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        )
 
         # Sort by frame index for sequential access
         frame_list.sort(key=lambda x: x[1])
@@ -199,7 +205,7 @@ def _preextract_context_frames(
             first = max(0, center_fi - n)
             last = min(vid_len - 1, center_fi + n)
 
-            cap.set(cv2.CAP_PROP_POS_FRAMES, first)
+            seek_to_frame(cap, first, index)
 
             for fi in range(first, last + 1):
                 ret, frame = cap.read()

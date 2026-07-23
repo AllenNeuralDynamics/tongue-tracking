@@ -31,6 +31,18 @@ wheels = [
 ]
 
 [[package]]
+name = "aind-video-utils"
+version = "0.6.3"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b9/53/b1d81cbdb43cf962981cd81cccba275b224c3a0410c9cc45f13a0e98754a/aind_video_utils-0.6.3.tar.gz", hash = "sha256:46cccd4847c10fbf3d3896e8bd790d90a55640ff03c5b77c9864a9a67a22d8f5", size = 224574, upload-time = "2026-07-23T18:14:43.015Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/97/8f/84434d6ea3000459406e07a7a58494c083a64447861045d6f4f3b0a3d988/aind_video_utils-0.6.3-py3-none-any.whl", hash = "sha256:755a46645001f268d4ce0d0faa19ac55efd3347d923d1cece847808103336413", size = 57498, upload-time = "2026-07-23T18:14:42.01Z" },
+]
+
+[[package]]
 name = "albucore"
 version = "0.0.24"
 source = { registry = "https://pypi.org/simple" }
@@ -2246,6 +2258,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "aind-data-access-api" },
+    { name = "aind-video-utils" },
     { name = "albumentations" },
     { name = "harp-python" },
     { name = "jupyter" },
@@ -2272,6 +2285,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "aind-data-access-api", specifier = ">=0.16" },
+    { name = "aind-video-utils", specifier = ">=0.6.3" },
     { name = "albumentations", specifier = ">=2.0.8" },
     { name = "harp-python", specifier = ">=0.4.1" },
     { name = "jupyter", specifier = ">=1.1.1" },

@@ -19,6 +19,8 @@ import torch
 
 from PIL import Image
 
+from .video_seek import build_frame_index, seek_to_frame
+
 # Hugging Face transformers imports
 try:
     from transformers import Sam2VideoModel, Sam2VideoProcessor
@@ -88,6 +90,7 @@ class SAM2Predictor:
 
         # Video state
         self.video_path: Optional[Path] = None
+        self._frame_index = None  # Mp4FrameIndex for frame-exact seeking
         self.total_frames: int = 0
         self.video_height: int = 0
         self.video_width: int = 0
@@ -134,6 +137,11 @@ class SAM2Predictor:
         cap.release()
 
         self.video_path = video_path
+        # Parse the moov once for frame-exact seeking (see video_seek). n_samples
+        # is also more reliable than CAP_PROP_FRAME_COUNT on these files.
+        self._frame_index = build_frame_index(video_path)
+        if self._frame_index is not None:
+            self.total_frames = self._frame_index.n_samples
 
         print(
             f"✓ Initialized video: {video_path.name} "
@@ -158,7 +166,7 @@ class SAM2Predictor:
     def _load_frame(self, frame_idx: int) -> np.ndarray:
         """Load a specific frame from video file as RGB."""
         cap = cv2.VideoCapture(str(self.video_path))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        seek_to_frame(cap, frame_idx, self._frame_index)
         ret, frame = cap.read()
         cap.release()
 
@@ -172,7 +180,7 @@ class SAM2Predictor:
     ) -> Iterator[tuple[int, np.ndarray]]:
         """Yield (frame_idx, rgb_array) for sequential frames using one VideoCapture."""
         cap = cv2.VideoCapture(str(self.video_path))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start_idx)
+        seek_to_frame(cap, start_idx, self._frame_index)
 
         try:
             for offset in range(count):

@@ -29,6 +29,7 @@ dependencies = [
     "harp-python>=0.4.1",
     "pycocotools>=2.0.11",
     "pyarrow>=25.0.0",
+    "aind-video-utils>=0.6.3",
 ]
 
 [project.scripts]
