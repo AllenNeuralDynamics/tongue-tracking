@@ -14,7 +14,11 @@ dependencies = [
     # Enough for `import tongue_tracking` (load_masks / load_rle_table /
     # rle_to_mask) and examples/read_masks.py's overlay export.
     "numpy>=2.4.2",
-    "opencv-python>=4.13.0.92",
+    # Headless build: same cv2 API, no X11/GUI linkage — so `import cv2` works on
+    # slim/headless images (e.g. Code Ocean capsules). No code path uses cv2
+    # HighGUI (the label GUI renders via PySide6), so full opencv-python is never
+    # needed. Swap to opencv-python if a future feature calls cv2.imshow/waitKey.
+    "opencv-python-headless>=4.13.0.92",
     "pillow>=12.1.1",
     "pandas>=3.0.1",
     "pyarrow>=25.0.0",
