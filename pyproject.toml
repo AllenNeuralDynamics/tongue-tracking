@@ -9,28 +9,43 @@ description = "Tongue segmentation with U-Net"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "aind-data-access-api>=0.16",
-    "albumentations>=2.0.8",
-    "PySide6>=6.7",
+    # Torch-free core: reading COCO-RLE Parquet masks, ROI/QA helpers,
+    # frame-exact video access (video_seek), and overlay rendering (viz).
+    # Enough for `import tongue_tracking` (load_masks / load_rle_table /
+    # rle_to_mask) and examples/read_masks.py's overlay export.
     "numpy>=2.4.2",
     "opencv-python>=4.13.0.92",
     "pillow>=12.1.1",
+    "pandas>=3.0.1",
+    "pyarrow>=25.0.0",
+    "pycocotools>=2.0.11",
+    "aind-video-utils>=0.6.3",
     "pydantic-settings>=2.4",
     "rich>=13.0",
     "tomli-w>=1.0",
+    "tqdm>=4.67.3",
+]
+
+[project.optional-dependencies]
+# Training + inference (tt-train / tt-infer / tt-eval): the torch stack.
+train = [
     "torch>=2.10.0",
     "torchvision>=0.25.0",
-    "transformers>=4.40.0",
-    "tqdm>=4.67.3",
-    "matplotlib>=3.10.8",
-    "jupyter>=1.1.1",
-    "scikit-learn>=1.8.0",
-    "pandas>=3.0.1",
-    "harp-python>=0.4.1",
-    "pycocotools>=2.0.11",
-    "pyarrow>=25.0.0",
-    "aind-video-utils>=0.6.3",
+    "albumentations>=2.0.8",
 ]
+# Labeling GUI (tt-label): PySide6 + SAM2 via transformers; needs torch too.
+label = [
+    "tongue-tracking[train]",
+    "transformers>=4.40.0",
+    "PySide6>=6.7",
+]
+# Fetching sessions from AIND infra (tt-download).
+download = [
+    "aind-data-access-api>=0.16",
+    "harp-python>=0.4.1",
+]
+# Everything — the default for `uv sync` in this repo (see [tool.uv]).
+all = ["tongue-tracking[train,label,download]"]
 
 [project.scripts]
 tt-download = "tongue_tracking.download:main"
@@ -40,6 +55,19 @@ tt-train    = "tongue_tracking.train:main"
 tt-eval       = "tongue_tracking.eval:main"
 tt-infer      = "tongue_tracking.infer:main"
 tt-qa         = "tongue_tracking.qa_cmd:main"
+
+[dependency-groups]
+# Installed by default on `uv sync` (uv's default group), so the repo dev/GUI
+# workflow stays full; excluded from `pip install tongue-tracking[...]`. The
+# self-reference pulls in every runtime extra, so plain `uv sync` still gets
+# torch + GUI + download. jupyter/scikit-learn/matplotlib are notebook/example
+# tools not imported by the package itself.
+dev = [
+    "tongue-tracking[all]",
+    "jupyter>=1.1.1",
+    "scikit-learn>=1.8.0",
+    "matplotlib>=3.10.8",
+]
 
 [tool.uv]
 environments = [

@@ -2257,12 +2257,7 @@ name = "tongue-tracking"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "aind-data-access-api" },
     { name = "aind-video-utils" },
-    { name = "albumentations" },
-    { name = "harp-python" },
-    { name = "jupyter" },
-    { name = "matplotlib" },
     { name = "numpy" },
     { name = "opencv-python" },
     { name = "pandas" },
@@ -2270,26 +2265,58 @@ dependencies = [
     { name = "pyarrow" },
     { name = "pycocotools" },
     { name = "pydantic-settings" },
-    { name = "pyside6" },
     { name = "rich" },
-    { name = "scikit-learn" },
     { name = "tomli-w" },
+    { name = "tqdm" },
+]
+
+[package.optional-dependencies]
+all = [
+    { name = "aind-data-access-api" },
+    { name = "albumentations" },
+    { name = "harp-python" },
+    { name = "pyside6" },
     { name = "torch", version = "2.10.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torch", version = "2.10.0+cu126", source = { registry = "https://download.pytorch.org/whl/cu126" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "torchvision", version = "0.25.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
     { name = "torchvision", version = "0.25.0+cu126", source = { registry = "https://download.pytorch.org/whl/cu126" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "tqdm" },
     { name = "transformers" },
+]
+download = [
+    { name = "aind-data-access-api" },
+    { name = "harp-python" },
+]
+label = [
+    { name = "albumentations" },
+    { name = "pyside6" },
+    { name = "torch", version = "2.10.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "torch", version = "2.10.0+cu126", source = { registry = "https://download.pytorch.org/whl/cu126" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "torchvision", version = "0.25.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "torchvision", version = "0.25.0+cu126", source = { registry = "https://download.pytorch.org/whl/cu126" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "transformers" },
+]
+train = [
+    { name = "albumentations" },
+    { name = "torch", version = "2.10.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "torch", version = "2.10.0+cu126", source = { registry = "https://download.pytorch.org/whl/cu126" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "torchvision", version = "0.25.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
+    { name = "torchvision", version = "0.25.0+cu126", source = { registry = "https://download.pytorch.org/whl/cu126" }, marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "jupyter" },
+    { name = "matplotlib" },
+    { name = "scikit-learn" },
+    { name = "tongue-tracking", extra = ["all"] },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "aind-data-access-api", specifier = ">=0.16" },
+    { name = "aind-data-access-api", marker = "extra == 'download'", specifier = ">=0.16" },
     { name = "aind-video-utils", specifier = ">=0.6.3" },
-    { name = "albumentations", specifier = ">=2.0.8" },
-    { name = "harp-python", specifier = ">=0.4.1" },
-    { name = "jupyter", specifier = ">=1.1.1" },
-    { name = "matplotlib", specifier = ">=3.10.8" },
+    { name = "albumentations", marker = "extra == 'train'", specifier = ">=2.0.8" },
+    { name = "harp-python", marker = "extra == 'download'", specifier = ">=0.4.1" },
     { name = "numpy", specifier = ">=2.4.2" },
     { name = "opencv-python", specifier = ">=4.13.0.92" },
     { name = "pandas", specifier = ">=3.0.1" },
@@ -2297,16 +2324,26 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=25.0.0" },
     { name = "pycocotools", specifier = ">=2.0.11" },
     { name = "pydantic-settings", specifier = ">=2.4" },
-    { name = "pyside6", specifier = ">=6.7" },
+    { name = "pyside6", marker = "extra == 'label'", specifier = ">=6.7" },
     { name = "rich", specifier = ">=13.0" },
-    { name = "scikit-learn", specifier = ">=1.8.0" },
     { name = "tomli-w", specifier = ">=1.0" },
-    { name = "torch", marker = "sys_platform != 'darwin'", specifier = ">=2.10.0", index = "https://download.pytorch.org/whl/cu126" },
-    { name = "torch", marker = "sys_platform == 'darwin'", specifier = ">=2.10.0", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torchvision", marker = "sys_platform != 'darwin'", specifier = ">=0.25.0", index = "https://download.pytorch.org/whl/cu126" },
-    { name = "torchvision", marker = "sys_platform == 'darwin'", specifier = ">=0.25.0", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "tongue-tracking", extras = ["train"], marker = "extra == 'label'" },
+    { name = "tongue-tracking", extras = ["train", "label", "download"], marker = "extra == 'all'" },
+    { name = "torch", marker = "sys_platform == 'darwin' and extra == 'train'", specifier = ">=2.10.0", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torch", marker = "sys_platform != 'darwin' and extra == 'train'", specifier = ">=2.10.0", index = "https://download.pytorch.org/whl/cu126" },
+    { name = "torchvision", marker = "sys_platform == 'darwin' and extra == 'train'", specifier = ">=0.25.0", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torchvision", marker = "sys_platform != 'darwin' and extra == 'train'", specifier = ">=0.25.0", index = "https://download.pytorch.org/whl/cu126" },
     { name = "tqdm", specifier = ">=4.67.3" },
-    { name = "transformers", specifier = ">=4.40.0" },
+    { name = "transformers", marker = "extra == 'label'", specifier = ">=4.40.0" },
+]
+provides-extras = ["train", "label", "download", "all"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "jupyter", specifier = ">=1.1.1" },
+    { name = "matplotlib", specifier = ">=3.10.8" },
+    { name = "scikit-learn", specifier = ">=1.8.0" },
+    { name = "tongue-tracking", extras = ["all"] },
 ]
 
 [[package]]
