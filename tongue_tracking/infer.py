@@ -44,7 +44,6 @@ import albumentations as A
 import cv2
 import numpy as np
 import torch
-from torch import nn
 from albumentations.pytorch import ToTensorV2
 from PIL import Image
 from pydantic import Field
@@ -57,6 +56,7 @@ from pydantic_settings import (
     SettingsConfigDict,
     TomlConfigSettingsSource,
 )
+from torch import nn
 from tqdm import tqdm
 
 from . import qa
@@ -64,11 +64,18 @@ from .frame_id import make_frame_id
 from .mask_rle import ParquetMaskWriter
 from .roi import crop_to_roi
 from .unet import build_model
+from .video_decode import DecodedBatch, TorchCodecReader
 from .video_seek import build_frame_index, seek_to_frame
 from .viz import (
     embed_roi as _embed_roi,
+)
+from .viz import (
     mask_to_rgb as _mask_to_rgb,
+)
+from .viz import (
     overlay_mask as overlay,
+)
+from .viz import (
     place_mask_in_frame as _embed_mask_in_frame,
 )
 
@@ -208,7 +215,7 @@ def predict(
 @torch.no_grad()
 def predict_batch(
     model: nn.Module,
-    tensors: list[torch.Tensor],
+    tensors: list[torch.Tensor] | torch.Tensor,
     crop_sizes: list[tuple[int, int]],
     device: torch.device,
     threshold: float = 0.5,
@@ -221,9 +228,13 @@ def predict_batch(
     Returns a list of ``(mask, confidence)`` tuples.
     """
     n = len(tensors)
+    batch = torch.stack(tensors) if isinstance(tensors, list) else tensors
     if n < batch_size:
-        tensors = tensors + [tensors[-1]] * (batch_size - n)
-    batch = torch.stack(tensors).pin_memory().to(device, non_blocking=True)
+        batch = torch.cat([batch, batch[-1:].expand(batch_size - n, -1, -1, -1)])
+    if batch.device != device:
+        if device.type == "cuda" and batch.device.type == "cpu":
+            batch = batch.pin_memory()
+        batch = batch.to(device, non_blocking=True)
     amp_dt = _amp_dtype(device)
     with torch.autocast(
         device_type=device.type,
@@ -242,6 +253,61 @@ def predict_batch(
 
 
 _DEFAULT_BATCH_SIZE = 64
+
+
+def _produce_batches(producer, q: queue.Queue, stop: threading.Event) -> None:
+    """Forward reader failures to inference; let a failed consumer stop prefetch."""
+    def put(value):
+        while not stop.is_set():
+            try:
+                q.put(value, timeout=0.1)
+                return
+            except queue.Full:
+                pass
+
+    try:
+        for batch in producer:
+            if stop.is_set():
+                break
+            put(batch)
+    except Exception as exc:
+        put(exc)
+    finally:
+        put(None)
+
+
+def _open_gpu_reader(
+    backend: str,
+    video_path: Path,
+    device: torch.device,
+    roi: dict | None,
+    transform: A.Compose,
+    keep_frames: bool,
+    expected_frames: int | None,
+) -> TorchCodecReader | None:
+    if backend == "opencv":
+        print("Decoder:    OpenCV (CPU)")
+        return None
+    try:
+        resize = transform.transforms[0]
+        image_size = (resize.height, resize.width)
+        if transform.to_dict() != get_transform(*image_size).to_dict():
+            raise ValueError("GPU decoding requires the standard inference transform")
+        reader = TorchCodecReader(
+            video_path, device, roi, image_size, keep_frames, expected_frames
+        )
+    except Exception as exc:
+        if backend == "torchcodec":
+            raise RuntimeError(
+                "TorchCodec GPU decoder failed. Install the gpu-decode extra and "
+                "FFmpeg with NVDEC support, or use --decoder opencv. "
+                f"Reason: {exc}"
+            ) from exc
+        reason = str(exc).splitlines()[0]
+        print(f"Decoder:    OpenCV (CPU); CUDA decoder unavailable: {reason}")
+        return None
+    print("Decoder:    TorchCodec (CUDA/NVDEC, exact frame indexing)")
+    return reader
 
 
 # Overlay rendering (`overlay`, `_embed_roi`), ROI mask placement
@@ -307,7 +373,6 @@ def _frame_reader(
     roi: Optional[dict],
     transform: A.Compose,
     batch_size: int,
-    q: queue.Queue,
     context_frames: int = 0,
     max_frames: int | None = None,
     start_frame: int = 0,
@@ -317,7 +382,7 @@ def _frame_reader(
     """Background thread: decode, crop, and transform batches.
 
     Each batch item is ``(frame_bgr, crop_gray, tensor)``.
-    Puts ``None`` as a sentinel when the video is exhausted.
+    Yields batches until the video is exhausted.
 
     When *context_frames* > 0, a sliding window of neighbouring frames is
     maintained and stacked along the channel dimension of the tensor.
@@ -352,9 +417,9 @@ def _frame_reader(
                     # frame-count skip (POS_FRAMES += stride) mis-lands on these
                     # non-uniform timelines and would desync the saved frame_index.
                     seek_to_frame(cap, abs_idx, mp4_index)
-            q.put(batch if batch else None)
             if not batch:
                 break
+            yield batch
         return
 
     # ── Context mode: sliding window ──────────────────────────────────────
@@ -423,7 +488,7 @@ def _frame_reader(
         emitted += 1
 
         if len(batch) == batch_size:
-            q.put(batch)
+            yield batch
             batch = []
 
         # Slide window: read next frame (or pad with None at end)
@@ -438,8 +503,7 @@ def _frame_reader(
             window.append(None)
 
     if batch:
-        q.put(batch)
-    q.put(None)
+        yield batch
 
 
 def _overlay_thread(
@@ -530,8 +594,16 @@ def infer_video(
     start_frame: int = 0,
     end_frame: Optional[int] = None,
     subset: bool = False,
-) -> None:
+    decoder: Literal["auto", "opencv", "torchcodec"] = "opencv",
+) -> dict[str, float]:
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    if decoder not in {"auto", "opencv", "torchcodec"}:
+        raise ValueError(f"Unknown decoder: {decoder}")
     cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        cap.release()
+        raise ValueError(f"Could not open video: {video_path}")
     fps = cap.get(cv2.CAP_PROP_FPS)
     vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -544,15 +616,38 @@ def infer_video(
         else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     )
 
-    if start_frame > 0:
+    init_start = time.perf_counter()
+    try:
+        gpu_reader = _open_gpu_reader(
+            decoder, video_path, device, roi, transform,
+            output_path is not None or export_dataset_dir is not None,
+            mp4_index.n_samples if mp4_index is not None else None,
+        )
+    except Exception:
+        cap.release()
+        raise
+    decoder_init_seconds = time.perf_counter() - init_start
+    if gpu_reader is not None:
+        total = gpu_reader.num_frames
+
+    if start_frame < 0 or start_frame >= total:
+        cap.release()
+        raise ValueError(f"start_frame must be in [0, {total})")
+    if end_frame is not None and end_frame <= start_frame:
+        cap.release()
+        raise ValueError("end_frame must be greater than start_frame")
+
+    if start_frame > 0 and gpu_reader is None:
         # cv2's frame-number seek is inaccurate on these non-uniform timelines
         # (off by 1-2 frames), which would offset every saved frame_index in a
         # trimmed run. Seek by true presentation time instead.
         seek_to_frame(cap, start_frame, mp4_index)
     max_frames: int | None = None
     if end_frame is not None:
-        max_frames = end_frame - start_frame
+        max_frames = min(end_frame, total) - start_frame
         total = max_frames
+    else:
+        total -= start_frame
 
     proc = None
     cv2_vw = None
@@ -672,15 +767,20 @@ def infer_video(
 
     # Prefetch batches so decode overlaps with GPU inference
     rq: queue.Queue = queue.Queue(maxsize=4)
+    stop_reader = threading.Event()
+    if gpu_reader is None:
+        producer = _frame_reader(
+            cap, roi, transform, batch_size, context_frames,
+            max_frames=reader_max_frames, start_frame=start_frame,
+            stride=reader_stride, mp4_index=mp4_index,
+        )
+    else:
+        producer = gpu_reader.batches(
+            batch_size, start_frame, reader_max_frames, reader_stride, context_frames
+        )
     reader = threading.Thread(
-        target=_frame_reader,
-        args=(cap, roi, transform, batch_size, rq, context_frames),
-        kwargs={
-            "max_frames": reader_max_frames,
-            "start_frame": start_frame,
-            "stride": reader_stride,
-            "mp4_index": mp4_index,
-        },
+        target=_produce_batches,
+        args=(producer, rq, stop_reader),
         daemon=True,
     )
     reader.start()
@@ -688,143 +788,167 @@ def infer_video(
     t_queue = 0.0
     t_predict = 0.0
     t_post = 0.0
+    processed_frames = 0
+    pipeline_start = time.perf_counter()
 
     pbar = tqdm(total=total, desc="Video inference")
-    while True:
-        t0 = time.perf_counter()
-        batch = rq.get()
-        if batch is None:
-            break
-        t_queue += time.perf_counter() - t0
+    try:
+        while True:
+            t0 = time.perf_counter()
+            batch = rq.get()
+            if batch is None:
+                break
+            if isinstance(batch, Exception):
+                raise RuntimeError("Video reader failed during inference") from batch
+            t_queue += time.perf_counter() - t0
 
-        t0 = time.perf_counter()
-        frames_bgr, crops_gray, tensors = zip(*batch)
-        crop_sizes = [(c.shape[0], c.shape[1]) for c in crops_gray]
-        if profile and device.type == "cuda":
-            torch.cuda.synchronize(device)
-        results = predict_batch(
-            model, list(tensors), crop_sizes, device, threshold, batch_size
-        )
-        if profile and device.type == "cuda":
-            torch.cuda.synchronize(device)
-        t_predict += time.perf_counter() - t0
+            t0 = time.perf_counter()
+            if isinstance(batch, DecodedBatch):
+                tensors = batch.tensors
+                n = len(tensors)
+                frames_bgr = batch.frames if batch.frames is not None else [None] * n
+                crops_gray = batch.crops if batch.crops is not None else [None] * n
+                crop_sizes = [batch.crop_size] * n
+            else:
+                frames_bgr, crops_gray, tensors = zip(*batch)
+                tensors = list(tensors)
+                n = len(tensors)
+                crop_sizes = [(c.shape[0], c.shape[1]) for c in crops_gray]
+            if profile and device.type == "cuda":
+                torch.cuda.synchronize(device)
+            results = predict_batch(
+                model, tensors, crop_sizes, device, threshold, batch_size
+            )
+            if profile and device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_predict += time.perf_counter() - t0
 
-        t0 = time.perf_counter()
-        write_batch = []
-        for frame, crop_gray, (mask, confidence) in zip(
-            frames_bgr, crops_gray, results
-        ):
-            if masks_file is not None:
-                masks_file.write(np.packbits(mask, axis=None).tobytes())
-                mask_count += 1
-            elif masks_packed is not None:
-                masks_packed += np.packbits(mask, axis=None).tobytes()
-                mask_count += 1
-            elif parquet_writer is not None:
-                parquet_writer.add(frame_counter, mask, confidence)
-                mask_count += 1
-            if oq is not None:
-                write_batch.append((frame, crop_gray, mask))
+            t0 = time.perf_counter()
+            write_batch = []
+            for frame, crop_gray, (mask, confidence) in zip(
+                frames_bgr, crops_gray, results
+            ):
+                if masks_file is not None:
+                    masks_file.write(np.packbits(mask, axis=None).tobytes())
+                    mask_count += 1
+                elif masks_packed is not None:
+                    masks_packed += np.packbits(mask, axis=None).tobytes()
+                    mask_count += 1
+                elif parquet_writer is not None:
+                    parquet_writer.add(frame_counter, mask, confidence)
+                    mask_count += 1
+                if oq is not None:
+                    write_batch.append((frame, crop_gray, mask))
 
-            # Dataset export: skip labeled, filter by content, then stride
-            if export_dataset_dir is not None:
-                # Skip frames that already have labels — no need to re-predict.
-                # But first compute GT IoU so we can evaluate prediction quality.
-                if frame_counter in gt_masks:
-                    gt_rgb = np.array(Image.open(gt_masks[frame_counter]))
-                    gt_bin = np.any(gt_rgb > 0, axis=-1).astype(np.uint8)
-                    # GT masks are full-frame; crop to ROI to match prediction
-                    if roi is not None:
-                        gt_crop = gt_bin[
-                            roi["y"] : roi["y"] + roi["h"],
-                            roi["x"] : roi["x"] + roi["w"],
-                        ]
-                    else:
-                        gt_crop = gt_bin
-                    if mask.shape == gt_crop.shape:
-                        intersection = int((mask & gt_crop).sum())
-                        union = int((mask | gt_crop).sum())
-                        iou = intersection / max(union, 1)
-                        gt_iou_scores.append(iou)
-                    skipped_labeled += 1
-                    frame_counter += frame_step
-                    continue
-                area = int(mask.sum())
-                if skip_empty and area == 0:
-                    skipped_empty += 1
-                    frame_counter += frame_step
-                    continue
-                # Stride downsamples the candidate frames, not raw video frames.
-                # In subset mode frames are already strided at read time, so skip
-                # this filter.
-                if not _subset_active:
-                    export_candidate_count += 1
-                    if (export_candidate_count - 1) % stride != 0:
+                # Dataset export: skip labeled, filter by content, then stride
+                if export_dataset_dir is not None:
+                    # Skip frames that already have labels — no need to re-predict.
+                    # But first compute GT IoU so we can evaluate prediction quality.
+                    if frame_counter in gt_masks:
+                        gt_rgb = np.array(Image.open(gt_masks[frame_counter]))
+                        gt_bin = np.any(gt_rgb > 0, axis=-1).astype(np.uint8)
+                        # GT masks are full-frame; crop to ROI to match prediction
+                        if roi is not None:
+                            gt_crop = gt_bin[
+                                roi["y"] : roi["y"] + roi["h"],
+                                roi["x"] : roi["x"] + roi["w"],
+                            ]
+                        else:
+                            gt_crop = gt_bin
+                        if mask.shape == gt_crop.shape:
+                            intersection = int((mask & gt_crop).sum())
+                            union = int((mask | gt_crop).sum())
+                            iou = intersection / max(union, 1)
+                            gt_iou_scores.append(iou)
+                        skipped_labeled += 1
                         frame_counter += frame_step
                         continue
-                fid = make_frame_id(frame_counter, rel_video)
-                # Save full-frame JPEG
-                jpeg_path = export_dataset_dir / "JPEGImages" / f"{fid}.jpg"
-                cv2.imwrite(str(jpeg_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                # Embed crop mask into full frame, convert to RGB PNG
-                full_mask = _embed_mask_in_frame(mask, roi, vid_h, vid_w)
-                mask_rgb = _mask_to_rgb(full_mask)
-                seg_class = export_dataset_dir / "SegmentationClass" / f"{fid}.png"
-                Image.fromarray(mask_rgb).save(seg_class)
-                seg_obj = export_dataset_dir / "SegmentationObject" / f"{fid}.png"
-                shutil.copy(seg_class, seg_obj)
-                # Collect frame metadata + QA stats
-                export_frames[fid] = {
-                    "video": rel_video,
-                    "frame_index": frame_counter,
-                }
-                stats = qa.frame_stats(mask, confidence)
-                export_qa_stats.append((fid, stats))
-                export_qa_masks.append(mask)
+                    area = int(mask.sum())
+                    if skip_empty and area == 0:
+                        skipped_empty += 1
+                        frame_counter += frame_step
+                        continue
+                    # Stride downsamples the candidate frames, not raw video frames.
+                    # In subset mode frames are already strided at read time, so skip
+                    # this filter.
+                    if not _subset_active:
+                        export_candidate_count += 1
+                        if (export_candidate_count - 1) % stride != 0:
+                            frame_counter += frame_step
+                            continue
+                    fid = make_frame_id(frame_counter, rel_video)
+                    # Save full-frame JPEG
+                    jpeg_path = export_dataset_dir / "JPEGImages" / f"{fid}.jpg"
+                    cv2.imwrite(str(jpeg_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                    # Embed crop mask into full frame, convert to RGB PNG
+                    full_mask = _embed_mask_in_frame(mask, roi, vid_h, vid_w)
+                    mask_rgb = _mask_to_rgb(full_mask)
+                    seg_class = export_dataset_dir / "SegmentationClass" / f"{fid}.png"
+                    Image.fromarray(mask_rgb).save(seg_class)
+                    seg_obj = export_dataset_dir / "SegmentationObject" / f"{fid}.png"
+                    shutil.copy(seg_class, seg_obj)
+                    # Collect frame metadata + QA stats
+                    export_frames[fid] = {
+                        "video": rel_video,
+                        "frame_index": frame_counter,
+                    }
+                    stats = qa.frame_stats(mask, confidence)
+                    export_qa_stats.append((fid, stats))
+                    export_qa_masks.append(mask)
 
-            frame_counter += frame_step
-        if oq is not None and write_batch:
-            oq.put(write_batch)
-        t_post += time.perf_counter() - t0
+                frame_counter += frame_step
+            if oq is not None and write_batch:
+                oq.put(write_batch)
+            t_post += time.perf_counter() - t0
 
-        pbar.update(len(batch))
-    pbar.close()
+            processed_frames += n
+            pbar.update(n)
+    finally:
+        pbar.close()
 
-    reader.join()
-    cap.release()
-    if oq is not None:
-        oq.put(None)  # signal overlay thread to stop (chains to write thread)
-    if overlay_th is not None:
-        overlay_th.join()
-    if write_th is not None:
-        write_th.join()
+        stop_reader.set()
+        reader.join()
+        cap.release()
+        if oq is not None:
+            oq.put(None)  # signal overlay thread to stop (chains to write thread)
+        if overlay_th is not None:
+            overlay_th.join()
+        if write_th is not None:
+            write_th.join()
 
+        if proc is not None:
+            proc.stdin.close()
+            proc.wait()
+        if cv2_vw is not None:
+            cv2_vw.release()
+        if masks_file is not None:
+            masks_file.close()
+        if parquet_writer is not None:
+            parquet_writer.close()
+
+    elapsed = time.perf_counter() - pipeline_start
     if profile:
         t_total = t_queue + t_predict + t_post
         print(f"\n── Profile ({'with' if oq else 'without'} overlay) ──")
+        print(f"  Decoder startup:   {decoder_init_seconds:7.1f}s (includes exact index scan)")
         print(
-            f"  Decode/queue wait: {t_queue:7.1f}s  ({t_queue / t_total * 100:4.1f}%)"
+            f"  Input queue wait:  {t_queue:7.1f}s  ({t_queue / max(t_total, 1e-9) * 100:4.1f}%)"
         )
         print(
-            f"  Transform + GPU:   {t_predict:7.1f}s  ({t_predict / t_total * 100:4.1f}%)"
+            f"  Predict + copies:  {t_predict:7.1f}s  ({t_predict / max(t_total, 1e-9) * 100:4.1f}%)"
         )
-        print(f"  Mask + enqueue:    {t_post:7.1f}s  ({t_post / t_total * 100:4.1f}%)")
+        print(f"  Mask + enqueue:    {t_post:7.1f}s  ({t_post / max(t_total, 1e-9) * 100:4.1f}%)")
         print(f"  Total:             {t_total:7.1f}s")
+        print(f"  Pipeline:          {elapsed:7.1f}s  ({processed_frames / max(elapsed, 1e-9):.1f} frames/s)")
         if oq is not None and writer_times:
             print("  Writer thread:")
             print(f"    Overlay:         {writer_times['overlay']:7.1f}s")
             print(f"    ffmpeg write:    {writer_times['write']:7.1f}s")
-    if proc is not None:
-        proc.stdin.close()  # type: ignore[union-attr]
-        proc.wait()
-    if cv2_vw is not None:
-        cv2_vw.release()
     if output_path is not None:
         print(f"Saved overlay video → {output_path}")
 
     # Save masks
     if masks_file is not None:
-        masks_file.close()
         import math
 
         sidecar = masks_output.with_suffix(".json")
@@ -859,7 +983,6 @@ def infer_video(
             f"Compressed: {raw_mb:.1f} MB → {compressed_mb:.2f} MB ({raw_mb / compressed_mb:.1f}x)"
         )
     elif parquet_writer is not None:
-        parquet_writer.close()
         raw_mb = mask_count * mask_h * mask_w / (1024 * 1024)
         rle_mb = masks_output.stat().st_size / (1024 * 1024)
         print(
@@ -911,6 +1034,16 @@ def infer_video(
                 f"(n={len(arr)})"
             )
         print(f"Saved dataset → {export_dataset_dir}  ({', '.join(parts)})")
+
+    return {
+        "frames": processed_frames,
+        "decoder_startup_seconds": decoder_init_seconds,
+        "pipeline_seconds": elapsed,
+        "frames_per_second": processed_frames / max(elapsed, 1e-9),
+        "input_wait_seconds": t_queue,
+        "prediction_seconds": t_predict,
+        "output_seconds": t_post,
+    }
 
 
 def infer_frames(
@@ -991,6 +1124,14 @@ class InferSettings(BaseSettings):
         False, description="Disable ROI cropping and run inference on the full frame"
     )
     batch_size: int = Field(_DEFAULT_BATCH_SIZE, description="Batch size for inference")
+    decoder: Literal["auto", "opencv", "torchcodec"] = Field(
+        "opencv",
+        description=(
+            "Video decoder: auto tries TorchCodec CUDA then OpenCV; "
+            "opencv forces CPU decoding; torchcodec requires CUDA/NVDEC "
+            "(install the gpu-decode extra)."
+        ),
+    )
     compile_mode: Literal["auto", "on", "off"] = Field(
         "auto",
         description=(
@@ -1232,6 +1373,7 @@ class InferSettings(BaseSettings):
             start_frame=overlay_start_frame,
             end_frame=overlay_end_frame,
             subset=self.subset,
+            decoder=self.decoder,
         )
 
 

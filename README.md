@@ -195,6 +195,54 @@ uv run tt-infer video.mp4 --save-masks masks.npz --no-roi
 uv run tt-infer video.mp4 --export-json /other/path/export.json --save-masks masks.npz
 ```
 
+#### Optional GPU video decoding (Linux/NVIDIA)
+
+OpenCV CPU decoding remains the default. To try TorchCodec/NVDEC, install the
+optional extra and select it explicitly:
+
+```bash
+uv sync --extra gpu-decode
+uv run --extra gpu-decode tt-infer video.mp4 --decoder torchcodec --profile \
+  --save-masks predictions/masks.parquet
+```
+
+Keep `--extra gpu-decode` on subsequent `uv run` commands so uv retains the
+optional dependencies. This extra uses TorchCodec 0.10 with PyTorch 2.10 and
+CUDA 12.6 wheels. It requires an NVIDIA driver, a GPU supporting NVDEC for the
+input codec, and FFmpeg shared libraries with CUDA/NVDEC support. The NPP runtime
+is included in the extra; installing CUDA system packages is unnecessary for NPP.
+
+`--decoder opencv` always uses CPU decoding. `--decoder auto` tries GPU decoding
+and falls back to OpenCV if initialization, hardware support, or the initial
+grayscale comparison fails. `--decoder torchcodec` reports these failures instead
+of falling back. Failures during processing stop the run. The package's core
+mask-reading API and ordinary training do not require TorchCodec.
+
+GPU decoding keeps cropping, grayscale conversion, resizing, normalization, and
+temporal context on the GPU. Full frames are copied to the CPU only for overlay
+or dataset export. Exact presentation-order frame indexing preserves saved mask
+indices on nonuniform timelines. Temporal neighbors are cached across batches.
+Small pixel differences from decoder color conversion and resize rounding can
+still change predictions near the threshold; compare masks before switching a
+production workload.
+
+GPU decoding is not always faster. Compare on the target machine with the same
+checkpoint, ROI, and outputs. `--profile` reports decoder startup separately from
+pipeline throughput; input queue wait includes preprocessing as well as decoding.
+For a repeatable comparison without overlay, using packed mask output:
+
+```bash
+uv run --extra gpu-decode python examples/benchmark_decode.py video.mp4 \
+  --checkpoint checkpoints/unet/best.pth --roi 267,195,256,256 \
+  --frames 4096 --output-dir /tmp/tt-decode-benchmark
+```
+
+The benchmark alternates decoder order, excludes model warmup, and writes timings
+and mask disagreement to `summary.json`. It uses eager inference to isolate the
+decoder change. On Linux, `--cpu-cores 2` restricts CPU affinity to simulate a
+worker with limited CPU resources. Training reads extracted JPEGs and PNG masks;
+this video decoder changes inference only.
+
 ### Step 7: Iterative refinement (Optional)
 
 If predictions aren't satisfactory:

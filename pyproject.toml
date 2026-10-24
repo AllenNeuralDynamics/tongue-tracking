@@ -37,6 +37,13 @@ train = [
     "torchvision>=0.25.0",
     "albumentations>=2.0.8",
 ]
+# Optional Linux/NVIDIA inference decoder (install with uv sync --extra gpu-decode).
+gpu-decode = [
+    "nvidia-npp-cu12>=12.3,<12.4 ; sys_platform == 'linux'",
+    "tongue-tracking[train]",
+    "torch>=2.10,<2.11",
+    "torchcodec==0.10.0 ; sys_platform == 'linux'",
+]
 # Labeling GUI (tt-label): PySide6 + SAM2 via transformers; needs torch too.
 label = [
     "tongue-tracking[train]",
@@ -91,6 +98,7 @@ url  = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
 [tool.uv.sources]
+torchcodec = { index = "pytorch-cu126", marker = "sys_platform == 'linux'" }
 torch = [
     { index = "pytorch-cpu", marker = "sys_platform == 'darwin'" },
     { index = "pytorch-cu126", marker = "sys_platform != 'darwin'" },

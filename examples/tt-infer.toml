@@ -4,6 +4,9 @@
 
 checkpoint = "checkpoints/unet/best.pth"
 threshold  = 0.5
+# Optional GPU decode: uv sync --extra gpu-decode, then set decoder = "torchcodec".
+# "opencv" preserves CPU decoding; "auto" tries CUDA and falls back to OpenCV.
+decoder = "opencv"
 roi        = true    # set to false to run on the full frame (same as --no-roi)
 
 # overlay    = "predictions/overlay.mp4"  # uncomment to always save an overlay video
